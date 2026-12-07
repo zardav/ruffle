@@ -12,6 +12,7 @@
     ],
     "scripts": {
         "prebuild": "node tools/build_wasm.ts",
+        "build:det-vm": "node tools/build_det_vm.ts",
         "build": "tsc --build --force",
         "postbuild": "node tools/set_version.ts && node tools/bundle_texts.ts && node tools/bundle_css.ts",
         "docs": "typedoc",

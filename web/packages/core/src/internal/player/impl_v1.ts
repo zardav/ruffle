@@ -5,12 +5,36 @@ import type {
     URLLoadOptions,
 } from "../../public/config/index.js";
 import type { MovieMetadata } from "../../public/player/index.js";
+import type {
+    DeterminismConfig,
+    DeterministicPlayerAPI,
+    LoadStateResult,
+    ReplayHeader,
+    ReplayInputEvent,
+    ReplayPlaybackState,
+    StepFrameOptions,
+} from "../../deterministic/types.js";
 
 export class PlayerV1Impl implements PlayerV1 {
     #inner: InnerPlayer;
+    #detHost: DeterministicPlayerAPI & {
+        load(
+            options: string | URLLoadOptions | DataLoadOptions,
+            isPolyfillElement?: boolean,
+        ): Promise<void>;
+    };
 
-    constructor(inner: InnerPlayer) {
+    constructor(
+        inner: InnerPlayer,
+        detHost: DeterministicPlayerAPI & {
+            load(
+                options: string | URLLoadOptions | DataLoadOptions,
+                isPolyfillElement?: boolean,
+            ): Promise<void>;
+        },
+    ) {
         this.#inner = inner;
+        this.#detHost = detHost;
     }
 
     addFSCommandHandler(handler: (command: string, args: string) => void) {
@@ -37,7 +61,7 @@ export class PlayerV1Impl implements PlayerV1 {
         options: string | URLLoadOptions | DataLoadOptions,
         isPolyfillElement: boolean = false,
     ): Promise<void> {
-        await this.#inner.load(options, isPolyfillElement);
+        await this.#detHost.load(options, isPolyfillElement);
     }
 
     resume(): void {
@@ -106,5 +130,77 @@ export class PlayerV1Impl implements PlayerV1 {
 
     callExternalInterface(name: string, ...args: unknown[]): unknown {
         return this.#inner.callExternalInterface(name, args);
+    }
+
+    configureDeterminism(config: DeterminismConfig): void {
+        this.#detHost.configureDeterminism(config);
+    }
+
+    captureBaseline(): void {
+        this.#detHost.captureBaseline();
+    }
+
+    stepFrame(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+    ): Uint8Array | null {
+        return this.#detHost.stepFrame(inputs, options);
+    }
+
+    async saveStateDelta(): Promise<Uint8Array> {
+        return await this.#detHost.saveStateDelta();
+    }
+
+    async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
+        return await this.#detHost.loadStateDelta(blob);
+    }
+
+    getStateHash(): string {
+        return this.#detHost.getStateHash();
+    }
+
+    async exportReplay(): Promise<Uint8Array> {
+        return await this.#detHost.exportReplay();
+    }
+
+    async loadReplay(blob: Uint8Array): Promise<ReplayHeader> {
+        return await this.#detHost.loadReplay(blob);
+    }
+
+    playReplay(): void {
+        this.#detHost.playReplay();
+    }
+
+    pauseReplay(): void {
+        this.#detHost.pauseReplay();
+    }
+
+    setReplaySpeed(speed: 1 | 2 | 4): void {
+        this.#detHost.setReplaySpeed(speed);
+    }
+
+    async seekReplay(targetFrame: number): Promise<void> {
+        await this.#detHost.seekReplay(targetFrame);
+    }
+
+    takeOverReplay(): void {
+        this.#detHost.takeOverReplay();
+    }
+
+    getReplayState(): ReplayPlaybackState {
+        return this.#detHost.getReplayState();
+    }
+
+    enableRollbackBuffer(capacityFrames?: number): void {
+        this.#detHost.enableRollbackBuffer(capacityFrames);
+    }
+
+    async rollbackAndResimulate(
+        targetFrame: number,
+        correctedInputs:
+            | Map<number, ReplayInputEvent[]>
+            | Record<number, ReplayInputEvent[]>,
+    ): Promise<void> {
+        await this.#detHost.rollbackAndResimulate(targetFrame, correctedInputs);
     }
 }

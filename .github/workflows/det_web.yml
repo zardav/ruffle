@@ -1,0 +1,125 @@
+name: Deterministic Ruffle Web CI
+
+on:
+  push:
+    branches: [ det-web ]
+  pull_request:
+    branches: [ det-web ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-and-regression-tests:
+    name: Core Unit Tests, Clippy & Upstream Regression Sample
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "det-core"
+
+      - name: Clippy check (ruffle_core & ruffle_det_vm)
+        run: cargo clippy -p ruffle_core -p ruffle_det_vm --all-targets -- -D warnings
+
+      - name: Run ruffle_core unit tests
+        run: cargo test -p ruffle_core --lib
+
+      - name: Run sample of upstream Ruffle SWF regression tests
+        run: |
+          cargo test -p tests --test regression_tests -- \
+            avm1/array_sort_random \
+            avm1/date \
+            avm1/mouse_events \
+            avm2/array_sort_random \
+            avm2/dictionary_foreach \
+            avm2/date
+
+  det-vm-integration-tests:
+    name: Deterministic VM Integration & Rollback Tests (Release)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "det-vm-release"
+
+      - name: Run ruffle_det_vm unit + integration tests (release)
+        run: cargo test -p ruffle_det_vm --release -- --nocapture
+
+  web-wasm-build-and-e2e:
+    name: Build Drop-in Deterministic WASM + Web Selfhosted & Cross-Instance E2E Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "det-web-wasm"
+
+      - name: Install wasm-bindgen-cli 0.2.127
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.127
+
+      - name: Install wasm-opt
+        uses: sigoden/install-binary@v1
+        with:
+          repo: WebAssembly/binaryen
+          tag: version_133
+          name: wasm-opt
+
+      - name: Install web npm dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build ruffle-core & ruffle-selfhosted drop-in bundle
+        env:
+          RUSTFLAGS: -D warnings
+        working-directory: web
+        run: |
+          npm run build --workspace=ruffle-core
+          npm run build:det-vm --workspace=ruffle-core
+          npm run build --workspace=ruffle-selfhosted
+
+      - name: TypeScript typecheck (core & selfhosted)
+        working-directory: web
+        run: |
+          npm run checkTypes --workspace=ruffle-core
+          npm run checkTypes --workspace=ruffle-selfhosted
+
+      - name: Run web core + cross-instance WASM E2E tests
+        working-directory: web
+        run: npm test --workspace=ruffle-core
+
+      - name: Upload drop-in selfhosted build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ruffle-det-selfhosted
+          path: web/packages/selfhosted/dist/
+          if-no-files-found: error

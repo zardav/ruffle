@@ -1,6 +1,7 @@
 import { LegacyRuffleAPI } from "./legacy.js";
 import { FlashAPI } from "./flash.js";
 import { PlayerV1 } from "./v1.js";
+import type { DeterministicPlayerAPI } from "../../deterministic/types.js";
 
 /**
  * A map of API version number, to API interface.
@@ -18,7 +19,7 @@ export type APIVersions = {
  * the **Flash JS API** and **legacy Ruffle API**s. You are strongly discouraged from using them, and should instead
  * use `.ruffle(version)` to access a versioned API interface.
  */
-export interface PlayerElement extends HTMLElement, LegacyRuffleAPI, FlashAPI {
+export interface PlayerElement extends HTMLElement, LegacyRuffleAPI, FlashAPI, DeterministicPlayerAPI {
     /**
      * Access a specific version of the Ruffle API.
      * If the given version is not supported, an error is thrown.

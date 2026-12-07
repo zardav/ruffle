@@ -1,9 +1,10 @@
+import type { DeterministicPlayerAPI } from "../../deterministic/types.js";
 import { MovieMetadata } from "./movie-metadata.js";
 import { DataLoadOptions, URLLoadOptions } from "../config/index.js";
 
 import { ReadyState } from "./index.js";
 
-export interface PlayerV1 {
+export interface PlayerV1 extends DeterministicPlayerAPI {
     /**
      * Adds a handler for arbitrary "fs commands" from a movie in this player.
      *

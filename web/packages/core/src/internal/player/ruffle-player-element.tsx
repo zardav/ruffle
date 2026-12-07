@@ -10,6 +10,15 @@ import {
 import { InnerPlayer } from "./inner.js";
 import { APIVersions } from "../../public/player/index.js";
 import { PlayerV1Impl } from "./impl_v1.js";
+import { DeterministicController } from "../../deterministic/controller.js";
+import type {
+    DeterminismConfig,
+    LoadStateResult,
+    ReplayHeader,
+    ReplayInputEvent,
+    ReplayPlaybackState,
+    StepFrameOptions,
+} from "../../deterministic/types.js";
 
 /**
  * The ruffle player element that should be inserted onto the page.
@@ -20,6 +29,8 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     #inner: InnerPlayer;
     #legacyFSCommandHandler: ((command: string, args: string) => void) | null =
         null;
+    #detController: DeterministicController | null = null;
+    #detCanvas: HTMLCanvasElement | null = null;
 
     get onFSCommand(): ((command: string, args: string) => void) | null {
         return this.#legacyFSCommandHandler;
@@ -69,7 +80,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     ruffle<V extends keyof APIVersions = 1>(version?: V): APIVersions[V] {
         const v = version ?? 1;
         if (v === 1) {
-            return new PlayerV1Impl(this.#inner) as APIVersions[V];
+            return new PlayerV1Impl(this.#inner, this) as APIVersions[V];
         }
         throw new Error(`Version ${version} not supported.`);
     }
@@ -97,6 +108,10 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     disconnectedCallback(): void {
+        this.#detController?.destroy();
+        this.#detController = null;
+        this.#detCanvas?.remove();
+        this.#detCanvas = null;
         this.#inner.destroy();
     }
 
@@ -108,7 +123,152 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         options: string | URLLoadOptions | DataLoadOptions,
         isPolyfillElement: boolean = false,
     ): Promise<void> {
+        if (this.#detController) {
+            await this.#loadDeterministic(options);
+            return;
+        }
         await this.#inner.load(options, isPolyfillElement);
+    }
+
+    async #loadDeterministic(
+        options: string | URLLoadOptions | DataLoadOptions,
+    ): Promise<void> {
+        const controller = this.#requireDetController();
+        let swfBytes: Uint8Array;
+        let swfUrl = "file:///movie.swf";
+        if (typeof options === "string") {
+            swfUrl = options;
+            const resp = await fetch(options);
+            if (!resp.ok) {
+                throw new Error(`Failed to fetch SWF (${resp.status}): ${options}`);
+            }
+            swfBytes = new Uint8Array(await resp.arrayBuffer());
+        } else if ("data" in options && options.data !== undefined) {
+            const raw = options.data;
+            if (raw instanceof Uint8Array) {
+                swfBytes = raw;
+            } else if (raw instanceof ArrayBuffer) {
+                swfBytes = new Uint8Array(raw);
+            } else if (ArrayBuffer.isView(raw)) {
+                swfBytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+            } else {
+                swfBytes = new Uint8Array(raw);
+            }
+            if (options.swfFileName) {
+                swfUrl = options.swfFileName;
+            }
+        } else if ("url" in options && options.url) {
+            swfUrl = options.url;
+            const resp = await fetch(options.url);
+            if (!resp.ok) {
+                throw new Error(`Failed to fetch SWF (${resp.status}): ${options.url}`);
+            }
+            swfBytes = new Uint8Array(await resp.arrayBuffer());
+        } else {
+            throw new Error("Deterministic load requires a SWF URL or data bytes");
+        }
+
+        if (typeof document !== "undefined") {
+            if (!this.#detCanvas) {
+                const canvas = document.createElement("canvas");
+                canvas.tabIndex = 0;
+                canvas.style.width = "100%";
+                canvas.style.height = "100%";
+                canvas.style.display = "block";
+                this.appendChild(canvas);
+                this.#detCanvas = canvas;
+            }
+            controller.attachCanvas(this.#detCanvas);
+        }
+
+        await controller.loadSwf(swfBytes, swfUrl);
+    }
+
+    #requireDetController(): DeterministicController {
+        if (!this.#detController) {
+            throw new Error(
+                "Deterministic mode is not configured. Call configureDeterminism({ seed, startEpochMs, fixedFps? }) first.",
+            );
+        }
+        return this.#detController;
+    }
+
+    configureDeterminism(config: DeterminismConfig): void {
+        if (!this.#detController) {
+            this.#detController = new DeterministicController();
+        }
+        this.#detController.configureDeterminism(config);
+    }
+
+    captureBaseline(): void {
+        this.#requireDetController().captureBaseline();
+    }
+
+    stepFrame(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+    ): Uint8Array | null {
+        return this.#requireDetController().stepFrame(inputs, options);
+    }
+
+    async saveStateDelta(): Promise<Uint8Array> {
+        return await this.#requireDetController().saveStateDelta();
+    }
+
+    async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
+        return await this.#requireDetController().loadStateDelta(blob);
+    }
+
+    getStateHash(): string {
+        return this.#requireDetController().getStateHash();
+    }
+
+    async exportReplay(): Promise<Uint8Array> {
+        return await this.#requireDetController().exportReplay();
+    }
+
+    async loadReplay(blob: Uint8Array): Promise<ReplayHeader> {
+        return await this.#requireDetController().loadReplay(blob);
+    }
+
+    playReplay(): void {
+        this.#requireDetController().playReplay();
+    }
+
+    pauseReplay(): void {
+        this.#requireDetController().pauseReplay();
+    }
+
+    setReplaySpeed(speed: 1 | 2 | 4): void {
+        this.#requireDetController().setReplaySpeed(speed);
+    }
+
+    async seekReplay(targetFrame: number): Promise<void> {
+        await this.#requireDetController().seekReplay(targetFrame);
+    }
+
+    takeOverReplay(): void {
+        this.#requireDetController().takeOverReplay();
+    }
+
+    getReplayState(): ReplayPlaybackState {
+        return this.#requireDetController().getReplayState();
+    }
+
+    enableRollbackBuffer(capacityFrames?: number): void {
+        this.#requireDetController().enableRollbackBuffer(capacityFrames);
+    }
+
+    async rollbackAndResimulate(
+        targetFrame: number,
+        correctedInputs:
+            | Map<number, ReplayInputEvent[]>
+            | Record<number, ReplayInputEvent[]>,
+    ): Promise<void> {
+        await this.#requireDetController().rollbackAndResimulate(
+            targetFrame,
+            correctedInputs,
+        );
     }
 
     play(): void {

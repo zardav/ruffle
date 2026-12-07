@@ -65,4 +65,11 @@ await esbuild.build({
     plugins: [wasmAssetsPlugin()],
 });
 
+
+// 5. Copy isolated deterministic VM WASM assets if built
+const detVmSrc = path.join(coreDir, "dist", "det-vm");
+if (fs.existsSync(detVmSrc)) {
+    fs.cpSync(detVmSrc, path.join(distDir, "det-vm"), { recursive: true });
+}
+
 console.log("ESBuild complete!");
