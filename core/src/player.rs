@@ -26,6 +26,7 @@ use crate::compatibility_rules::CompatibilityRules;
 use crate::compatibility_rules::UrlRewriteStage;
 use crate::config::{Letterbox, NetworkingAccessMode};
 use crate::context::{ActionQueue, ActionType, RenderContext, UpdateContext};
+use crate::determinism::{DeterministicConfig, DeterministicScopeGuard, VirtualClock};
 use crate::context_menu::{
     BuiltInItemFlags, ContextMenuCallback, ContextMenuItem, ContextMenuState,
 };
@@ -391,6 +392,12 @@ pub struct Player {
 
     /// Time remaining until the next timer will fire.
     time_til_next_timer: Option<f64>,
+
+    /// Whether deterministic execution mode is enabled.
+    deterministic: bool,
+
+    /// Virtual clock active in deterministic mode.
+    virtual_clock: Option<VirtualClock>,
 
     /// The instant at which the SWF was launched.
     start_time: Instant,
@@ -1070,6 +1077,10 @@ impl Player {
     /// Handle an event sent into the player from the external windowing system
     /// or an HTML element.
     pub fn handle_event(&mut self, event: PlayerEvent) -> bool {
+        let _det_guard = self
+            .virtual_clock
+            .as_ref()
+            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
         match event {
             PlayerEvent::FocusGained | PlayerEvent::FocusLost => self.handle_focus_event(event),
             PlayerEvent::KeyDown { .. }
@@ -2058,8 +2069,94 @@ impl Player {
         self.render_impl::<false>();
     }
 
+    /// Advances the player by exactly one deterministic logical frame, decoupled
+    /// from wall-clock `requestAnimationFrame` scheduling and real-time audio skew.
+    ///
+    /// When `render` is `false`, skips final draw submission (via `render_no_draw`)
+    /// for high-speed headless fast-forward and rollback resimulation.
+    pub fn step_frame(&mut self, dt_ms: f64, render: bool) {
+        let dt_ms = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms
+        } else {
+            self.frame_duration().as_millis()
+        };
+        let dt = FloatDuration::from_millis(dt_ms);
+
+        if let Some(clock) = self.virtual_clock.as_mut() {
+            clock.advance_ms(dt_ms);
+        }
+
+        let _det_guard = self
+            .virtual_clock
+            .as_ref()
+            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+
+        self.run_frame();
+        self.time_offset = 0;
+
+        self.update_sockets();
+        self.update_net_connections();
+        self.update_workers();
+        self.update_timers(dt);
+        self.update(|context| {
+            StreamManager::tick(context, dt);
+        });
+        self.audio.tick();
+
+        if render {
+            self.render();
+        } else {
+            self.render_no_draw();
+        }
+    }
+
+    /// Runs preloading to completion synchronously without wall-clock execution limits.
+    /// Useful for reaching a deterministic post-preload baseline `T0`.
+    pub fn preload_blocking(&mut self) -> bool {
+        let _det_guard = self
+            .virtual_clock
+            .as_ref()
+            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+        let mut limit = ExecutionLimit::none();
+        self.preload(&mut limit)
+    }
+
+    /// Runs a full GC collection cycle (mark + sweep) to reclaim dead ActionScript objects
+    /// before taking a linear-memory snapshot.
+    pub fn collect_all_gc(&mut self) {
+        let mut arena = self.gc_arena.borrow_mut();
+        // Finish any in-progress cycle and then run a fresh full cycle so all unreachable
+        // allocations from the current frame are swept before snapshot diffing.
+        arena.finish_cycle();
+        arena.finish_cycle();
+    }
+
+    /// Returns whether this player was constructed in deterministic mode.
+    pub fn is_deterministic(&self) -> bool {
+        self.deterministic
+    }
+
+    /// Returns elapsed virtual milliseconds in deterministic mode, if active.
+    pub fn virtual_elapsed_ms(&self) -> Option<f64> {
+        self.virtual_clock.as_ref().map(VirtualClock::elapsed_millis_f64)
+    }
+
+    /// Returns current virtual Unix epoch milliseconds in deterministic mode, if active.
+    pub fn virtual_epoch_ms(&self) -> Option<i64> {
+        self.virtual_clock.as_ref().map(VirtualClock::current_epoch_ms)
+    }
+
+    /// Returns the internal AVM PRNG state words (for deterministic diagnostics/verification).
+    pub fn rng_state(&self) -> (u32, u64) {
+        self.rng.state_words()
+    }
+
     #[instrument(name = "render", level = "debug", skip_all)]
     fn render_impl<const DRAW_FRAME: bool>(&mut self) {
+        let _det_guard = self
+            .virtual_clock
+            .as_ref()
+            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2270,6 +2367,10 @@ impl Player {
     where
         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
     {
+        let _det_guard = self
+            .virtual_clock
+            .as_ref()
+            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
         self.enter_arena_mut(|gc_context, gc_root, this| {
             #[allow(unused_variables)]
             let (
@@ -2336,6 +2437,8 @@ impl Player {
                 avm1,
                 avm2,
                 external_interface,
+                deterministic: this.deterministic,
+                virtual_elapsed_ms: this.virtual_clock.as_ref().map(VirtualClock::elapsed_millis_u32),
                 start_time: this.start_time,
                 update_start: Instant::now(),
                 max_execution_duration: this.max_execution_duration,
@@ -2660,6 +2763,8 @@ pub struct PlayerBuilder {
     avm2_dse_enabled: bool,
     #[cfg(feature = "default_font")]
     default_font: bool,
+    deterministic_config: Option<DeterministicConfig>,
+    explicit_seed: Option<u64>,
 }
 
 impl PlayerBuilder {
@@ -2720,6 +2825,8 @@ impl PlayerBuilder {
             avm2_dse_enabled: true,
             #[cfg(feature = "default_font")]
             default_font: true,
+            deterministic_config: None,
+            explicit_seed: None,
         }
     }
 
@@ -2911,6 +3018,24 @@ impl PlayerBuilder {
         self
     }
 
+    /// Enables strict deterministic execution mode with an explicit RNG seed,
+    /// deterministic virtual clock, and optional fixed frame rate.
+    pub fn with_determinism(mut self, config: DeterministicConfig) -> Self {
+        self.deterministic_config = Some(config);
+        self.explicit_seed = Some(config.seed);
+        if let Some(fps) = config.fixed_fps {
+            self.frame_rate = Some(fps);
+        }
+        self.load_behavior = LoadBehavior::Blocking;
+        self
+    }
+
+    /// Sets an explicit 64-bit seed for AVM1/AVM2 RNG (`Math.random()` / `random()`).
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.explicit_seed = Some(seed);
+        self
+    }
+
     /// Configures how the frontend ticks the player (default is `TickMode::Scheduling`)
     pub fn with_tick_mode(mut self, mode: TickMode) -> Self {
         self.tick_mode = mode;
@@ -3066,9 +3191,21 @@ impl PlayerBuilder {
         let video = self
             .video
             .unwrap_or_else(|| Box::new(null::NullVideoBackend::new()));
-        let locale = self
-            .locale
-            .unwrap_or_else(|| Box::new(locale::DefaultLocaleBackend::new()));
+        let deterministic = self.deterministic_config.is_some();
+        let virtual_clock = self
+            .deterministic_config
+            .map(|cfg| VirtualClock::new(cfg.start_epoch_ms, cfg.timezone_offset_secs));
+        let locale = self.locale.unwrap_or_else(|| {
+            if let Some(clock) = &virtual_clock {
+                Box::new(clock.locale_backend())
+            } else {
+                Box::new(locale::DefaultLocaleBackend::new())
+            }
+        });
+        let rng = match self.explicit_seed {
+            Some(seed) => AvmRng::with_seed(seed),
+            None => AvmRng::default(),
+        };
 
         let player_version = self.player_version.unwrap_or(DEFAULT_PLAYER_VERSION);
         let language = ui.language();
@@ -3097,6 +3234,8 @@ impl PlayerBuilder {
                 frame_phase: Default::default(),
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
+                deterministic,
+                virtual_clock: virtual_clock.clone(),
                 start_time: Instant::now(),
                 time_offset: 0,
                 time_til_next_timer: None,
@@ -3113,7 +3252,7 @@ impl PlayerBuilder {
                 // Misc. state
                 // TODO: AVM1 and AVM2 use separate RNGs (though algorithm is same), so this is technically incorrect.
                 // See: https://github.com/ruffle-rs/ruffle/issues/20244
-                rng: AvmRng::default(),
+                rng,
                 system: SystemProperties::new(language),
                 page_url: self.page_url.clone(),
                 transform_stack: TransformStack::new(),
@@ -3139,7 +3278,11 @@ impl PlayerBuilder {
                 debug_ui: Default::default(),
 
                 // GC data
-                gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
+                gc_arena: {
+                    let _det_guard = virtual_clock
+                        .as_ref()
+                        .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+                    Rc::new(RefCell::new(GcArena::new(|gc_context| {
                     Self::create_gc_root(
                         gc_context,
                         player_version,
@@ -3148,7 +3291,8 @@ impl PlayerBuilder {
                         self.external_interface_provider,
                         self.fs_command_provider,
                     )
-                }))),
+                })))
+                },
             })
         });
 

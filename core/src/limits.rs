@@ -76,7 +76,7 @@ impl ExecutionLimit {
             *oplimit = oplimit.saturating_sub(ops);
 
             if *oplimit == 0 {
-                if context.update_start.elapsed() >= self.time_limit {
+                if context.is_execution_timed_out(self.time_limit) {
                     return true;
                 }
 

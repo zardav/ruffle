@@ -21,6 +21,7 @@ pub mod bitmap;
 mod character;
 pub mod context;
 pub mod context_menu;
+pub mod determinism;
 mod drawing;
 mod ecma_conversions;
 pub mod events;
@@ -59,6 +60,7 @@ pub mod i18n;
 pub mod stub;
 
 pub use context_menu::ContextMenuItem;
+pub use determinism::DeterministicConfig;
 pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;

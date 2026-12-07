@@ -190,6 +190,12 @@ pub struct UpdateContext<'gc> {
     /// External interface for (for example) JavaScript <-> ActionScript interaction
     pub external_interface: &'gc mut ExternalInterface<'gc>,
 
+    /// Whether deterministic execution mode is active.
+    pub deterministic: bool,
+
+    /// Deterministic elapsed milliseconds since launch (replaces wall-clock `start_time` when `Some`).
+    pub virtual_elapsed_ms: Option<u32>,
+
     /// The instant at which the SWF was launched.
     pub start_time: Instant,
 
@@ -256,8 +262,31 @@ impl<'gc> HasStringContext<'gc> for UpdateContext<'gc> {
     }
 }
 
-/// Convenience methods for controlling audio.
+/// Convenience methods for controlling audio and deterministic timing.
 impl<'gc> UpdateContext<'gc> {
+    /// Returns elapsed milliseconds since launch, using the virtual clock in deterministic mode.
+    #[inline]
+    pub fn elapsed_millis(&self) -> u32 {
+        if let Some(ms) = self.virtual_elapsed_ms {
+            ms
+        } else {
+            Instant::now()
+                .duration_since(self.start_time)
+                .as_millis() as u32
+        }
+    }
+
+    /// Returns whether the wall-clock execution time limit has been exceeded.
+    /// Always `false` in deterministic mode so fast/slow machines never diverge on script timeouts.
+    #[inline]
+    pub fn is_execution_timed_out(&self, limit: Duration) -> bool {
+        if self.deterministic {
+            false
+        } else {
+            self.update_start.elapsed() >= limit
+        }
+    }
+
     pub fn global_sound_transform(&self) -> &SoundTransform {
         self.audio_manager.global_sound_transform()
     }

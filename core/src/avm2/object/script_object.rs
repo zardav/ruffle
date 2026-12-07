@@ -74,6 +74,10 @@ pub struct ScriptObjectData<'gc> {
 
     /// The table used for non-dynamic property lookups.
     vtable: Lock<VTable<'gc>>,
+
+    /// Deterministic object hash ID (non-zero only in deterministic mode).
+    #[collect(require_static)]
+    det_hash_id: u64,
 }
 
 impl<'gc> TObject<'gc> for ScriptObject<'gc> {
@@ -165,7 +169,14 @@ impl<'gc> ScriptObjectData<'gc> {
             proto: Lock::new(proto),
             instance_class,
             vtable: Lock::new(vtable),
+            det_hash_id: crate::determinism::next_object_id(),
         }
+    }
+
+    /// Returns the deterministic object hash ID (`0` when not in deterministic mode).
+    #[inline]
+    pub fn det_hash_id(&self) -> u64 {
+        self.det_hash_id
     }
 }
 

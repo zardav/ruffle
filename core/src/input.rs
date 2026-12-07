@@ -281,7 +281,7 @@ impl InputManager {
     }
 
     fn update_last_click(&mut self, x: f64, y: f64, index: Option<usize>) -> usize {
-        let time = Utc::now();
+        let time = crate::determinism::utc_now();
         let index = index.unwrap_or_else(|| {
             let Some(last_click) = self.last_click.as_ref() else {
                 return 0;

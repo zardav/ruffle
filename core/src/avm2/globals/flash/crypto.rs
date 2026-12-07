@@ -28,9 +28,12 @@ pub fn generate_random_bytes<'gc>(
     let mut ba_write = ba.as_bytearray_mut().unwrap();
     ba_write.set_length(length as usize);
 
-    let mut rng = SysRng {};
-
-    rng.try_fill_bytes(ba_write.bytes_mut()).unwrap();
+    if activation.context.deterministic {
+        activation.context.rng.fill_bytes(ba_write.bytes_mut());
+    } else {
+        let mut rng = SysRng {};
+        rng.try_fill_bytes(ba_write.bytes_mut()).unwrap();
+    }
 
     Ok(ba.into())
 }

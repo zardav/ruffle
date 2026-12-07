@@ -3303,7 +3303,7 @@ impl TextSelection {
         Self {
             from: position,
             to: position,
-            blink_epoch: Utc::now(),
+            blink_epoch: crate::determinism::utc_now(),
         }
     }
 
@@ -3311,7 +3311,7 @@ impl TextSelection {
         Self {
             from,
             to,
-            blink_epoch: Utc::now(),
+            blink_epoch: crate::determinism::utc_now(),
         }
     }
 
@@ -3381,12 +3381,12 @@ impl TextSelection {
     }
 
     pub fn reset_blinking(&mut self) {
-        self.blink_epoch = Utc::now();
+        self.blink_epoch = crate::determinism::utc_now();
     }
 
     /// Returns true if the caret should not be visible now due to blinking.
     pub fn blinks_now(&self) -> bool {
-        let millis = (Utc::now() - self.blink_epoch).num_milliseconds() as u32;
+        let millis = (crate::determinism::utc_now() - self.blink_epoch).num_milliseconds() as u32;
         2 * (millis % Self::BLINK_CYCLE_DURATION_MS) >= Self::BLINK_CYCLE_DURATION_MS
     }
 }

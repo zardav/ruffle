@@ -922,7 +922,12 @@ impl Eq for Object<'_> {}
 
 impl Hash for Object<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_ptr().hash(state);
+        let det_id = self.gc_base().det_hash_id();
+        if det_id != 0 {
+            det_id.hash(state);
+        } else {
+            self.as_ptr().hash(state);
+        }
     }
 }
 
