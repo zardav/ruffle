@@ -4869,6 +4869,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruffle_det_vm"
+version = "0.8.0"
+dependencies = [
+ "chrono",
+ "console_error_panic_hook",
+ "flate2",
+ "getrandom 0.4.3",
+ "ruffle_core",
+ "ruffle_render",
+ "serde",
+ "serde_json",
+ "sha2",
+ "swf 0.4.0",
+ "wasm-bindgen",
+]
+[[package]]
 name = "ruffle_frontend_utils"
 version = "0.8.0"
 dependencies = [

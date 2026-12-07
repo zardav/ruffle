@@ -1,0 +1,399 @@
+//! Comprehensive integration tests for `ruffle_det_vm`:
+//! - Strict cross-instance determinism (AVM1 + AVM2 RNG, Date, Dictionary, mouse/key input)
+//! - Tiny shareable replays (`RFRP`) with seek + takeover
+//! - Cross-version survivable 3-layer save states (`RFSS`)
+//! - Rollback & resimulate equivalence
+//! - Headless fast-forward throughput
+
+use ruffle_core::DeterministicConfig;
+use ruffle_det_vm::format::{
+    PageDeltaCodec, ReplayEnvelope, ReplayInputEvent, SaveStateEnvelope,
+};
+use ruffle_det_vm::vm::{DEFAULT_WASM_BUILD_ID, DeterministicVm, NativeRollbackSession};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+use swf::{Color, Compression, Fixed8, Header, Rectangle, Tag, Twips, write_swf};
+
+fn repo_swf(rel_path: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests/tests/swfs")
+        .join(rel_path);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()))
+}
+
+/// Builds a minimal valid SWF with background color & ShowFrame tags for deterministic
+/// timing, input, and fast-forward benchmarks.
+fn synthetic_minimal_swf() -> Vec<u8> {
+    let header = Header {
+        compression: Compression::None,
+        version: 10,
+        stage_size: Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(550.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(400.0),
+        },
+        frame_rate: Fixed8::from_f64(60.0),
+        num_frames: 2,
+    };
+    let tags = vec![
+        Tag::SetBackgroundColor(Color {
+            r: 24,
+            g: 32,
+            b: 48,
+            a: 255,
+        }),
+        Tag::ShowFrame,
+        Tag::ShowFrame,
+    ];
+    let mut out = Vec::new();
+    write_swf(&header, &tags, &mut out).expect("write_swf must succeed");
+    out
+}
+
+fn sample_input_schedule(total_frames: u32) -> BTreeMap<u32, Vec<ReplayInputEvent>> {
+    let mut map: BTreeMap<u32, Vec<ReplayInputEvent>> = BTreeMap::new();
+    for frame in 0..total_frames {
+        let mut evs = Vec::new();
+        if frame % 15 == 2 {
+            evs.push(ReplayInputEvent::MouseMove {
+                x: f64::from((frame * 7) % 500),
+                y: f64::from((frame * 11) % 350),
+            });
+        }
+        if frame % 45 == 10 {
+            evs.push(ReplayInputEvent::MouseDown {
+                x: 120.0,
+                y: 90.0,
+                button: 0,
+            });
+        }
+        if frame % 45 == 14 {
+            evs.push(ReplayInputEvent::MouseUp {
+                x: 120.0,
+                y: 90.0,
+                button: 0,
+            });
+        }
+        if frame % 60 == 20 {
+            evs.push(ReplayInputEvent::KeyDown {
+                code: "Space".into(),
+                key: " ".into(),
+                location: 0,
+            });
+        }
+        if frame % 60 == 25 {
+            evs.push(ReplayInputEvent::KeyUp {
+                code: "Space".into(),
+                key: " ".into(),
+                location: 0,
+            });
+        }
+        if !evs.is_empty() {
+            map.insert(frame, evs);
+        }
+    }
+    map
+}
+
+#[test]
+fn avm1_and_avm2_strict_cross_instance_determinism_over_1200_frames() {
+    let swf_cases = [
+        ("avm1/array_sort_random/test.swf", 0xDEAD_BEEF_CAFE_1234u64),
+        ("avm1/date/test.swf", 0x1122_3344_5566_7788u64),
+        ("avm1/mouse_events/test.swf", 0xABCD_EF01_2345_6789u64),
+        ("avm2/array_sort_random/test.swf", 0x9988_7766_5544_3322u64),
+        ("avm2/dictionary_foreach/test.swf", 0x0102_0304_0506_0708u64),
+        ("avm2/date/test.swf", 0x7777_6666_5555_4444u64),
+    ];
+
+    let schedule = sample_input_schedule(1200);
+
+    for (rel_path, seed) in swf_cases {
+        let bytes = repo_swf(rel_path);
+        let cfg = DeterministicConfig::new(seed, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+        let mut vm_a = DeterministicVm::new(
+            &bytes,
+            "file:///test.swf",
+            cfg,
+            vec![],
+            DEFAULT_WASM_BUILD_ID.into(),
+            "test-commit".into(),
+        )
+        .expect("vm_a boot");
+
+        let mut vm_b = DeterministicVm::new(
+            &bytes,
+            "file:///test.swf",
+            cfg,
+            vec![],
+            DEFAULT_WASM_BUILD_ID.into(),
+            "test-commit".into(),
+        )
+        .expect("vm_b boot");
+
+        assert_eq!(vm_a.logical_state_hash(), vm_b.logical_state_hash());
+
+        for frame in 0..1200u32 {
+            let empty = Vec::new();
+            let inputs = schedule.get(&frame).unwrap_or(&empty);
+            let render = frame % 60 == 59;
+            let pkt_a = vm_a.step_frame(inputs, render);
+            let pkt_b = vm_b.step_frame(inputs, render);
+
+            if render {
+                assert_eq!(
+                    pkt_a, pkt_b,
+                    "Render/audio frame packet mismatch on {rel_path} at frame {frame}"
+                );
+            }
+            if frame % 200 == 199 {
+                assert_eq!(
+                    vm_a.logical_state_hash(),
+                    vm_b.logical_state_hash(),
+                    "State hash diverged on {rel_path} at frame {frame}"
+                );
+            }
+        }
+
+        assert_eq!(
+            vm_a.logical_state_hash(),
+            vm_b.logical_state_hash(),
+            "Final 1200-frame state hash mismatch on {rel_path}"
+        );
+    }
+}
+
+#[test]
+fn different_seeds_and_epochs_produce_distinct_deterministic_runs() {
+    let bytes = repo_swf("avm2/array_sort_random/test.swf");
+    let cfg1 = DeterministicConfig::new(1001, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+    let cfg2 = DeterministicConfig::new(2002, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    let mut vm1 = DeterministicVm::new(
+        &bytes,
+        "file:///test.swf",
+        cfg1,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut vm2 = DeterministicVm::new(
+        &bytes,
+        "file:///test.swf",
+        cfg2,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+
+    for _ in 0..10 {
+        vm1.step_frame(&[], true);
+        vm2.step_frame(&[], true);
+    }
+    assert_ne!(vm1.logical_state_hash(), vm2.logical_state_hash());
+}
+
+#[test]
+fn replay_export_seek_and_takeover_and_size_budget() {
+    let bytes = repo_swf("avm1/mouse_events/test.swf");
+    let cfg = DeterministicConfig::new(42_4242, 1_710_000_000_000).with_fixed_fps(Some(60.0));
+
+    // Simulate 1 full minute (3,600 frames @ 60 fps) with realistic player input
+    let schedule = sample_input_schedule(3600);
+    let mut recorder = DeterministicVm::new(
+        &bytes,
+        "file:///mouse.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "abc1234".into(),
+    )
+    .unwrap();
+
+    let mut hash_at_600 = 0u64;
+    for frame in 0..3600u32 {
+        let empty = Vec::new();
+        let inputs = schedule.get(&frame).unwrap_or(&empty);
+        let render = frame == 599 || frame == 3599;
+        recorder.step_frame(inputs, render);
+        if frame == 599 {
+            hash_at_600 = recorder.logical_state_hash();
+        }
+    }
+
+    let replay_blob = recorder.export_replay_bytes().expect("export replay");
+    // 1 minute of replay must be tiny (~1-10 KB/min)
+    assert!(
+        replay_blob.len() < 10_240,
+        "1-minute replay exceeded 10 KB budget: {} bytes",
+        replay_blob.len()
+    );
+
+    let decoded = ReplayEnvelope::decode(&replay_blob).expect("decode replay");
+    assert_eq!(decoded.total_frames, 3600);
+
+    // Seek to frame 600 and verify exact state equivalence
+    let mut seeker = DeterministicVm::rebuild_from_replay(
+        &bytes,
+        "file:///mouse.swf",
+        &decoded,
+        600,
+        DEFAULT_WASM_BUILD_ID.into(),
+        "abc1234".into(),
+    )
+    .expect("seek to 600");
+    assert_eq!(seeker.frame_index(), 600);
+    assert_eq!(seeker.logical_state_hash(), hash_at_600);
+
+    // Take over from frame 600 with live user input (should step seamlessly)
+    seeker.step_frame(
+        &[ReplayInputEvent::MouseDown {
+            x: 250.0,
+            y: 180.0,
+            button: 0,
+        }],
+        true,
+    );
+    assert_eq!(seeker.frame_index(), 601);
+}
+
+#[test]
+fn savestate_cross_version_survival_and_page_delta_roundtrip() {
+    let bytes = repo_swf("avm2/dictionary_foreach/test.swf");
+    let cfg = DeterministicConfig::new(777, 1_720_000_000_000).with_fixed_fps(Some(60.0));
+    let schedule = sample_input_schedule(300);
+
+    let mut vm_old = DeterministicVm::new(
+        &bytes,
+        "file:///dict.swf",
+        cfg,
+        vec![("slot0".into(), b"initial-sol-bytes".to_vec())],
+        "ruffle-det-vm-0.7.0-old".into(),
+        "oldcommit".into(),
+    )
+    .unwrap();
+
+    for frame in 0..300u32 {
+        let empty = Vec::new();
+        let inputs = schedule.get(&frame).unwrap_or(&empty);
+        vm_old.step_frame(inputs, frame == 299);
+    }
+    vm_old.prepare_for_snapshot();
+    let expected_hash = vm_old.logical_state_hash();
+
+    // Simulate a 4 KB page delta for Layer 2 fast-path
+    let fake_t0 = vec![0u8; 4096 * 8];
+    let mut fake_now = fake_t0.clone();
+    fake_now[4096 * 2 + 12] = 0xFE;
+    let (delta_gz, dirty_pages) = PageDeltaCodec::encode_gz(&fake_t0, &fake_now).unwrap();
+    assert_eq!(dirty_pages, 1);
+
+    let save_env = vm_old
+        .export_save_state_envelope(Some(delta_gz), fake_now.len() as u32, None)
+        .expect("export save state");
+    let save_blob = save_env.encode().expect("encode RFSS");
+
+    // Simulate upgrading to a brand-new Ruffle WASM build ID where Layer 2 RAM layout differs:
+    let decoded = SaveStateEnvelope::decode(&save_blob).expect("decode RFSS");
+    assert_ne!(decoded.wasm_build_id, "ruffle-det-vm-0.9.0-new");
+
+    // Cross-version Layer 1 recovery replays canonical inputs to frame 300 transparently!
+    let vm_new = DeterministicVm::rebuild_from_save_state_recipe(
+        &bytes,
+        "file:///dict.swf",
+        &decoded,
+        "ruffle-det-vm-0.9.0-new".into(),
+        "newcommit".into(),
+    )
+    .expect("cross-version recovery");
+
+    assert_eq!(vm_new.frame_index(), 300);
+    assert_eq!(vm_new.logical_state_hash(), expected_hash);
+}
+
+#[test]
+fn rollback_and_resimulate_matches_clean_reference_run() {
+    let bytes = repo_swf("avm1/mouse_events/test.swf");
+    let cfg = DeterministicConfig::new(987_654, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    // Reference run: clean inputs where mouse clicks at frame 114
+    let mut reference = DeterministicVm::new(
+        &bytes,
+        "file:///mouse.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+
+    // Live rollback session: mispredicts frame 114 (no click), advances to frame 120,
+    // then rolls back 6 frames and resimulates with the corrected click at frame 114!
+    let mut session = NativeRollbackSession::new(bytes, "file:///mouse.swf".into(), cfg, vec![])
+        .expect("rollback session");
+
+    let real_click = vec![ReplayInputEvent::MouseDown {
+        x: 64.0,
+        y: 64.0,
+        button: 0,
+    }];
+    let wrong_move = vec![ReplayInputEvent::MouseMove { x: 400.0, y: 300.0 }];
+
+    for frame in 0..120u32 {
+        let render = frame == 119;
+        if frame == 114 {
+            reference.step_frame(&real_click, render);
+            session.step_frame(wrong_move.clone(), render);
+        } else {
+            reference.step_frame(&[], render);
+            session.step_frame(vec![], render);
+        }
+    }
+
+    let mut corrected = BTreeMap::new();
+    corrected.insert(114, real_click);
+    session
+        .rollback_and_resimulate(114, corrected)
+        .expect("rollback_and_resimulate");
+
+    assert_eq!(session.vm().frame_index(), 120);
+    assert_eq!(
+        session.vm().logical_state_hash(),
+        reference.logical_state_hash(),
+        "Rollback + resimulation must converge bit-for-bit with the true timeline"
+    );
+}
+
+#[test]
+fn headless_fast_forward_throughput_benchmark() {
+    let bytes = synthetic_minimal_swf();
+    let cfg = DeterministicConfig::new(12345, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+    let mut vm = DeterministicVm::new(
+        &bytes,
+        "file:///bench.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "bench".into(),
+    )
+    .unwrap();
+
+    let frames = 1200u32;
+    let start = Instant::now();
+    for _ in 0..frames {
+        vm.step_frame(&[], false);
+    }
+    let elapsed = start.elapsed();
+    let fps = f64::from(frames) / elapsed.as_secs_f64().max(1e-9);
+    let min_fps = if cfg!(debug_assertions) { 60.0 } else { 300.0 };
+    assert!(
+        fps >= min_fps,
+        "Headless fast-forward too slow: {fps:.1} fps (min {min_fps}, {elapsed:?} for {frames} frames)"
+    );
+}

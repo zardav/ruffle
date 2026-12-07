@@ -7,6 +7,7 @@ members = [
     "swf",
     "flv",
     "web",
+    "det-vm",
     "web/packages/extension/safari",
     "wstr",
     "scanner",

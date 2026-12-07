@@ -1,0 +1,1083 @@
+//! Versioned binary formats for deterministic replays (`RFRP`), cross-version
+//! portable save states (`RFSS`), 4 KB page-delta compression, and xxHash64.
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use ruffle_core::events::{
+    KeyDescriptor, KeyLocation, LogicalKey, MouseButton, MouseWheelDelta, NamedKey, PhysicalKey,
+    PlayerEvent,
+};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+
+pub const REPLAY_MAGIC: [u8; 4] = *b"RFRP";
+pub const REPLAY_FORMAT_VERSION: u16 = 1;
+
+pub const SAVESTATE_MAGIC: [u8; 4] = *b"RFSS";
+pub const SAVESTATE_FORMAT_VERSION: u16 = 1;
+
+pub const PAGE_SIZE: usize = 4096;
+
+/// Canonical xxHash64 implementation matching the JS `xxHash64` implementation bit-for-bit.
+pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+    #[inline]
+    fn round(acc: u64, input: u64) -> u64 {
+        acc.wrapping_add(input.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    }
+
+    #[inline]
+    fn merge_round(acc: u64, val: u64) -> u64 {
+        let v = round(0, val);
+        (acc ^ v).wrapping_mul(P1).wrapping_add(P4)
+    }
+
+    #[inline]
+    fn read_u64_le(slice: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes([
+            slice[offset],
+            slice[offset + 1],
+            slice[offset + 2],
+            slice[offset + 3],
+            slice[offset + 4],
+            slice[offset + 5],
+            slice[offset + 6],
+            slice[offset + 7],
+        ])
+    }
+
+    #[inline]
+    fn read_u32_le(slice: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes([
+            slice[offset],
+            slice[offset + 1],
+            slice[offset + 2],
+            slice[offset + 3],
+        ])
+    }
+
+    let len = data.len();
+    let mut idx = 0usize;
+    let mut h: u64 = if len >= 32 {
+        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
+        let mut v2 = seed.wrapping_add(P2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(P1);
+
+        while idx + 32 <= len {
+            v1 = round(v1, read_u64_le(data, idx));
+            v2 = round(v2, read_u64_le(data, idx + 8));
+            v3 = round(v3, read_u64_le(data, idx + 16));
+            v4 = round(v4, read_u64_le(data, idx + 24));
+            idx += 32;
+        }
+
+        let mut h = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        h = merge_round(h, v1);
+        h = merge_round(h, v2);
+        h = merge_round(h, v3);
+        h = merge_round(h, v4);
+        h
+    } else {
+        seed.wrapping_add(P5)
+    };
+
+    h = h.wrapping_add(len as u64);
+
+    while idx + 8 <= len {
+        let k1 = round(0, read_u64_le(data, idx));
+        h ^= k1;
+        h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        idx += 8;
+    }
+
+    if idx + 4 <= len {
+        let v = u64::from(read_u32_le(data, idx));
+        h ^= v.wrapping_mul(P1);
+        h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        idx += 4;
+    }
+
+    while idx < len {
+        let v = u64::from(data[idx]);
+        h ^= v.wrapping_mul(P5);
+        h = h.rotate_left(11).wrapping_mul(P1);
+        idx += 1;
+    }
+
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^= h >> 32;
+    h
+}
+
+pub fn format_hex_u64(v: u64) -> String {
+    format!("{v:016x}")
+}
+
+pub fn format_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Canonical deterministic user input event in logical stage coordinates.
+/// Independent of CSS scaling, devicePixelRatio, and OS layout quirks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplayInputEvent {
+    MouseMove { x: f64, y: f64 },
+    MouseDown { x: f64, y: f64, button: u8 },
+    MouseUp { x: f64, y: f64, button: u8 },
+    MouseLeave,
+    MouseWheel { delta_lines: f64 },
+    KeyDown { code: String, key: String, location: u8 },
+    KeyUp { code: String, key: String, location: u8 },
+    TextInput { codepoint: u32 },
+    FocusGained,
+    FocusLost,
+}
+
+impl ReplayInputEvent {
+    pub fn to_player_event(&self) -> Option<PlayerEvent> {
+        match self {
+            Self::MouseMove { x, y } => Some(PlayerEvent::MouseMove { x: *x, y: *y }),
+            Self::MouseDown { x, y, button } => Some(PlayerEvent::MouseDown {
+                x: *x,
+                y: *y,
+                button: map_mouse_button(*button),
+                index: None,
+            }),
+            Self::MouseUp { x, y, button } => Some(PlayerEvent::MouseUp {
+                x: *x,
+                y: *y,
+                button: map_mouse_button(*button),
+            }),
+            Self::MouseLeave => Some(PlayerEvent::MouseLeave),
+            Self::MouseWheel { delta_lines } => Some(PlayerEvent::MouseWheel {
+                delta: MouseWheelDelta::Lines(*delta_lines),
+            }),
+            Self::KeyDown {
+                code,
+                key,
+                location,
+            } => Some(PlayerEvent::KeyDown {
+                key: KeyDescriptor {
+                    physical_key: map_physical_key(code),
+                    logical_key: map_logical_key(key),
+                    key_location: map_key_location(*location),
+                },
+            }),
+            Self::KeyUp {
+                code,
+                key,
+                location,
+            } => Some(PlayerEvent::KeyUp {
+                key: KeyDescriptor {
+                    physical_key: map_physical_key(code),
+                    logical_key: map_logical_key(key),
+                    key_location: map_key_location(*location),
+                },
+            }),
+            Self::TextInput { codepoint } => {
+                char::from_u32(*codepoint).map(|c| PlayerEvent::TextInput { codepoint: c })
+            }
+            Self::FocusGained => Some(PlayerEvent::FocusGained),
+            Self::FocusLost => Some(PlayerEvent::FocusLost),
+        }
+    }
+
+    fn write_binary(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::MouseMove { x, y } => {
+                out.push(0);
+                write_f32_quantized(out, *x);
+                write_f32_quantized(out, *y);
+            }
+            Self::MouseDown { x, y, button } => {
+                out.push(1);
+                write_f32_quantized(out, *x);
+                write_f32_quantized(out, *y);
+                out.push(*button);
+            }
+            Self::MouseUp { x, y, button } => {
+                out.push(2);
+                write_f32_quantized(out, *x);
+                write_f32_quantized(out, *y);
+                out.push(*button);
+            }
+            Self::MouseLeave => out.push(3),
+            Self::MouseWheel { delta_lines } => {
+                out.push(4);
+                write_f32_quantized(out, *delta_lines);
+            }
+            Self::KeyDown {
+                code,
+                key,
+                location,
+            } => {
+                out.push(5);
+                write_str(out, code);
+                write_str(out, key);
+                out.push(*location);
+            }
+            Self::KeyUp {
+                code,
+                key,
+                location,
+            } => {
+                out.push(6);
+                write_str(out, code);
+                write_str(out, key);
+                out.push(*location);
+            }
+            Self::TextInput { codepoint } => {
+                out.push(7);
+                write_varuint(out, u64::from(*codepoint));
+            }
+            Self::FocusGained => out.push(8),
+            Self::FocusLost => out.push(9),
+        }
+    }
+
+    fn read_binary(cur: &mut Cursor<'_>) -> Result<Self, String> {
+        let kind = cur.read_u8()?;
+        match kind {
+            0 => Ok(Self::MouseMove {
+                x: read_f32_quantized(cur)?,
+                y: read_f32_quantized(cur)?,
+            }),
+            1 => Ok(Self::MouseDown {
+                x: read_f32_quantized(cur)?,
+                y: read_f32_quantized(cur)?,
+                button: cur.read_u8()?,
+            }),
+            2 => Ok(Self::MouseUp {
+                x: read_f32_quantized(cur)?,
+                y: read_f32_quantized(cur)?,
+                button: cur.read_u8()?,
+            }),
+            3 => Ok(Self::MouseLeave),
+            4 => Ok(Self::MouseWheel {
+                delta_lines: read_f32_quantized(cur)?,
+            }),
+            5 => Ok(Self::KeyDown {
+                code: cur.read_str()?,
+                key: cur.read_str()?,
+                location: cur.read_u8()?,
+            }),
+            6 => Ok(Self::KeyUp {
+                code: cur.read_str()?,
+                key: cur.read_str()?,
+                location: cur.read_u8()?,
+            }),
+            7 => Ok(Self::TextInput {
+                codepoint: cur.read_varuint()? as u32,
+            }),
+            8 => Ok(Self::FocusGained),
+            9 => Ok(Self::FocusLost),
+            other => Err(format!("Unknown replay input event kind: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StampedEvent {
+    pub frame: u32,
+    pub event: ReplayInputEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayCheckpoint {
+    pub frame_index: u32,
+    pub state_hash: u64,
+    pub page_delta_gz: Vec<u8>,
+}
+
+/// Versioned, compressed shareable replay envelope (`RFRP` v1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayEnvelope {
+    pub format_version: u16,
+    pub wasm_build_id: String,
+    pub ruffle_commit: String,
+    pub swf_sha256: [u8; 32],
+    pub seed: u64,
+    pub start_epoch_ms: i64,
+    pub fixed_fps: f64,
+    pub total_frames: u32,
+    pub initial_sols: Vec<(String, Vec<u8>)>,
+    pub checkpoints: Vec<ReplayCheckpoint>,
+    pub events: Vec<StampedEvent>,
+}
+
+impl ReplayEnvelope {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut payload = Vec::new();
+        write_str(&mut payload, &self.wasm_build_id);
+        write_str(&mut payload, &self.ruffle_commit);
+        payload.extend_from_slice(&self.swf_sha256);
+        payload.extend_from_slice(&self.seed.to_le_bytes());
+        payload.extend_from_slice(&self.start_epoch_ms.to_le_bytes());
+        payload.extend_from_slice(&self.fixed_fps.to_le_bytes());
+        payload.extend_from_slice(&self.total_frames.to_le_bytes());
+
+        write_varuint(&mut payload, self.initial_sols.len() as u64);
+        for (name, data) in &self.initial_sols {
+            write_str(&mut payload, name);
+            write_bytes(&mut payload, data);
+        }
+
+        write_varuint(&mut payload, self.checkpoints.len() as u64);
+        for cp in &self.checkpoints {
+            write_varuint(&mut payload, u64::from(cp.frame_index));
+            payload.extend_from_slice(&cp.state_hash.to_le_bytes());
+            write_bytes(&mut payload, &cp.page_delta_gz);
+        }
+
+        write_varuint(&mut payload, self.events.len() as u64);
+        let mut last_frame = 0u32;
+        for stamped in &self.events {
+            let delta = stamped.frame.saturating_sub(last_frame);
+            last_frame = stamped.frame;
+            write_varuint(&mut payload, u64::from(delta));
+            stamped.event.write_binary(&mut payload);
+        }
+
+        let compressed = gzip_compress(&payload)?;
+        let mut out = Vec::with_capacity(6 + compressed.len());
+        out.extend_from_slice(&REPLAY_MAGIC);
+        out.extend_from_slice(&REPLAY_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 6 {
+            return Err("Replay blob too short".into());
+        }
+        if bytes[0..4] != REPLAY_MAGIC {
+            return Err("Invalid replay magic (expected RFRP)".into());
+        }
+        let format_version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if format_version != REPLAY_FORMAT_VERSION {
+            return Err(format!("Unsupported replay format version: {format_version}"));
+        }
+        let payload = gzip_decompress(&bytes[6..])?;
+        let mut cur = Cursor::new(&payload);
+
+        let wasm_build_id = cur.read_str()?;
+        let ruffle_commit = cur.read_str()?;
+        let swf_sha256 = cur.read_array::<32>()?;
+        let seed = cur.read_u64()?;
+        let start_epoch_ms = cur.read_i64()?;
+        let fixed_fps = cur.read_f64()?;
+        let total_frames = cur.read_u32()?;
+
+        let sol_count = cur.read_varuint()? as usize;
+        let mut initial_sols = Vec::with_capacity(sol_count.min(4096));
+        for _ in 0..sol_count {
+            let name = cur.read_str()?;
+            let data = cur.read_bytes()?;
+            initial_sols.push((name, data));
+        }
+
+        let cp_count = cur.read_varuint()? as usize;
+        let mut checkpoints = Vec::with_capacity(cp_count.min(1024));
+        for _ in 0..cp_count {
+            let frame_index = cur.read_varuint()? as u32;
+            let state_hash = cur.read_u64()?;
+            let page_delta_gz = cur.read_bytes()?;
+            checkpoints.push(ReplayCheckpoint {
+                frame_index,
+                state_hash,
+                page_delta_gz,
+            });
+        }
+
+        let ev_count = cur.read_varuint()? as usize;
+        let mut events = Vec::with_capacity(ev_count.min(100_000));
+        let mut current_frame = 0u32;
+        for _ in 0..ev_count {
+            let delta = cur.read_varuint()? as u32;
+            current_frame = current_frame.saturating_add(delta);
+            let event = ReplayInputEvent::read_binary(&mut cur)?;
+            events.push(StampedEvent {
+                frame: current_frame,
+                event,
+            });
+        }
+
+        Ok(Self {
+            format_version,
+            wasm_build_id,
+            ruffle_commit,
+            swf_sha256,
+            seed,
+            start_epoch_ms,
+            fixed_fps,
+            total_frames,
+            initial_sols,
+            checkpoints,
+            events,
+        })
+    }
+}
+
+/// Hybrid 3-layer cross-version portable save-state envelope (`RFSS` v1):
+/// - Layer 1: Canonical input recipe from frame 0 (`RFRP` bytes) — survives Ruffle upgrades!
+/// - Layer 2: Optional `wasm_build_id`-tagged 4 KB page-delta cache — instant <10ms restore!
+/// - Layer 3: Captured `.sol` SharedObjects at `frame_index`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveStateEnvelope {
+    pub format_version: u16,
+    pub wasm_build_id: String,
+    pub ruffle_commit: String,
+    pub swf_sha256: [u8; 32],
+    pub frame_index: u32,
+    pub seed: u64,
+    pub start_epoch_ms: i64,
+    pub fixed_fps: f64,
+    pub raw_mem_len: u32,
+    pub state_hash: u64,
+    /// Layer 1: Encoded `ReplayEnvelope` from frame 0..=frame_index.
+    pub canonical_recipe: Vec<u8>,
+    /// Layer 2: Optional gzip-compressed 4 KB page-delta payload relative to `T0`.
+    pub page_delta_gz: Option<Vec<u8>>,
+    /// Layer 3: Durable SharedObjects captured at `frame_index`.
+    pub sols: Vec<(String, Vec<u8>)>,
+}
+
+impl SaveStateEnvelope {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&SAVESTATE_MAGIC);
+        out.extend_from_slice(&SAVESTATE_FORMAT_VERSION.to_le_bytes());
+
+        // Plaintext header so tools/hosts can inspect metadata without decompressing body.
+        write_str(&mut out, &self.wasm_build_id);
+        write_str(&mut out, &self.ruffle_commit);
+        out.extend_from_slice(&self.swf_sha256);
+        out.extend_from_slice(&self.frame_index.to_le_bytes());
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.start_epoch_ms.to_le_bytes());
+        out.extend_from_slice(&self.fixed_fps.to_le_bytes());
+        out.extend_from_slice(&self.raw_mem_len.to_le_bytes());
+        out.extend_from_slice(&self.state_hash.to_le_bytes());
+
+        // Section flags: bit 0 = has canonical recipe, bit 1 = has page delta, bit 2 = has sols
+        let mut flags = 0u8;
+        if !self.canonical_recipe.is_empty() {
+            flags |= 1 << 0;
+        }
+        if self.page_delta_gz.is_some() {
+            flags |= 1 << 1;
+        }
+        if !self.sols.is_empty() {
+            flags |= 1 << 2;
+        }
+        out.push(flags);
+
+        if (flags & 1) != 0 {
+            write_bytes(&mut out, &self.canonical_recipe);
+        }
+        if let Some(delta) = &self.page_delta_gz {
+            write_bytes(&mut out, delta);
+        }
+        if (flags & 4) != 0 {
+            let mut sol_buf = Vec::new();
+            write_varuint(&mut sol_buf, self.sols.len() as u64);
+            for (name, data) in &self.sols {
+                write_str(&mut sol_buf, name);
+                write_bytes(&mut sol_buf, data);
+            }
+            let sol_gz = gzip_compress(&sol_buf)?;
+            write_bytes(&mut out, &sol_gz);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 6 {
+            return Err("Save state blob too short".into());
+        }
+        if bytes[0..4] != SAVESTATE_MAGIC {
+            return Err("Invalid save state magic (expected RFSS)".into());
+        }
+        let format_version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if format_version != SAVESTATE_FORMAT_VERSION {
+            return Err(format!(
+                "Unsupported save state format version: {format_version}"
+            ));
+        }
+
+        let mut cur = Cursor::new(&bytes[6..]);
+        let wasm_build_id = cur.read_str()?;
+        let ruffle_commit = cur.read_str()?;
+        let swf_sha256 = cur.read_array::<32>()?;
+        let frame_index = cur.read_u32()?;
+        let seed = cur.read_u64()?;
+        let start_epoch_ms = cur.read_i64()?;
+        let fixed_fps = cur.read_f64()?;
+        let raw_mem_len = cur.read_u32()?;
+        let state_hash = cur.read_u64()?;
+        let flags = cur.read_u8()?;
+
+        let canonical_recipe = if (flags & 1) != 0 {
+            cur.read_bytes()?
+        } else {
+            Vec::new()
+        };
+        let page_delta_gz = if (flags & 2) != 0 {
+            Some(cur.read_bytes()?)
+        } else {
+            None
+        };
+        let sols = if (flags & 4) != 0 {
+            let sol_gz = cur.read_bytes()?;
+            let sol_raw = gzip_decompress(&sol_gz)?;
+            let mut scur = Cursor::new(&sol_raw);
+            let count = scur.read_varuint()? as usize;
+            let mut entries = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                let name = scur.read_str()?;
+                let data = scur.read_bytes()?;
+                entries.push((name, data));
+            }
+            entries
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            format_version,
+            wasm_build_id,
+            ruffle_commit,
+            swf_sha256,
+            frame_index,
+            seed,
+            start_epoch_ms,
+            fixed_fps,
+            raw_mem_len,
+            state_hash,
+            canonical_recipe,
+            page_delta_gz,
+            sols,
+        })
+    }
+}
+
+/// 4 KB page-delta codec for linear memory snapshots.
+/// Binary wire layout (before gzip):
+/// `[raw_mem_len: u32 LE][dirty_page_count: u32 LE]` followed by
+/// `dirty_page_count` entries of `[page_index: u32 LE][page_len: u16 LE][page_bytes]`.
+pub struct PageDeltaCodec;
+
+impl PageDeltaCodec {
+    /// Computes an uncompressed 4 KB page delta between `baseline` and `current`,
+    /// then gzip-compresses it. Also returns the number of dirty pages.
+    pub fn encode_gz(baseline: &[u8], current: &[u8]) -> Result<(Vec<u8>, u32), String> {
+        let (raw, dirty_pages) = Self::encode_raw(baseline, current);
+        let gz = gzip_compress(&raw)?;
+        Ok((gz, dirty_pages))
+    }
+
+    pub fn encode_raw(baseline: &[u8], current: &[u8]) -> (Vec<u8>, u32) {
+        let total_pages = current.len().div_ceil(PAGE_SIZE);
+        let mut dirty_indices = Vec::new();
+        for page_idx in 0..total_pages {
+            let start = page_idx * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(current.len());
+            let cur_page = &current[start..end];
+            let base_page = if start < baseline.len() {
+                &baseline[start..end.min(baseline.len())]
+            } else {
+                &[]
+            };
+            if cur_page != base_page {
+                dirty_indices.push(page_idx as u32);
+            }
+        }
+
+        let mut out = Vec::with_capacity(8 + dirty_indices.len() * (6 + PAGE_SIZE));
+        out.extend_from_slice(&(current.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(dirty_indices.len() as u32).to_le_bytes());
+        for &page_idx in &dirty_indices {
+            let start = (page_idx as usize) * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(current.len());
+            let slice = &current[start..end];
+            out.extend_from_slice(&page_idx.to_le_bytes());
+            out.extend_from_slice(&(slice.len() as u16).to_le_bytes());
+            out.extend_from_slice(slice);
+        }
+        (out, dirty_indices.len() as u32)
+    }
+
+    /// Reconstructs a full memory buffer by applying a gzip-compressed 4 KB page delta
+    /// onto `baseline`.
+    pub fn decode_gz(baseline: &[u8], delta_gz: &[u8]) -> Result<Vec<u8>, String> {
+        let raw = gzip_decompress(delta_gz)?;
+        Self::decode_raw(baseline, &raw)
+    }
+
+    pub fn decode_raw(baseline: &[u8], delta_raw: &[u8]) -> Result<Vec<u8>, String> {
+        let mut cur = Cursor::new(delta_raw);
+        let target_len = cur.read_u32()? as usize;
+        let dirty_count = cur.read_u32()? as usize;
+
+        let mut out = vec![0u8; target_len];
+        let copy_len = baseline.len().min(target_len);
+        out[..copy_len].copy_from_slice(&baseline[..copy_len]);
+
+        for _ in 0..dirty_count {
+            let page_idx = cur.read_u32()? as usize;
+            let page_len = cur.read_u16()? as usize;
+            let start = page_idx
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| "Page index overflow".to_string())?;
+            let end = start
+                .checked_add(page_len)
+                .ok_or_else(|| "Page end overflow".to_string())?;
+            if end > out.len() {
+                return Err(format!(
+                    "Page delta out of bounds: {end} > {}",
+                    out.len()
+                ));
+            }
+            let page_bytes = cur.read_slice(page_len)?;
+            out[start..end].copy_from_slice(page_bytes);
+        }
+        Ok(out)
+    }
+
+    /// Computes a fast xxHash64 digest over only the modified 4 KB pages vs `baseline`
+    /// (plus `current.len()`).
+    pub fn hash_dirty_pages(baseline: &[u8], current: &[u8]) -> u64 {
+        let total_pages = current.len().div_ceil(PAGE_SIZE);
+        let mut h = xxhash64(&(current.len() as u64).to_le_bytes(), 0x5246_4454);
+        for page_idx in 0..total_pages {
+            let start = page_idx * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(current.len());
+            let cur_page = &current[start..end];
+            let base_page = if start < baseline.len() {
+                &baseline[start..end.min(baseline.len())]
+            } else {
+                &[]
+            };
+            if cur_page != base_page {
+                let page_hash = xxhash64(cur_page, page_idx as u64);
+                let mut mix = [0u8; 16];
+                mix[0..8].copy_from_slice(&h.to_le_bytes());
+                mix[8..16].copy_from_slice(&page_hash.to_le_bytes());
+                h = xxhash64(&mix, page_idx as u64);
+            }
+        }
+        h
+    }
+}
+
+pub fn gzip_compress(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(input)
+        .map_err(|e| format!("gzip write failed: {e}"))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("gzip finish failed: {e}"))
+}
+
+pub fn gzip_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = GzDecoder::new(input);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("gzip decompress failed: {e}"))?;
+    Ok(out)
+}
+
+fn write_f32_quantized(out: &mut Vec<u8>, v: f64) {
+    out.extend_from_slice(&(v as f32).to_le_bytes());
+}
+
+fn read_f32_quantized(cur: &mut Cursor<'_>) -> Result<f64, String> {
+    let bytes = cur.read_array::<4>()?;
+    Ok(f64::from(f32::from_le_bytes(bytes)))
+}
+
+fn write_varuint(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    write_varuint(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    write_varuint(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        if self.pos >= self.data.len() {
+            return Err("Unexpected EOF reading u8".into());
+        }
+        let b = self.data[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "Length overflow".to_string())?;
+        if end > self.data.len() {
+            return Err("Unexpected EOF reading slice".into());
+        }
+        let s = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let s = self.read_slice(N)?;
+        let mut arr = [0u8; N];
+        arr.copy_from_slice(s);
+        Ok(arr)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, String> {
+        Ok(i64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_f64(&mut self) -> Result<f64, String> {
+        Ok(f64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_varuint(&mut self) -> Result<u64, String> {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = self.read_u8()?;
+            result |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err("Varuint overflow".into());
+            }
+        }
+    }
+
+    fn read_bytes(&mut self) -> Result<Vec<u8>, String> {
+        let len = self.read_varuint()? as usize;
+        Ok(self.read_slice(len)?.to_vec())
+    }
+
+    fn read_str(&mut self) -> Result<String, String> {
+        let bytes = self.read_bytes()?;
+        String::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 string: {e}"))
+    }
+}
+
+fn map_mouse_button(button: u8) -> MouseButton {
+    match button {
+        0 => MouseButton::Left,
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        _ => MouseButton::Unknown,
+    }
+}
+
+fn map_key_location(location: u8) -> KeyLocation {
+    match location {
+        1 => KeyLocation::Left,
+        2 => KeyLocation::Right,
+        3 => KeyLocation::Numpad,
+        _ => KeyLocation::Standard,
+    }
+}
+
+fn map_physical_key(code: &str) -> PhysicalKey {
+    match code {
+        "Backquote" => PhysicalKey::Backquote,
+        "Digit0" => PhysicalKey::Digit0,
+        "Digit1" => PhysicalKey::Digit1,
+        "Digit2" => PhysicalKey::Digit2,
+        "Digit3" => PhysicalKey::Digit3,
+        "Digit4" => PhysicalKey::Digit4,
+        "Digit5" => PhysicalKey::Digit5,
+        "Digit6" => PhysicalKey::Digit6,
+        "Digit7" => PhysicalKey::Digit7,
+        "Digit8" => PhysicalKey::Digit8,
+        "Digit9" => PhysicalKey::Digit9,
+        "Minus" => PhysicalKey::Minus,
+        "Equal" => PhysicalKey::Equal,
+        "KeyA" => PhysicalKey::KeyA,
+        "KeyB" => PhysicalKey::KeyB,
+        "KeyC" => PhysicalKey::KeyC,
+        "KeyD" => PhysicalKey::KeyD,
+        "KeyE" => PhysicalKey::KeyE,
+        "KeyF" => PhysicalKey::KeyF,
+        "KeyG" => PhysicalKey::KeyG,
+        "KeyH" => PhysicalKey::KeyH,
+        "KeyI" => PhysicalKey::KeyI,
+        "KeyJ" => PhysicalKey::KeyJ,
+        "KeyK" => PhysicalKey::KeyK,
+        "KeyL" => PhysicalKey::KeyL,
+        "KeyM" => PhysicalKey::KeyM,
+        "KeyN" => PhysicalKey::KeyN,
+        "KeyO" => PhysicalKey::KeyO,
+        "KeyP" => PhysicalKey::KeyP,
+        "KeyQ" => PhysicalKey::KeyQ,
+        "KeyR" => PhysicalKey::KeyR,
+        "KeyS" => PhysicalKey::KeyS,
+        "KeyT" => PhysicalKey::KeyT,
+        "KeyU" => PhysicalKey::KeyU,
+        "KeyV" => PhysicalKey::KeyV,
+        "KeyW" => PhysicalKey::KeyW,
+        "KeyX" => PhysicalKey::KeyX,
+        "KeyY" => PhysicalKey::KeyY,
+        "KeyZ" => PhysicalKey::KeyZ,
+        "BracketLeft" => PhysicalKey::BracketLeft,
+        "BracketRight" => PhysicalKey::BracketRight,
+        "Backslash" => PhysicalKey::Backslash,
+        "Semicolon" => PhysicalKey::Semicolon,
+        "Quote" => PhysicalKey::Quote,
+        "Comma" => PhysicalKey::Comma,
+        "Period" => PhysicalKey::Period,
+        "Slash" => PhysicalKey::Slash,
+        "Backspace" => PhysicalKey::Backspace,
+        "Tab" => PhysicalKey::Tab,
+        "CapsLock" => PhysicalKey::CapsLock,
+        "Enter" => PhysicalKey::Enter,
+        "ShiftLeft" => PhysicalKey::ShiftLeft,
+        "ShiftRight" => PhysicalKey::ShiftRight,
+        "ControlLeft" => PhysicalKey::ControlLeft,
+        "ControlRight" => PhysicalKey::ControlRight,
+        "AltLeft" => PhysicalKey::AltLeft,
+        "AltRight" => PhysicalKey::AltRight,
+        "Space" => PhysicalKey::Space,
+        "Insert" => PhysicalKey::Insert,
+        "Delete" => PhysicalKey::Delete,
+        "Home" => PhysicalKey::Home,
+        "End" => PhysicalKey::End,
+        "PageUp" => PhysicalKey::PageUp,
+        "PageDown" => PhysicalKey::PageDown,
+        "ArrowUp" => PhysicalKey::ArrowUp,
+        "ArrowDown" => PhysicalKey::ArrowDown,
+        "ArrowLeft" => PhysicalKey::ArrowLeft,
+        "ArrowRight" => PhysicalKey::ArrowRight,
+        "Escape" => PhysicalKey::Escape,
+        "Numpad0" => PhysicalKey::Numpad0,
+        "Numpad1" => PhysicalKey::Numpad1,
+        "Numpad2" => PhysicalKey::Numpad2,
+        "Numpad3" => PhysicalKey::Numpad3,
+        "Numpad4" => PhysicalKey::Numpad4,
+        "Numpad5" => PhysicalKey::Numpad5,
+        "Numpad6" => PhysicalKey::Numpad6,
+        "Numpad7" => PhysicalKey::Numpad7,
+        "Numpad8" => PhysicalKey::Numpad8,
+        "Numpad9" => PhysicalKey::Numpad9,
+        "NumpadEnter" => PhysicalKey::NumpadEnter,
+        "NumpadAdd" => PhysicalKey::NumpadAdd,
+        "NumpadSubtract" => PhysicalKey::NumpadSubtract,
+        "NumpadMultiply" => PhysicalKey::NumpadMultiply,
+        "NumpadDivide" => PhysicalKey::NumpadDivide,
+        "NumpadDecimal" => PhysicalKey::NumpadDecimal,
+        "F1" => PhysicalKey::F1,
+        "F2" => PhysicalKey::F2,
+        "F3" => PhysicalKey::F3,
+        "F4" => PhysicalKey::F4,
+        "F5" => PhysicalKey::F5,
+        "F6" => PhysicalKey::F6,
+        "F7" => PhysicalKey::F7,
+        "F8" => PhysicalKey::F8,
+        "F9" => PhysicalKey::F9,
+        "F10" => PhysicalKey::F10,
+        "F11" => PhysicalKey::F11,
+        "F12" => PhysicalKey::F12,
+        "Pause" => PhysicalKey::Pause,
+        _ => PhysicalKey::Unknown,
+    }
+}
+
+fn map_logical_key(key: &str) -> LogicalKey {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (None, _) => LogicalKey::Unknown,
+        (Some(ch), None) => LogicalKey::Character(ch),
+        _ => match key {
+            "Alt" => LogicalKey::Named(NamedKey::Alt),
+            "Control" => LogicalKey::Named(NamedKey::Control),
+            "Shift" => LogicalKey::Named(NamedKey::Shift),
+            "Enter" => LogicalKey::Named(NamedKey::Enter),
+            "Tab" => LogicalKey::Named(NamedKey::Tab),
+            "ArrowDown" => LogicalKey::Named(NamedKey::ArrowDown),
+            "ArrowLeft" => LogicalKey::Named(NamedKey::ArrowLeft),
+            "ArrowRight" => LogicalKey::Named(NamedKey::ArrowRight),
+            "ArrowUp" => LogicalKey::Named(NamedKey::ArrowUp),
+            "End" => LogicalKey::Named(NamedKey::End),
+            "Home" => LogicalKey::Named(NamedKey::Home),
+            "PageDown" => LogicalKey::Named(NamedKey::PageDown),
+            "PageUp" => LogicalKey::Named(NamedKey::PageUp),
+            "Backspace" => LogicalKey::Named(NamedKey::Backspace),
+            "Delete" => LogicalKey::Named(NamedKey::Delete),
+            "Insert" => LogicalKey::Named(NamedKey::Insert),
+            "Escape" => LogicalKey::Named(NamedKey::Escape),
+            "Pause" => LogicalKey::Named(NamedKey::Pause),
+            "CapsLock" => LogicalKey::Named(NamedKey::CapsLock),
+            "NumLock" => LogicalKey::Named(NamedKey::NumLock),
+            "ScrollLock" => LogicalKey::Named(NamedKey::ScrollLock),
+            "F1" => LogicalKey::Named(NamedKey::F1),
+            "F2" => LogicalKey::Named(NamedKey::F2),
+            "F3" => LogicalKey::Named(NamedKey::F3),
+            "F4" => LogicalKey::Named(NamedKey::F4),
+            "F5" => LogicalKey::Named(NamedKey::F5),
+            "F6" => LogicalKey::Named(NamedKey::F6),
+            "F7" => LogicalKey::Named(NamedKey::F7),
+            "F8" => LogicalKey::Named(NamedKey::F8),
+            "F9" => LogicalKey::Named(NamedKey::F9),
+            "F10" => LogicalKey::Named(NamedKey::F10),
+            "F11" => LogicalKey::Named(NamedKey::F11),
+            "F12" => LogicalKey::Named(NamedKey::F12),
+            _ => LogicalKey::Unknown,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xxhash64_known_vectors() {
+        // Standard xxHash64 test vectors (seed 0)
+        assert_eq!(xxhash64(b"", 0), 0xEF46_DB37_51D8_E999);
+        assert_eq!(xxhash64(b"hello", 0), 0x26C7_827D_889F_6DA3);
+        let long = b"The quick brown fox jumps over the lazy dog!";
+        assert_eq!(xxhash64(long, 0), 0x8F8A_E739_36B9_C87A);
+    }
+
+    #[test]
+    fn page_delta_round_trip() {
+        let mut baseline = vec![0u8; 4096 * 16];
+        for (i, b) in baseline.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let mut current = baseline.clone();
+        current[4096 * 3 + 17] = 0xAA;
+        current[4096 * 11 + 99] = 0x55;
+        current.extend_from_slice(&vec![0x77; 4096]); // memory grew by 1 page
+
+        let (gz, dirty) = PageDeltaCodec::encode_gz(&baseline, &current).unwrap();
+        assert_eq!(dirty, 3);
+        assert!(gz.len() < 1500, "delta should compress well: {}", gz.len());
+
+        let restored = PageDeltaCodec::decode_gz(&baseline, &gz).unwrap();
+        assert_eq!(restored, current);
+    }
+
+    #[test]
+    fn replay_and_savestate_envelope_round_trip() {
+        let replay = ReplayEnvelope {
+            format_version: REPLAY_FORMAT_VERSION,
+            wasm_build_id: "det-vm-test-1".into(),
+            ruffle_commit: "deadbeef".into(),
+            swf_sha256: [0x12; 32],
+            seed: 42,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            total_frames: 120,
+            initial_sols: vec![("save1".into(), vec![1, 2, 3])],
+            checkpoints: vec![],
+            events: vec![
+                StampedEvent {
+                    frame: 5,
+                    event: ReplayInputEvent::MouseMove { x: 100.5, y: 200.25 },
+                },
+                StampedEvent {
+                    frame: 12,
+                    event: ReplayInputEvent::KeyDown {
+                        code: "Space".into(),
+                        key: " ".into(),
+                        location: 0,
+                    },
+                },
+            ],
+        };
+        let encoded_replay = replay.encode().unwrap();
+        let decoded_replay = ReplayEnvelope::decode(&encoded_replay).unwrap();
+        assert_eq!(decoded_replay, replay);
+
+        let save = SaveStateEnvelope {
+            format_version: SAVESTATE_FORMAT_VERSION,
+            wasm_build_id: "det-vm-test-1".into(),
+            ruffle_commit: "deadbeef".into(),
+            swf_sha256: [0x12; 32],
+            frame_index: 120,
+            seed: 42,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            raw_mem_len: 65536,
+            state_hash: 0xABCD_EF01_2345_6789,
+            canonical_recipe: encoded_replay,
+            page_delta_gz: Some(vec![1, 2, 3, 4]),
+            sols: vec![("save1".into(), vec![9, 8, 7])],
+        };
+        let encoded_save = save.encode().unwrap();
+        let decoded_save = SaveStateEnvelope::decode(&encoded_save).unwrap();
+        assert_eq!(decoded_save, save);
+    }
+}
