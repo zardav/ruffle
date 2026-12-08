@@ -18,6 +18,7 @@ import {
     gzipCompress,
     gzipDecompress,
     hashDirtyPages,
+    parseSaveStateEnvelope,
 } from "./codec.js";
 import type {
     DeterminismConfig,
@@ -26,7 +27,6 @@ import type {
     ReplayHeader,
     ReplayInputEvent,
     ReplayPlaybackState,
-    SaveStateHeader,
     StepFrameOptions,
     WasmDetVmInstance,
 } from "./types.js";
@@ -46,6 +46,8 @@ export class DeterministicController {
     #swfBytes: Uint8Array | null = null;
     #swfUrl = "file:///movie.swf";
     #initialSols: Array<[string, number[]]> = [];
+    #wasmBuildId = "";
+    #swfSha256Hex = "";
 
     #bridge = new CanvasAudioBridge();
     #pendingLiveInputs: ReplayInputEvent[] = [];
@@ -145,6 +147,8 @@ export class DeterministicController {
             ruffleCommit,
             solsJson,
         );
+        this.#wasmBuildId = wasmBuildId;
+        this.#swfSha256Hex = this.#vm.swf_sha256_hex();
     }
 
     async #loadBinding(cfg: DeterminismConfig): Promise<DetVmWasmBinding> {
@@ -257,25 +261,26 @@ export class DeterministicController {
      */
     async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
         const { vm, binding } = this.#requireReady();
-        const header = JSON.parse(
-            binding.decode_save_state_header(blob),
-        ) as SaveStateHeader;
+        // Parse RFSS header & sections in pure JS so we allocate 0 bytes in
+        // WASM linear memory prior to patching (avoids growing WASM memory).
+        const { header, canonicalRecipe, pageDeltaGz } =
+            parseSaveStateEnvelope(blob);
 
-        const currentSha = vm.swf_sha256_hex();
+        const currentSha = this.#swfSha256Hex;
         if (header.swf_sha256 !== currentSha) {
             throw new Error(
                 `Save state SWF SHA-256 mismatch: expected ${currentSha}, got ${header.swf_sha256}`,
             );
         }
 
-        const currentBuildId = vm.wasm_build_id();
+        const currentBuildId = this.#wasmBuildId;
         const canFastRestore =
             header.wasm_build_id === currentBuildId &&
             header.has_page_delta &&
+            pageDeltaGz !== null &&
             this.#baselineT0 !== null;
 
-        if (canFastRestore && this.#baselineT0) {
-            const pageDeltaGz = binding.extract_save_state_page_delta(blob);
+        if (canFastRestore && this.#baselineT0 && pageDeltaGz) {
             const deltaRaw = await gzipDecompress(pageDeltaGz);
             const { dirtyPages } = applyPageDeltaToWasmMemory(
                 this.#baselineT0,
@@ -297,14 +302,13 @@ export class DeterministicController {
         }
 
         // Cross-version survival path: rebuild from Layer 1 canonical recipe!
-        if (!header.has_canonical_recipe) {
+        if (!header.has_canonical_recipe || !canonicalRecipe) {
             throw new Error(
                 `Save state wasm_build_id (${header.wasm_build_id}) differs from current (${currentBuildId}) and contains no Layer 1 canonical recipe`,
             );
         }
-        const recipeBlob = binding.extract_save_state_recipe(blob);
         const replayHeader = JSON.parse(
-            binding.decode_replay_blob(recipeBlob),
+            binding.decode_replay_blob(canonicalRecipe),
         ) as ReplayHeader;
 
         await this.#rebuildToFrame(replayHeader, header.frame_index);
@@ -517,7 +521,11 @@ export class DeterministicController {
         } else if (this.#baselineT0) {
             // Restore clean T0 baseline directly in memory
             const mem = new Uint8Array(binding.memory.buffer);
-            mem.set(this.#baselineT0.subarray(0, Math.min(this.#baselineT0.length, mem.length)), 0);
+            const copyLen = Math.min(this.#baselineT0.length, mem.length);
+            mem.set(this.#baselineT0.subarray(0, copyLen), 0);
+            if (mem.length > copyLen) {
+                mem.fill(0, copyLen, mem.length);
+            }
             vm.post_restore_sync();
             this.#rollbackRing = [];
         } else {

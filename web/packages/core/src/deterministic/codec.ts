@@ -3,6 +3,8 @@
  * Matches `det-vm/src/format.rs` bit-for-bit.
  */
 
+import type { SaveStateHeader } from "./types.js";
+
 export const PAGE_SIZE = 4096;
 
 const MASK64 = 0xffff_ffff_ffff_ffffn;
@@ -162,6 +164,52 @@ function pagesEqual(
     return true;
 }
 
+function isPageAllZero(buf: Uint8Array, start: number, end: number): boolean {
+    const len = end - start;
+    if ((start & 3) === 0 && (len & 3) === 0) {
+        const u32 = new Uint32Array(
+            buf.buffer,
+            buf.byteOffset + start,
+            len >>> 2,
+        );
+        for (let i = 0; i < u32.length; i++) {
+            if (u32[i] !== 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (let i = start; i < end; i++) {
+        if (buf[i] !== 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Strips trailing all-zero 4 KB pages beyond `baseline.length` so WebAssembly
+ * instances that grew linear memory further in the past produce identical
+ * page deltas and `getStateHash()` digests after restoring an earlier snapshot.
+ */
+function effectiveMemoryLength(baseline: Uint8Array, current: Uint8Array): number {
+    if (current.length <= baseline.length) {
+        return current.length;
+    }
+    let eff = current.length;
+    while (eff > baseline.length) {
+        const pageStart = Math.max(
+            baseline.length,
+            Math.floor((eff - 1) / PAGE_SIZE) * PAGE_SIZE,
+        );
+        if (!isPageAllZero(current, pageStart, eff)) {
+            break;
+        }
+        eff = pageStart;
+    }
+    return eff;
+}
+
 export interface PageDeltaRawResult {
     raw: Uint8Array;
     dirtyPages: number;
@@ -177,18 +225,19 @@ export function encodePageDeltaRaw(
     baseline: Uint8Array,
     current: Uint8Array,
 ): PageDeltaRawResult {
-    const totalPages = Math.ceil(current.length / PAGE_SIZE);
+    const effLen = effectiveMemoryLength(baseline, current);
+    const totalPages = Math.ceil(effLen / PAGE_SIZE);
     const dirtyIndices: number[] = [];
 
     const lenBuf = new Uint8Array(8);
-    new DataView(lenBuf.buffer).setBigUint64(0, BigInt(current.length), true);
+    new DataView(lenBuf.buffer).setBigUint64(0, BigInt(effLen), true);
     let stateHash = xxHash64(lenBuf, 0x5246_4454n);
     const mixBuf = new Uint8Array(16);
     const mixView = new DataView(mixBuf.buffer);
 
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
         const start = pageIdx * PAGE_SIZE;
-        const end = Math.min(start + PAGE_SIZE, current.length);
+        const end = Math.min(start + PAGE_SIZE, effLen);
         if (!pagesEqual(baseline, current, start, end)) {
             dirtyIndices.push(pageIdx);
             const slice = current.subarray(start, end);
@@ -202,19 +251,19 @@ export function encodePageDeltaRaw(
     let totalBytes = 8;
     for (const pageIdx of dirtyIndices) {
         const start = pageIdx * PAGE_SIZE;
-        const end = Math.min(start + PAGE_SIZE, current.length);
+        const end = Math.min(start + PAGE_SIZE, effLen);
         totalBytes += 6 + (end - start);
     }
 
     const raw = new Uint8Array(totalBytes);
     const view = new DataView(raw.buffer);
-    view.setUint32(0, current.length, true);
+    view.setUint32(0, effLen, true);
     view.setUint32(4, dirtyIndices.length, true);
 
     let offset = 8;
     for (const pageIdx of dirtyIndices) {
         const start = pageIdx * PAGE_SIZE;
-        const end = Math.min(start + PAGE_SIZE, current.length);
+        const end = Math.min(start + PAGE_SIZE, effLen);
         const pageLen = end - start;
         view.setUint32(offset, pageIdx, true);
         view.setUint16(offset + 4, pageLen, true);
@@ -237,16 +286,17 @@ export function hashDirtyPages(
     baseline: Uint8Array,
     current: Uint8Array,
 ): bigint {
-    const totalPages = Math.ceil(current.length / PAGE_SIZE);
+    const effLen = effectiveMemoryLength(baseline, current);
+    const totalPages = Math.ceil(effLen / PAGE_SIZE);
     const lenBuf = new Uint8Array(8);
-    new DataView(lenBuf.buffer).setBigUint64(0, BigInt(current.length), true);
+    new DataView(lenBuf.buffer).setBigUint64(0, BigInt(effLen), true);
     let stateHash = xxHash64(lenBuf, 0x5246_4454n);
     const mixBuf = new Uint8Array(16);
     const mixView = new DataView(mixBuf.buffer);
 
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
         const start = pageIdx * PAGE_SIZE;
-        const end = Math.min(start + PAGE_SIZE, current.length);
+        const end = Math.min(start + PAGE_SIZE, effLen);
         if (!pagesEqual(baseline, current, start, end)) {
             const pageHash = xxHash64(
                 current.subarray(start, end),
@@ -293,8 +343,8 @@ export function applyPageDeltaToWasmMemory(
     const mem = new Uint8Array(targetMemory.buffer);
     const copyLen = Math.min(baseline.length, targetLen);
     mem.set(baseline.subarray(0, copyLen), 0);
-    if (targetLen > copyLen) {
-        mem.fill(0, copyLen, targetLen);
+    if (mem.length > copyLen) {
+        mem.fill(0, copyLen, mem.length);
     }
 
     let offset = 8;
@@ -380,4 +430,131 @@ export async function gzipDecompress(data: Uint8Array): Promise<Uint8Array> {
         pos += chunk.byteLength;
     }
     return out;
+}
+
+
+export interface ParsedSaveStateEnvelope {
+    header: SaveStateHeader;
+    canonicalRecipe: Uint8Array | null;
+    pageDeltaGz: Uint8Array | null;
+}
+
+/**
+ * Pure-JS parser for the `RFSS` v1 save-state envelope.
+ * Avoids touching WASM linear memory before `applyPageDeltaToWasmMemory()` so
+ * restoring a snapshot never grows or mutates the target WASM heap beforehand.
+ */
+export function parseSaveStateEnvelope(
+    bytes: Uint8Array,
+): ParsedSaveStateEnvelope {
+    if (bytes.length < 6) {
+        throw new Error("Save state blob too short");
+    }
+    if (
+        bytes[0] !== 0x52 || // 'R'
+        bytes[1] !== 0x46 || // 'F'
+        bytes[2] !== 0x53 || // 'S'
+        bytes[3] !== 0x53 // 'S'
+    ) {
+        throw new Error("Invalid save state magic (expected RFSS)");
+    }
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const formatVersion = view.getUint16(4, true);
+    if (formatVersion !== 1) {
+        throw new Error(`Unsupported save state format version: ${formatVersion}`);
+    }
+
+    let pos = 6;
+    const decoder = new TextDecoder();
+
+    const readVarUint = (): number => {
+        let result = 0;
+        let shift = 0;
+        for (;;) {
+            if (pos >= bytes.length) {
+                throw new Error("Unexpected EOF reading varuint");
+            }
+            const b = bytes[pos++]!;
+            result += (b & 0x7f) * 2 ** shift;
+            if ((b & 0x80) === 0) {
+                return result;
+            }
+            shift += 7;
+            if (shift > 49) {
+                throw new Error("Varuint overflow");
+            }
+        }
+    };
+
+    const readBytes = (): Uint8Array => {
+        const len = readVarUint();
+        if (pos + len > bytes.length) {
+            throw new Error("Unexpected EOF reading byte slice");
+        }
+        const slice = bytes.subarray(pos, pos + len);
+        pos += len;
+        return slice;
+    };
+
+    const readStr = (): string => decoder.decode(readBytes());
+
+    const wasmBuildId = readStr();
+    const ruffleCommit = readStr();
+
+    if (pos + 32 + 4 + 8 + 8 + 8 + 4 + 8 + 1 > bytes.length) {
+        throw new Error("Truncated RFSS header");
+    }
+
+    let swfSha256 = "";
+    for (let i = 0; i < 32; i++) {
+        swfSha256 += bytes[pos + i]!.toString(16).padStart(2, "0");
+    }
+    pos += 32;
+
+    const frameIndex = view.getUint32(pos, true);
+    pos += 4;
+    const seedLo = view.getUint32(pos, true);
+    const seedHi = view.getUint32(pos + 4, true);
+    pos += 8;
+    const startEpochMs = Number(view.getBigInt64(pos, true));
+    pos += 8;
+    const fixedFps = view.getFloat64(pos, true);
+    pos += 8;
+    const rawMemLen = view.getUint32(pos, true);
+    pos += 4;
+    const stateHash = formatHex64(view.getBigUint64(pos, true));
+    pos += 8;
+
+    const flags = bytes[pos++]!;
+    const hasCanonicalRecipe = (flags & 1) !== 0;
+    const hasPageDelta = (flags & 2) !== 0;
+    const hasSols = (flags & 4) !== 0;
+
+    const canonicalRecipe = hasCanonicalRecipe ? readBytes() : null;
+    const pageDeltaGz = hasPageDelta ? readBytes() : null;
+    if (hasSols) {
+        readBytes();
+    }
+
+    return {
+        header: {
+            format_version: formatVersion,
+            wasm_build_id: wasmBuildId,
+            ruffle_commit: ruffleCommit,
+            swf_sha256: swfSha256,
+            frame_index: frameIndex,
+            seed_lo: seedLo,
+            seed_hi: seedHi,
+            start_epoch_ms: startEpochMs,
+            fixed_fps: fixedFps,
+            raw_mem_len: rawMemLen,
+            state_hash: stateHash,
+            has_canonical_recipe: hasCanonicalRecipe,
+            has_page_delta: hasPageDelta,
+            sol_count: hasSols ? 1 : 0,
+        },
+        canonicalRecipe,
+        pageDeltaGz,
+    };
 }
