@@ -568,7 +568,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
     it("pure-JS RFRP/RFSS export allocates zero WASM heap pages and matches Rust decoders", async function () {
         this.timeout(30_000);
-        const loader = await createRealWasmLoader();
+        const loader = makeNodeWasmLoader();
         if (!loader) {
             this.skip();
             return;
