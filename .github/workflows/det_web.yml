@@ -125,3 +125,32 @@ jobs:
           name: ruffle-det-selfhosted
           path: web/packages/selfhosted/dist/
           if-no-files-found: error
+
+  playwright-cross-browser-e2e:
+    name: Playwright Multi-Browser & Cross-Session Transfer E2E (Chromium, Firefox, WebKit)
+    needs: [ web-wasm-build-and-e2e ]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Download drop-in selfhosted build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ruffle-det-selfhosted
+          path: downloaded-selfhosted-dist
+      - name: Install Playwright & browsers (Chromium, Firefox, WebKit)
+        run: |
+          mkdir -p /tmp/pw-runner
+          npm --prefix /tmp/pw-runner install --no-save playwright-core
+          /tmp/pw-runner/node_modules/.bin/playwright-core install --with-deps chromium firefox webkit
+      - name: Run cross-browser & cross-session Playwright E2E suite
+        env:
+          PLAYWRIGHT_MODULE: /tmp/pw-runner/node_modules/playwright-core
+        run: |
+          node web/packages/selfhosted/test/cross-browser-determinism.mjs \
+            --dist=downloaded-selfhosted-dist \
+            --swfs=tests/tests/swfs \
+            --browsers=chromium,firefox,webkit

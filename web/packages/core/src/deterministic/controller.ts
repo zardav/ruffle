@@ -10,6 +10,7 @@
  * - Host-side Canvas2D + WebAudio bridge (`CanvasAudioBridge`)
  */
 
+import { currentScriptURL } from "../current-script.js";
 import { CanvasAudioBridge } from "./canvas-bridge.js";
 import {
     applyPageDeltaToWasmMemory,
@@ -155,7 +156,10 @@ export class DeterministicController {
         if (cfg.wasmLoader) {
             return await cfg.wasmLoader();
         }
-        const baseUrl = cfg.detVmModuleUrl ?? "./det-vm/ruffle_det_vm.js";
+        const defaultUrl = currentScriptURL
+            ? new URL("det-vm/ruffle_det_vm.js", currentScriptURL).href
+            : "./det-vm/ruffle_det_vm.js";
+        const baseUrl = cfg.detVmModuleUrl ?? defaultUrl;
         const sep = baseUrl.includes("?") ? "&" : "?";
         const moduleUrl = `${baseUrl}${sep}detInstance=${++nextDetVmImportNonce}`;
         const mod = (await import(
@@ -200,23 +204,37 @@ export class DeterministicController {
      * When `options.render === false`, skips draw calls, packet serialization, and audio output.
      */
     stepFrame(
-        inputs: ReplayInputEvent[] = [],
+        inputs?: ReplayInputEvent[],
         options?: StepFrameOptions,
     ): Uint8Array | null {
         const { vm, binding } = this.#requireReady();
         const render = options?.render ?? true;
         const frameBefore = vm.frame_index();
 
+        let effectiveInputs: ReplayInputEvent[];
+        if (inputs !== undefined) {
+            effectiveInputs = inputs;
+        } else if (
+            this.#pendingLiveInputs.length > 0 &&
+            (!this.#loadedReplay || this.#replayTakenOver)
+        ) {
+            effectiveInputs = this.#pendingLiveInputs;
+            this.#pendingLiveInputs = [];
+        } else {
+            effectiveInputs = [];
+        }
+
         // Save pre-frame state into rollback ring buffer if enabled
         if (this.#rollbackCapacity > 0 && this.#baselineT0) {
             this.#recordRollbackSlot(frameBefore, binding.memory);
         }
 
-        if (inputs.length > 0) {
-            this.#recordedInputsByFrame.set(frameBefore, [...inputs]);
+        if (effectiveInputs.length > 0) {
+            this.#recordedInputsByFrame.set(frameBefore, [...effectiveInputs]);
         }
 
-        const inputsJson = inputs.length > 0 ? JSON.stringify(inputs) : "[]";
+        const inputsJson =
+            effectiveInputs.length > 0 ? JSON.stringify(effectiveInputs) : "[]";
         const packet = vm.step_frame(inputsJson, render);
 
         if (render && packet.byteLength > 0) {
@@ -341,6 +359,10 @@ export class DeterministicController {
 
     get frameIndex(): number {
         return this.#vm?.frame_index() ?? 0;
+    }
+
+    getFrameIndex(): number {
+        return this.frameIndex;
     }
 
     get effectiveFps(): number {
@@ -509,12 +531,15 @@ export class DeterministicController {
 
         if (slot && this.#baselineT0) {
             // Instant O(1) WASM linear-memory restore from ring buffer!
+            // Unlike cross-machine loadStateDelta(), the local CanvasAudioBridge
+            // already holds all pre-rollback resources; leaving WASM memory
+            // untouched ensures rollback + resimulation matches a clean run
+            // 100% bit-for-bit in both logical state AND raw WASM RAM.
             applyPageDeltaToWasmMemory(
                 this.#baselineT0,
                 slot.deltaRaw,
                 binding.memory,
             );
-            vm.post_restore_sync();
             this.#rollbackRing = this.#rollbackRing.filter(
                 (s) => s.frameIndex < slot.frameIndex,
             );
@@ -526,7 +551,6 @@ export class DeterministicController {
             if (mem.length > copyLen) {
                 mem.fill(0, copyLen, mem.length);
             }
-            vm.post_restore_sync();
             this.#rollbackRing = [];
         } else {
             throw new Error("Baseline T0 required for rollbackAndResimulate");

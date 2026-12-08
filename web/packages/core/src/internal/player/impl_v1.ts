@@ -159,6 +159,14 @@ export class PlayerV1Impl implements PlayerV1 {
         return this.#detHost.getStateHash();
     }
 
+    getLogicalStateHash(): string {
+        return this.#detHost.getLogicalStateHash();
+    }
+
+    getFrameIndex(): number {
+        return this.#detHost.getFrameIndex();
+    }
+
     async exportReplay(): Promise<Uint8Array> {
         return await this.#detHost.exportReplay();
     }

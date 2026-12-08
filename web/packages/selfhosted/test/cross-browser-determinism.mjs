@@ -1,0 +1,702 @@
+#!/usr/bin/env node
+/**
+ * Real Multi-Browser & Cross-Session Playwright E2E Test Suite
+ * for the drop-in self-hosted Deterministic Ruffle Web bundle (`ruffle.js` + `det-vm/`).
+ *
+ * Verifies across independent browser engines (Chromium, Firefox, WebKit) and
+ * completely terminated/separate browser sessions:
+ *   1. Drop-in `<script src="/ruffle/ruffle.js">` auto-resolves `det-vm/` from nested paths
+ *      and mounts a visible Shadow DOM `<canvas>` (550x400) with real rendered pixels.
+ *   2. Cross-session `saveStateDelta()` -> `loadStateDelta()` (`fast-delta`, <1 MB) parity.
+ *   3. Bidirectional cross-browser `saveStateDelta()` transfer (Chromium <-> Firefox <-> WebKit)
+ *      with 100% bit-for-bit identical raw WASM RAM (`getStateHash`) & `getLogicalStateHash`,
+ *      continuing deterministically for +60/+40 frames post-restore.
+ *   4. Cross-browser replay transfer (`exportReplay()` <10 KB/min -> `loadReplay()` + `seekReplay()`
+ *      + `takeOverReplay()`) including real DOM `page.mouse` & `page.keyboard` input capture.
+ *   5. Cross-version save-state survival (tampered `wasm_build_id` -> Layer-1 recipe recovery).
+ *   6. Cross-browser `rollbackAndResimulate()` bit-for-bit raw WASM RAM match vs clean reference.
+ *   7. Normal non-deterministic `<ruffle-player>` regression check in every browser engine.
+ */
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { strict as assert } from "node:assert";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = fileURLToPath(new URL(".", import.meta.url));
+const repoRoot = path.resolve(__dirname, "../../../..");
+
+function getArg(prefix, envKey, fallback) {
+    const found = process.argv.find((a) => a.startsWith(prefix));
+    if (found) {
+        return found.slice(prefix.length);
+    }
+    if (envKey && process.env[envKey]) {
+        return process.env[envKey];
+    }
+    return fallback;
+}
+
+const DIST_DIR = path.resolve(
+    getArg(
+        "--dist=",
+        "RUFFLE_DIST_DIR",
+        path.resolve(__dirname, "../dist"),
+    ),
+);
+const SWF_ROOT = path.resolve(
+    getArg(
+        "--swfs=",
+        "RUFFLE_SWF_ROOT",
+        path.join(repoRoot, "tests/tests/swfs"),
+    ),
+);
+const BROWSERS = getArg(
+    "--browsers=",
+    "PLAYWRIGHT_BROWSERS",
+    "chromium,firefox,webkit",
+)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+async function loadPlaywright() {
+    const explicit = process.env.PLAYWRIGHT_MODULE;
+    if (explicit) {
+        const req = createRequire(import.meta.url);
+        return req(explicit);
+    }
+    for (const modName of ["playwright-core", "playwright"]) {
+        try {
+            return await import(modName);
+        } catch {
+            // try next
+        }
+    }
+    throw new Error(
+        "Could not import playwright-core or playwright. Install playwright-core or set PLAYWRIGHT_MODULE.",
+    );
+}
+
+const playwright = await loadPlaywright();
+
+if (!fs.existsSync(path.join(DIST_DIR, "ruffle.js"))) {
+    throw new Error(`Missing ruffle.js in DIST_DIR: ${DIST_DIR}`);
+}
+if (!fs.existsSync(path.join(DIST_DIR, "det-vm", "ruffle_det_vm_bg.wasm"))) {
+    throw new Error(`Missing det-vm/ruffle_det_vm_bg.wasm in DIST_DIR: ${DIST_DIR}`);
+}
+
+const MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".json": "application/json",
+    ".swf": "application/x-shockwave-flash",
+};
+
+const HARNESS_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Deterministic Ruffle Cross-Browser Harness</title>
+  <style>
+    body { margin: 0; background: #111; }
+    #stage { width: 550px; height: 400px; display: block; }
+  </style>
+  <script src="/ruffle/ruffle.js"></script>
+</head>
+<body>
+  <div id="mount"></div>
+  <script>
+    window.__bootDet = async ({ swfUrl, seed, startEpochMs, fixedFps }) => {
+      const mount = document.getElementById("mount");
+      mount.innerHTML = "";
+      const p = window.RufflePlayer.newest().createPlayer();
+      p.id = "stage";
+      mount.appendChild(p);
+      p.configureDeterminism({ seed: BigInt(seed), startEpochMs, fixedFps });
+      await p.load({ url: swfUrl });
+      window.__p = p;
+      return {
+        stateHash: p.getStateHash(),
+        logicalHash: p.getLogicalStateHash(),
+        frameIndex: p.getFrameIndex(),
+      };
+    };
+
+    window.__bootNormal = async (swfUrl) => {
+      const mount = document.getElementById("mount");
+      mount.innerHTML = "";
+      const p = window.RufflePlayer.newest().createPlayer();
+      p.id = "stage";
+      mount.appendChild(p);
+      await p.load({ url: swfUrl });
+      window.__p = p;
+      return { loaded: true, hasShadow: Boolean(p.shadowRoot) };
+    };
+
+    window.__toB64 = (u8) => {
+      let s = "";
+      for (let i = 0; i < u8.length; i += 0x8000) {
+        s += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+      }
+      return btoa(s);
+    };
+
+    window.__fromB64 = (b64) => {
+      const bin = atob(b64);
+      const u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      return u;
+    };
+
+    window.__stepRange = (startFrame, count, renderLastOnly = true) => {
+      const p = window.__p;
+      for (let i = 0; i < count; i++) {
+        const f = startFrame + i;
+        const evs = [];
+        if (f % 15 === 2) evs.push({ kind: "mouse_move", x: (f * 11) % 500, y: (f * 7) % 350 });
+        if (f % 40 === 10) evs.push({ kind: "mouse_down", x: 120, y: 90, button: 0 });
+        if (f % 40 === 14) evs.push({ kind: "mouse_up", x: 120, y: 90, button: 0 });
+        if (f % 50 === 20) evs.push({ kind: "key_down", code: "Space", key: " ", location: 0 });
+        if (f % 50 === 25) evs.push({ kind: "key_up", code: "Space", key: " ", location: 0 });
+        const render = renderLastOnly ? (i === count - 1) : true;
+        p.stepFrame(evs, { render });
+      }
+      return {
+        stateHash: p.getStateHash(),
+        logicalHash: p.getLogicalStateHash(),
+        frameIndex: p.getFrameIndex(),
+      };
+    };
+
+    window.__canvasStats = () => {
+      const p = window.__p;
+      const c = p.shadowRoot?.querySelector("canvas") || p.querySelector("canvas");
+      if (!c) return { found: false };
+      const rect = c.getBoundingClientRect();
+      const ctx = c.getContext("2d");
+      let nonZeroSampled = 0;
+      if (ctx && c.width > 0 && c.height > 0) {
+        const data = ctx.getImageData(0, 0, c.width, c.height).data;
+        for (let i = 0; i < data.length; i += 16) {
+          if (data[i] || data[i + 1] || data[i + 2] || data[i + 3]) {
+            nonZeroSampled++;
+          }
+        }
+      }
+      return {
+        found: true,
+        inShadow: Boolean(p.shadowRoot?.contains(c)),
+        w: c.width,
+        h: c.height,
+        rectW: Math.round(rect.width),
+        rectH: Math.round(rect.height),
+        nonZeroSampled,
+      };
+    };
+  </script>
+</body>
+</html>`;
+
+const server = http.createServer((req, res) => {
+    const cleanUrl = (req.url || "/").split("?")[0];
+    if (cleanUrl === "/" || cleanUrl === "/app/play/index.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(HARNESS_HTML);
+        return;
+    }
+    const fp = cleanUrl.startsWith("/ruffle/")
+        ? path.join(DIST_DIR, cleanUrl.slice("/ruffle/".length))
+        : cleanUrl.startsWith("/swfs/")
+          ? path.join(SWF_ROOT, cleanUrl.slice("/swfs/".length))
+          : null;
+    if (!fp || !fs.existsSync(fp) || fs.statSync(fp).isDirectory()) {
+        res.writeHead(404);
+        res.end("Not Found: " + cleanUrl);
+        return;
+    }
+    res.writeHead(200, {
+        "Content-Type": MIME[path.extname(fp)] || "application/octet-stream",
+    });
+    fs.createReadStream(fp).pipe(res);
+});
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+async function runInBrowser(engineName, pagePath, fn) {
+    const launcher = playwright[engineName];
+    if (!launcher) {
+        throw new Error(`Unknown Playwright browser engine: ${engineName}`);
+    }
+    const browser = await launcher.launch();
+    try {
+        const ctx = await browser.newContext({
+            viewport: { width: 800, height: 600 },
+        });
+        const page = await ctx.newPage();
+        const errs = [];
+        page.on("pageerror", (e) => errs.push(`pageerror: ${e.message}`));
+        page.on("console", (m) => {
+            if (m.type() === "error") {
+                errs.push(`console.error: ${m.text()}`);
+            }
+        });
+        await page.goto(`${baseUrl}${pagePath}`, { waitUntil: "load" });
+        const out = await fn(page);
+        assert.strictEqual(
+            errs.length,
+            0,
+            `${engineName} runtime errors: ${errs.join(" | ")}`,
+        );
+        await ctx.close();
+        return out;
+    } finally {
+        await browser.close();
+    }
+}
+
+const SWFS = [
+    { name: "AVM1-mouse_events", url: "/swfs/avm1/mouse_events/test.swf" },
+    {
+        name: "AVM2-dictionary_foreach",
+        url: "/swfs/avm2/dictionary_foreach/test.swf",
+    },
+    {
+        name: "AVM2-bitmapdata_colortransform",
+        url: "/swfs/avm2/bitmapdata_colortransform/test.swf",
+    },
+];
+
+const primaryEngine = BROWSERS[0];
+const peerEngines = BROWSERS.slice(1);
+
+console.log(
+    `Starting Cross-Browser Deterministic Ruffle Playwright E2E Suite`,
+);
+console.log(`  DIST_DIR : ${DIST_DIR}`);
+console.log(`  SWF_ROOT : ${SWF_ROOT}`);
+console.log(`  BROWSERS : ${BROWSERS.join(", ")}`);
+
+try {
+    for (const swf of SWFS) {
+        console.log(`\n=== SWF: ${swf.name} (${swf.url}) ===`);
+        const cfg = {
+            swfUrl: swf.url,
+            seed: "777777123456",
+            startEpochMs: 1712345678900,
+            fixedFps: 60,
+        };
+
+        // 1. Primary browser Session 1 (nested page path /app/play/index.html to verify drop-in URL resolution)
+        const s1 = await runInBrowser(
+            primaryEngine,
+            "/app/play/index.html",
+            async (page) => {
+                await page.evaluate((c) => window.__bootDet(c), cfg);
+                const step180 = await page.evaluate(() =>
+                    window.__stepRange(0, 180, true),
+                );
+                const canvas180 = await page.evaluate(() =>
+                    window.__canvasStats(),
+                );
+                const exported = await page.evaluate(async () => {
+                    const st = await window.__p.saveStateDelta();
+                    const rp = await window.__p.exportReplay();
+                    return {
+                        stB64: window.__toB64(st),
+                        stLen: st.byteLength,
+                        rpB64: window.__toB64(rp),
+                        rpLen: rp.byteLength,
+                    };
+                });
+
+                // Real DOM user input capture on visible Shadow DOM <canvas> -> exportReplay()
+                await page.evaluate((c) => window.__bootDet(c), cfg);
+                await page.evaluate(() => window.__p.stepFrame([], { render: true }));
+                await page.mouse.move(140, 110);
+                await page.mouse.click(140, 110);
+                await page.evaluate(() => window.__p.stepFrame(undefined, { render: true }));
+                await page.keyboard.down("Space");
+                await page.evaluate(() => window.__p.stepFrame(undefined, { render: true }));
+                await page.keyboard.up("Space");
+                const domRec = await page.evaluate(async () => {
+                    for (let i = 0; i < 12; i++) {
+                        window.__p.stepFrame(undefined, { render: true });
+                    }
+                    const rp = await window.__p.exportReplay();
+                    return {
+                        logicalHash: window.__p.getLogicalStateHash(),
+                        frameIndex: window.__p.getFrameIndex(),
+                        rpB64: window.__toB64(rp),
+                        rpLen: rp.byteLength,
+                    };
+                });
+
+                // Clean reference run for rollback comparison (30 frames)
+                await page.evaluate((c) => window.__bootDet(c), cfg);
+                const rbRef = await page.evaluate(() => {
+                    const p = window.__p;
+                    for (let f = 0; f < 30; f++) {
+                        const evs =
+                            f === 22
+                                ? [
+                                      {
+                                          kind: "key_down",
+                                          code: "ArrowRight",
+                                          key: "ArrowRight",
+                                          location: 0,
+                                      },
+                                  ]
+                                : [];
+                        p.stepFrame(evs, { render: f === 29 });
+                    }
+                    return {
+                        stateHash: p.getStateHash(),
+                        logicalHash: p.getLogicalStateHash(),
+                    };
+                });
+
+                return { step180, canvas180, exported, domRec, rbRef };
+            },
+        );
+
+        assert.strictEqual(s1.canvas180.found, true, "Canvas not found");
+        assert.strictEqual(
+            s1.canvas180.inShadow,
+            true,
+            "Deterministic canvas must be mounted inside <ruffle-player> Shadow DOM #container",
+        );
+        assert.strictEqual(
+            s1.canvas180.rectW,
+            550,
+            `Expected visible 550px canvas width, got ${s1.canvas180.rectW}`,
+        );
+        assert.strictEqual(
+            s1.canvas180.rectH,
+            400,
+            `Expected visible 400px canvas height, got ${s1.canvas180.rectH}`,
+        );
+        assert.ok(
+            s1.canvas180.nonZeroSampled > 0,
+            "Expected non-blank rendered pixels on Canvas2D",
+        );
+        assert.ok(
+            s1.exported.stLen < 1024 * 1024,
+            `Save state exceeded 1 MB budget: ${s1.exported.stLen} bytes`,
+        );
+        assert.ok(
+            s1.exported.rpLen < 10 * 1024,
+            `Replay exceeded 10 KB budget: ${s1.exported.rpLen} bytes`,
+        );
+        console.log(
+            `  [${primaryEngine} S1] visible ${s1.canvas180.rectW}x${s1.canvas180.rectH} shadow canvas OK, save=${s1.exported.stLen}B, replay=${s1.exported.rpLen}B, domReplay=${s1.domRec.rpLen}B`,
+        );
+
+        // 2. Primary browser Session 2 (brand-new process & incognito context): cross-session restore
+        const s2 = await runInBrowser(primaryEngine, "/", async (page) => {
+            await page.evaluate((c) => window.__bootDet(c), cfg);
+            const restored = await page.evaluate(async (b64) => {
+                const r = await window.__p.loadStateDelta(
+                    window.__fromB64(b64),
+                );
+                return {
+                    r,
+                    stateHash: window.__p.getStateHash(),
+                    logicalHash: window.__p.getLogicalStateHash(),
+                    canvas: window.__canvasStats(),
+                };
+            }, s1.exported.stB64);
+            const step240 = await page.evaluate(() =>
+                window.__stepRange(180, 60, true),
+            );
+            return { restored, step240 };
+        });
+
+        assert.strictEqual(s2.restored.r.mode, "fast-delta");
+        assert.strictEqual(s2.restored.r.frameIndex, 180);
+        assert.strictEqual(s2.restored.logicalHash, s1.step180.logicalHash);
+        assert.ok(s2.restored.canvas.nonZeroSampled > 0);
+        console.log(
+            `  [${primaryEngine} S2] cross-session fast-delta OK: hash=${s2.restored.stateHash}, @240=${s2.step240.stateHash}`,
+        );
+
+        // 3. Every peer browser engine (Firefox, WebKit):
+        //    - Cross-browser saveStateDelta transfer (primary -> peer) + +60 frames
+        //    - Reverse saveStateDelta transfer (peer -> primary) + +40 frames
+        //    - Cross-browser replay transfer (programmatic AND real DOM mouse/key replay!) + seek + takeOver
+        //    - Cross-version Layer-1 recipe recovery
+        //    - Cross-browser rollbackAndResimulate vs primary clean reference
+        for (const peer of peerEngines) {
+            const peerRes = await runInBrowser(
+                peer,
+                "/app/play/index.html",
+                async (page) => {
+                    // 3a. Load primary's saveStateDelta -> verify bit-for-bit parity at 180 & 240
+                    await page.evaluate((c) => window.__bootDet(c), cfg);
+                    const restored = await page.evaluate(async (b64) => {
+                        const r = await window.__p.loadStateDelta(
+                            window.__fromB64(b64),
+                        );
+                        return {
+                            r,
+                            stateHash: window.__p.getStateHash(),
+                            logicalHash: window.__p.getLogicalStateHash(),
+                            canvas: window.__canvasStats(),
+                        };
+                    }, s1.exported.stB64);
+                    const step240 = await page.evaluate(() =>
+                        window.__stepRange(180, 60, true),
+                    );
+
+                    // Export peer's saveStateDelta at frame 240 for reverse transfer back to primary
+                    const peerSave240 = await page.evaluate(async () => {
+                        const st = await window.__p.saveStateDelta();
+                        return {
+                            stB64: window.__toB64(st),
+                            stLen: st.byteLength,
+                        };
+                    });
+                    const peerPostRev280 = await page.evaluate(async (b64) => {
+                        await window.__p.loadStateDelta(window.__fromB64(b64));
+                        return window.__stepRange(240, 40, true);
+                    }, peerSave240.stB64);
+
+                    // 3b. Cross-browser replay transfer (starting from deliberately different initial seed/fps!)
+                    await page.evaluate(
+                        (c) =>
+                            window.__bootDet({
+                                ...c,
+                                seed: "1",
+                                startEpochMs: 0,
+                                fixedFps: 30,
+                            }),
+                        cfg,
+                    );
+                    const replayRes = await page.evaluate(async (b64) => {
+                        const p = window.__p;
+                        const header = await p.loadReplay(
+                            window.__fromB64(b64),
+                        );
+                        await p.seekReplay(180);
+                        const stateHash = p.getStateHash();
+                        const logicalHash = p.getLogicalStateHash();
+                        p.takeOverReplay();
+                        const rs = p.getReplayState();
+                        return {
+                            totalFrames: header.total_frames,
+                            stateHash,
+                            logicalHash,
+                            takenOver: rs.takenOver,
+                        };
+                    }, s1.exported.rpB64);
+
+                    // 3c. Cross-browser real DOM input replay transfer!
+                    const domReplayRes = await page.evaluate(async (b64) => {
+                        const p = window.__p;
+                        const header = await p.loadReplay(
+                            window.__fromB64(b64),
+                        );
+                        await p.seekReplay(header.total_frames);
+                        return {
+                            totalFrames: header.total_frames,
+                            logicalHash: p.getLogicalStateHash(),
+                        };
+                    }, s1.domRec.rpB64);
+
+                    // 3d. Cross-version Layer-1 recovery (tampered wasm_build_id)
+                    const crossVer = await page.evaluate(async (b64) => {
+                        const bytes = window.__fromB64(b64);
+                        const needle = new TextEncoder().encode(
+                            "ruffle-det-vm-",
+                        );
+                        let idx = -1;
+                        for (
+                            let i = 6;
+                            i < Math.min(bytes.length - needle.length, 64);
+                            i++
+                        ) {
+                            let ok = true;
+                            for (let j = 0; j < needle.length; j++) {
+                                if (bytes[i + j] !== needle[j]) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (ok) {
+                                idx = i;
+                                break;
+                            }
+                        }
+                        if (idx < 0) {
+                            throw new Error("Missing wasm_build_id in RFSS");
+                        }
+                        bytes[idx + needle.length] ^= 0x01;
+                        const r = await window.__p.loadStateDelta(bytes);
+                        return {
+                            r,
+                            stateHash: window.__p.getStateHash(),
+                            logicalHash: window.__p.getLogicalStateHash(),
+                        };
+                    }, s1.exported.stB64);
+
+                    // 3e. Cross-browser rollback & resimulate
+                    await page.evaluate((c) => window.__bootDet(c), cfg);
+                    const rb = await page.evaluate(async () => {
+                        const p = window.__p;
+                        p.enableRollbackBuffer(20);
+                        for (let f = 0; f < 30; f++) {
+                            const evs =
+                                f >= 20
+                                    ? [{ kind: "mouse_move", x: 400, y: 300 }]
+                                    : [];
+                            p.stepFrame(evs, { render: false });
+                        }
+                        const corrected = {};
+                        for (let f = 20; f < 30; f++) {
+                            corrected[f] =
+                                f === 22
+                                    ? [
+                                          {
+                                              kind: "key_down",
+                                              code: "ArrowRight",
+                                              key: "ArrowRight",
+                                              location: 0,
+                                          },
+                                      ]
+                                    : [];
+                        }
+                        await p.rollbackAndResimulate(20, corrected);
+                        return {
+                            stateHash: p.getStateHash(),
+                            logicalHash: p.getLogicalStateHash(),
+                        };
+                    });
+
+                    return {
+                        restored,
+                        step240,
+                        peerSave240,
+                        peerPostRev280,
+                        replayRes,
+                        domReplayRes,
+                        crossVer,
+                        rb,
+                    };
+                },
+            );
+
+            assert.strictEqual(peerRes.restored.r.mode, "fast-delta");
+            assert.strictEqual(peerRes.restored.r.frameIndex, 180);
+            assert.strictEqual(peerRes.restored.canvas.inShadow, true);
+            assert.strictEqual(peerRes.restored.canvas.rectW, 550);
+            assert.strictEqual(peerRes.restored.canvas.rectH, 400);
+            assert.ok(peerRes.restored.canvas.nonZeroSampled > 0);
+            assert.strictEqual(
+                peerRes.restored.stateHash,
+                s2.restored.stateHash,
+                `${primaryEngine} -> ${peer} loadStateDelta raw RAM hash mismatch`,
+            );
+            assert.strictEqual(
+                peerRes.restored.logicalHash,
+                s2.restored.logicalHash,
+            );
+            assert.strictEqual(
+                peerRes.step240.stateHash,
+                s2.step240.stateHash,
+                `${primaryEngine} -> ${peer} diverged at frame 240`,
+            );
+            assert.strictEqual(peerRes.replayRes.totalFrames, 180);
+            assert.strictEqual(
+                peerRes.replayRes.stateHash,
+                s1.step180.stateHash,
+                `${primaryEngine} -> ${peer} replay seek(180) raw RAM hash mismatch`,
+            );
+            assert.strictEqual(
+                peerRes.replayRes.logicalHash,
+                s1.step180.logicalHash,
+            );
+            assert.strictEqual(peerRes.replayRes.takenOver, true);
+            assert.strictEqual(
+                peerRes.domReplayRes.totalFrames,
+                s1.domRec.frameIndex,
+            );
+            assert.strictEqual(
+                peerRes.domReplayRes.logicalHash,
+                s1.domRec.logicalHash,
+                `${primaryEngine} -> ${peer} real DOM input replay mismatch`,
+            );
+            assert.strictEqual(
+                peerRes.crossVer.r.mode,
+                "cross-version-recipe",
+            );
+            assert.strictEqual(
+                peerRes.crossVer.stateHash,
+                s1.step180.stateHash,
+            );
+            assert.strictEqual(
+                peerRes.rb.stateHash,
+                s1.rbRef.stateHash,
+                `${peer} rollback raw WASM RAM != ${primaryEngine} clean reference`,
+            );
+            assert.strictEqual(
+                peerRes.rb.logicalHash,
+                s1.rbRef.logicalHash,
+            );
+
+            // Reverse direction: peer's saveStateDelta -> fresh primary session +40 frames!
+            const rev = await runInBrowser(primaryEngine, "/", async (page) => {
+                await page.evaluate((c) => window.__bootDet(c), cfg);
+                return await page.evaluate(async (b64) => {
+                    const r = await window.__p.loadStateDelta(
+                        window.__fromB64(b64),
+                    );
+                    const step280 = window.__stepRange(240, 40, true);
+                    return { r, step280 };
+                }, peerRes.peerSave240.stB64);
+            });
+            assert.strictEqual(rev.r.mode, "fast-delta");
+            assert.strictEqual(rev.r.frameIndex, 240);
+            assert.strictEqual(
+                rev.step280.stateHash,
+                peerRes.peerPostRev280.stateHash,
+                `${peer} -> ${primaryEngine} reverse transfer diverged at 280`,
+            );
+            assert.strictEqual(
+                rev.step280.logicalHash,
+                peerRes.peerPostRev280.logicalHash,
+            );
+
+            console.log(
+                `  [${primaryEngine} <-> ${peer}] ALL cross-browser transfers bit-for-bit OK (save=${peerRes.peerSave240.stLen}B, rev@280=${rev.step280.stateHash}, rb=${peerRes.rb.stateHash})`,
+            );
+        }
+    }
+
+    // 4. Normal non-deterministic <ruffle-player> sanity check in every browser engine
+    console.log(`\n=== Normal Non-Deterministic <ruffle-player> Check ===`);
+    for (const engine of BROWSERS) {
+        const res = await runInBrowser(engine, "/", async (page) => {
+            return await page.evaluate(() =>
+                window.__bootNormal("/swfs/avm1/mouse_events/test.swf"),
+            );
+        });
+        assert.strictEqual(res.loaded, true);
+        assert.strictEqual(res.hasShadow, true);
+        console.log(
+            `  [${engine}] Normal <ruffle-player> loaded cleanly with zero errors`,
+        );
+    }
+
+    console.log(
+        `\nALL MULTI-BROWSER & CROSS-SESSION PLAYWRIGHT E2E TESTS PASSED (${BROWSERS.join(", ")})!`,
+    );
+} finally {
+    server.close();
+}

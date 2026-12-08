@@ -175,7 +175,23 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
                 canvas.style.width = "100%";
                 canvas.style.height = "100%";
                 canvas.style.display = "block";
-                this.appendChild(canvas);
+                canvas.style.position = "relative";
+                canvas.style.zIndex = "1";
+                const shadowContainer =
+                    this.shadowRoot?.querySelector("#container") ?? null;
+                if (shadowContainer) {
+                    const playBtn = shadowContainer.querySelector("#play-button");
+                    if (playBtn instanceof HTMLElement) {
+                        playBtn.style.display = "none";
+                    }
+                    const unmute = shadowContainer.querySelector("#unmute-overlay");
+                    if (unmute instanceof HTMLElement) {
+                        unmute.style.display = "none";
+                    }
+                    shadowContainer.appendChild(canvas);
+                } else {
+                    this.appendChild(canvas);
+                }
                 this.#detCanvas = canvas;
             }
             controller.attachCanvas(this.#detCanvas);
@@ -221,6 +237,14 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
 
     getStateHash(): string {
         return this.#requireDetController().getStateHash();
+    }
+
+    getLogicalStateHash(): string {
+        return this.#requireDetController().getLogicalStateHash();
+    }
+
+    getFrameIndex(): number {
+        return this.#requireDetController().getFrameIndex();
     }
 
     async exportReplay(): Promise<Uint8Array> {

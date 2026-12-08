@@ -143,6 +143,8 @@ export interface DeterministicPlayerAPI {
     saveStateDelta(): Promise<Uint8Array>;
     loadStateDelta(blob: Uint8Array): Promise<LoadStateResult>;
     getStateHash(): string;
+    getLogicalStateHash(): string;
+    getFrameIndex(): number;
     exportReplay(): Promise<Uint8Array>;
     loadReplay(blob: Uint8Array): Promise<ReplayHeader>;
     playReplay(): void;
