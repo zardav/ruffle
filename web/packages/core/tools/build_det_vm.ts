@@ -79,7 +79,7 @@ run(
 
 const outWasm = path.join(outDir, "ruffle_det_vm_bg.wasm");
 if (process.env["SKIP_WASM_OPT"] !== "1" && hasCommand("wasm-opt")) {
-    run("wasm-opt", ["-O", "-o", outWasm, outWasm], repoRoot);
+    run("wasm-opt", ["-Oz", "-o", outWasm, outWasm], repoRoot);
 }
 
 const wasmBytes = readFileSync(outWasm);

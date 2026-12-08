@@ -1,6 +1,6 @@
 /**
  * Public TypeScript types for deterministic Ruffle execution, shareable replays,
- * cross-machine portable save states, and rollback frame stepping.
+ * cross-machine portable save states, virtual asset bundles, and rollback frame stepping.
  */
 
 export interface DeterminismConfig {
@@ -12,15 +12,39 @@ export interface DeterminismConfig {
     fixedFps?: number;
     /** Optional custom URL or path to `ruffle_det_vm.js` / `ruffle_det_vm_bg.wasm`. */
     detVmModuleUrl?: string;
-    /** Optional explicit URL or binary bytes for `ruffle_det_vm_bg.wasm`. */
-    detVmWasmSource?: string | URL | ArrayBuffer | Uint8Array;
+    /** Optional explicit URL, binary bytes, or pre-compiled WebAssembly.Module for `ruffle_det_vm_bg.wasm`. */
+    detVmWasmSource?:
+        | string
+        | URL
+        | ArrayBuffer
+        | Uint8Array
+        | WebAssembly.Module;
     /** Optional git commit hash stamped into exported save states and replays. */
     ruffleCommit?: string;
     /** Optional pre-loaded WASM module loader factory (primarily for tests/bundlers). */
     wasmLoader?: () => Promise<DetVmWasmBinding>;
+    /**
+     * Optional periodic replay checkpoint interval in frames (0 or omitted = disabled).
+     * When set (e.g. `120`), captures compressed 4 KB page-delta keyframes in JS heap
+     * so `seekReplay()` can jump directly to the nearest compatible checkpoint.
+     */
+    checkpointIntervalFrames?: number;
+    /**
+     * Optional rollback ring-buffer snapshot interval in frames (default: `1`).
+     * Higher values (e.g. `4` or `5`) save memory/CPU during live play by snapping every
+     * N frames and fast-forwarding the tiny delta during `rollbackAndResimulate()`.
+     */
+    rollbackSnapshotInterval?: number;
+    /**
+     * Optional immutable virtual asset bundle (`url -> bytes`) for deterministic
+     * multi-SWF `Loader`/`loadMovie` and `URLLoader` requests.
+     */
+    virtualAssets?: Record<string, Uint8Array>;
+    /** Optional JSON-serializable replay metadata stored in TLV tag `0x0002`. */
+    replayMetadata?: Record<string, unknown>;
 }
 
-export type ReplayInputEvent =
+export type ReplayInputEventBase =
     | { kind: "mouse_move"; x: number; y: number }
     | { kind: "mouse_down"; x: number; y: number; button: number }
     | { kind: "mouse_up"; x: number; y: number; button: number }
@@ -32,6 +56,11 @@ export type ReplayInputEvent =
     | { kind: "focus_gained" }
     | { kind: "focus_lost" };
 
+export type ReplayInputEvent = ReplayInputEventBase & {
+    /** Optional netplay player slot (`0..255`, default `0`). Preserved in `RFRP` TLV `0x0003`. */
+    playerId?: number;
+};
+
 export interface StepFrameOptions {
     /** When false, skips GPU/Canvas2D draw calls and WebAudio output for fast-forward/rollback. */
     render?: boolean;
@@ -42,6 +71,7 @@ export interface SaveStateHeader {
     wasm_build_id: string;
     ruffle_commit: string;
     swf_sha256: string;
+    asset_manifest_sha256?: string | null;
     frame_index: number;
     seed_lo: number;
     seed_hi: number;
@@ -54,11 +84,25 @@ export interface SaveStateHeader {
     sol_count: number;
 }
 
+export interface ReplayCheckpointMeta {
+    frame_index: number;
+    state_hash: string;
+    byte_len: number;
+}
+
+export interface StampedReplayEvent {
+    frame: number;
+    player_id: number;
+    event: ReplayInputEventBase;
+}
+
 export interface ReplayHeader {
     format_version: number;
     wasm_build_id: string;
     ruffle_commit: string;
     swf_sha256: string;
+    asset_manifest_sha256?: string | null;
+    metadata_json?: string | null;
     seed_lo: number;
     seed_hi: number;
     start_epoch_ms: number;
@@ -66,7 +110,9 @@ export interface ReplayHeader {
     total_frames: number;
     event_count: number;
     checkpoint_count: number;
+    checkpoints?: ReplayCheckpointMeta[];
     events_by_frame: Array<[number, ReplayInputEvent[]]>;
+    stamped_events?: StampedReplayEvent[];
     initial_sols: Array<[string, number[]]>;
 }
 
@@ -83,6 +129,7 @@ export interface ReplayPlaybackState {
     currentFrame: number;
     totalFrames: number;
     takenOver: boolean;
+    lastSeekUsedCheckpoint: boolean;
 }
 
 export interface WasmDetVmInstance {
@@ -91,13 +138,29 @@ export interface WasmDetVmInstance {
     effective_fps(): number;
     frame_index(): number;
     swf_sha256_hex(): string;
+    asset_manifest_sha256_hex?(): string;
     logical_state_hash_hex(): string;
     wasm_build_id(): string;
+    step_frame_empty?(render: boolean): Uint8Array;
+    step_frame_bin?(batchBytes: Uint8Array, render: boolean): Uint8Array;
     step_frame(inputsJson: string, render: boolean): Uint8Array;
     prepare_for_snapshot(): void;
     post_restore_sync(): void;
     render_current_frame(): Uint8Array;
+    export_replay_with_log?(
+        eventsJson: string,
+        checkpointsBin: Uint8Array,
+        metadataJson: string,
+    ): Uint8Array;
     export_replay(): Uint8Array;
+    export_save_state_with_log?(
+        pageDeltaGz: Uint8Array,
+        rawMemLen: number,
+        memHashLo: number,
+        memHashHi: number,
+        eventsJson: string,
+        metadataJson: string,
+    ): Uint8Array;
     export_save_state(
         pageDeltaGz: Uint8Array,
         rawMemLen: number,
@@ -109,9 +172,8 @@ export interface WasmDetVmInstance {
     free(): void;
 }
 
-export interface DetVmWasmBinding {
-    memory: WebAssembly.Memory;
-    WasmDeterministicVm: new (
+export interface WasmDetVmConstructor {
+    new (
         swfBytes: Uint8Array,
         swfUrl: string,
         seedLo: number,
@@ -121,8 +183,26 @@ export interface DetVmWasmBinding {
         wasmBuildId: string,
         ruffleCommit: string,
         initialSolsJson: string,
-    ) => WasmDetVmInstance;
+    ): WasmDetVmInstance;
+    new_with_assets?(
+        swfBytes: Uint8Array,
+        swfUrl: string,
+        seedLo: number,
+        seedHi: number,
+        startEpochMs: number,
+        fixedFps: number,
+        wasmBuildId: string,
+        ruffleCommit: string,
+        initialSolsJson: string,
+        assetsBin: Uint8Array,
+    ): WasmDetVmInstance;
+}
+
+export interface DetVmWasmBinding {
+    memory: WebAssembly.Memory;
+    WasmDeterministicVm: WasmDetVmConstructor;
     decode_replay_blob(bytes: Uint8Array): string;
+    extract_replay_checkpoint_delta?(bytes: Uint8Array, index: number): Uint8Array;
     decode_save_state_header(bytes: Uint8Array): string;
     extract_save_state_page_delta(bytes: Uint8Array): Uint8Array;
     extract_save_state_recipe(bytes: Uint8Array): Uint8Array;
@@ -145,6 +225,7 @@ export interface DeterministicPlayerAPI {
     getStateHash(): string;
     getLogicalStateHash(): string;
     getFrameIndex(): number;
+    captureReplayCheckpoint(): void;
     exportReplay(): Promise<Uint8Array>;
     loadReplay(blob: Uint8Array): Promise<ReplayHeader>;
     playReplay(): void;
@@ -153,7 +234,7 @@ export interface DeterministicPlayerAPI {
     seekReplay(targetFrame: number): Promise<void>;
     takeOverReplay(): void;
     getReplayState(): ReplayPlaybackState;
-    enableRollbackBuffer(capacityFrames?: number): void;
+    enableRollbackBuffer(capacityFrames?: number, snapshotInterval?: number): void;
     rollbackAndResimulate(
         targetFrame: number,
         correctedInputs:

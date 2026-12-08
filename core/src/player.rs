@@ -1080,7 +1080,7 @@ impl Player {
         let _det_guard = self
             .virtual_clock
             .as_ref()
-            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+            .map(DeterministicScopeGuard::enter);
         match event {
             PlayerEvent::FocusGained | PlayerEvent::FocusLost => self.handle_focus_event(event),
             PlayerEvent::KeyDown { .. }
@@ -2089,7 +2089,7 @@ impl Player {
         let _det_guard = self
             .virtual_clock
             .as_ref()
-            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+            .map(DeterministicScopeGuard::enter);
 
         self.run_frame();
         self.time_offset = 0;
@@ -2116,7 +2116,7 @@ impl Player {
         let _det_guard = self
             .virtual_clock
             .as_ref()
-            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+            .map(DeterministicScopeGuard::enter);
         let mut limit = ExecutionLimit::none();
         self.preload(&mut limit)
     }
@@ -2156,7 +2156,7 @@ impl Player {
         let _det_guard = self
             .virtual_clock
             .as_ref()
-            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+            .map(DeterministicScopeGuard::enter);
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2370,7 +2370,7 @@ impl Player {
         let _det_guard = self
             .virtual_clock
             .as_ref()
-            .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+            .map(DeterministicScopeGuard::enter);
         self.enter_arena_mut(|gc_context, gc_root, this| {
             #[allow(unused_variables)]
             let (
@@ -3285,7 +3285,7 @@ impl PlayerBuilder {
                 gc_arena: {
                     let _det_guard = virtual_clock
                         .as_ref()
-                        .map(|c| DeterministicScopeGuard::enter(c.current_epoch_ms()));
+                        .map(DeterministicScopeGuard::enter);
                     Rc::new(RefCell::new(GcArena::new(|gc_context| {
                     Self::create_gc_root(
                         gc_context,

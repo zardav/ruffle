@@ -1,20 +1,28 @@
-//! Pure-Rust, zero-externref proxy backends for the isolated deterministic VM.
-//!
-//! No `web-sys` objects, DOM canvases, WebGL textures, or AudioContext closures
-//! ever live inside WASM linear memory. Instead, all graphics/audio/storage
-//! resources use deterministic numeric handles (`u32`) stored in ordered
-//! `BTreeMap`s. After restoring a WASM linear-memory snapshot in another browser
-//! or machine, calling [`ProxyRenderHandle::mark_all_resources_dirty`] causes
-//! the very next rendered frame to seamlessly re-upload all live vector shapes
-//! and RGBA bitmaps to the host canvas.
+//! Zero-externref proxy backends for isolated deterministic WASM execution:
+//! - [`ProxyRenderBackend`]: leak-free shape/bitmap registries with `Drop` eviction,
+//!   deterministic pure-Rust CPU `render_offscreen` + `resolve_sync_handle`, and compact
+//!   binary `RFD2` frame packets (zero per-frame `serde_json`).
+//! - [`SyncAudioBackend`]: pure-Rust software `AudioMixer` stepped strictly by `dt_ms`.
+//! - [`TrackedStorageBackend`]: ordered `BTreeMap` `.sol` SharedObject store.
+//! - [`VirtualNavigatorBackend`]: deterministic in-memory virtual asset bundle + pure-Rust
+//!   synchronous task queue (zero `wasm_bindgen_futures` / JS Promise externrefs).
 
 use crate::format::xxhash64;
+use async_channel::{Receiver, Sender};
+use encoding_rs::Encoding;
+use indexmap::IndexMap;
 use ruffle_core::backend::audio::{
-    AudioBackend, AudioMixer, AudioMixerProxy, DecodeError, RegisterError, SoundHandle,
-    SoundInstanceHandle, SoundStreamInfo, SoundTransform,
+    AudioBackend, AudioMixer, AudioMixerProxy, DecodeError, SoundHandle, SoundInstanceHandle,
+    SoundStreamInfo, SoundTransform,
+};
+use ruffle_core::backend::navigator::{
+    ErrorResponse, NavigationMethod, NavigatorBackend, OwnedFuture, Request, SuccessResponse,
+    async_return, create_specific_fetch_error,
 };
 use ruffle_core::backend::storage::StorageBackend;
 use ruffle_core::impl_audio_mixer_backend;
+use ruffle_core::loader::Error as LoaderError;
+use ruffle_core::socket::{ConnectionState, SocketAction, SocketHandle};
 use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
     RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
@@ -29,27 +37,68 @@ use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
 use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
-use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
-use swf::{Color, ColorTransform, FillStyle, LineCapStyle, LineJoinStyle};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::time::Duration;
+use swf::{BlendMode, Color, ColorTransform, FillStyle, LineCapStyle, LineJoinStyle};
+use url::{ParseError, Url};
 
-pub const FRAME_PACKET_MAGIC: [u8; 4] = *b"RFDM";
+/// Binary frame packet v2 magic (`RFD2`): zero-JSON shapes, bitmaps, freed IDs, commands, PCM.
+pub const FRAME_PACKET_MAGIC: [u8; 4] = *b"RFD2";
 pub const AUDIO_SAMPLE_RATE: u32 = 44_100;
 pub const AUDIO_CHANNELS: u8 = 2;
 
-#[derive(Clone, Debug)]
-struct ProxyShapeHandle(u32);
+#[derive(Debug)]
+struct ProxyShapeHandle {
+    id: u32,
+    state: Weak<Mutex<ProxyRenderState>>,
+}
 impl ShapeHandleImpl for ProxyShapeHandle {}
 
-#[derive(Clone, Debug)]
-struct ProxyBitmapHandle(u32);
+impl Drop for ProxyShapeHandle {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade()
+            && let Ok(mut st) = state.lock()
+        {
+            st.shapes.remove(&self.id);
+            st.dirty_shapes.remove(&self.id);
+            st.freed_shapes.insert(self.id);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ProxyBitmapHandle {
+    id: u32,
+    state: Weak<Mutex<ProxyRenderState>>,
+}
 impl BitmapHandleImpl for ProxyBitmapHandle {}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl Drop for ProxyBitmapHandle {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade()
+            && let Ok(mut st) = state.lock()
+        {
+            st.bitmaps.remove(&self.id);
+            st.dirty_bitmaps.remove(&self.id);
+            st.freed_bitmaps.insert(self.id);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ProxySyncHandle {
+    rgba: Vec<u8>,
+    stride_bytes: u32,
+}
+impl SyncHandle for ProxySyncHandle {}
+
+#[derive(Clone, Copy, Debug)]
 pub struct ProxyMatrix {
     pub a: f32,
     pub b: f32,
@@ -57,6 +106,63 @@ pub struct ProxyMatrix {
     pub d: f32,
     pub tx: f32,
     pub ty: f32,
+}
+
+impl ProxyMatrix {
+    #[inline]
+    fn identity() -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            a: self.a * rhs.a + self.c * rhs.b,
+            b: self.b * rhs.a + self.d * rhs.b,
+            c: self.a * rhs.c + self.c * rhs.d,
+            d: self.b * rhs.c + self.d * rhs.d,
+            tx: self.a * rhs.tx + self.c * rhs.ty + self.tx,
+            ty: self.b * rhs.tx + self.d * rhs.ty + self.ty,
+        }
+    }
+
+    #[inline]
+    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        (self.a * x + self.c * y + self.tx, self.b * x + self.d * y + self.ty)
+    }
+
+    #[inline]
+    fn invert(self) -> Option<Self> {
+        let det = self.a * self.d - self.b * self.c;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        Some(Self {
+            a: self.d * inv,
+            b: -self.b * inv,
+            c: -self.c * inv,
+            d: self.a * inv,
+            tx: (self.c * self.ty - self.d * self.tx) * inv,
+            ty: (self.b * self.tx - self.a * self.ty) * inv,
+        })
+    }
+
+    fn write_binary(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.a.to_le_bytes());
+        out.extend_from_slice(&self.b.to_le_bytes());
+        out.extend_from_slice(&self.c.to_le_bytes());
+        out.extend_from_slice(&self.d.to_le_bytes());
+        out.extend_from_slice(&self.tx.to_le_bytes());
+        out.extend_from_slice(&self.ty.to_le_bytes());
+    }
 }
 
 impl From<Matrix> for ProxyMatrix {
@@ -85,12 +191,22 @@ impl From<swf::Matrix> for ProxyMatrix {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProxyColor {
     pub r: u8,
     pub g: u8,
     pub b: u8,
     pub a: u8,
+}
+
+impl ProxyColor {
+    #[inline]
+    fn write_binary(self, out: &mut Vec<u8>) {
+        out.push(self.r);
+        out.push(self.g);
+        out.push(self.b);
+        out.push(self.a);
+    }
 }
 
 impl From<Color> for ProxyColor {
@@ -104,7 +220,7 @@ impl From<Color> for ProxyColor {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProxyColorTransform {
     pub r_mul: f32,
     pub g_mul: f32,
@@ -114,6 +230,50 @@ pub struct ProxyColorTransform {
     pub g_add: i16,
     pub b_add: i16,
     pub a_add: i16,
+}
+
+impl ProxyColorTransform {
+    #[inline]
+    fn identity() -> Self {
+        Self {
+            r_mul: 1.0,
+            g_mul: 1.0,
+            b_mul: 1.0,
+            a_mul: 1.0,
+            r_add: 0,
+            g_add: 0,
+            b_add: 0,
+            a_add: 0,
+        }
+    }
+
+    #[inline]
+    fn apply_rgba(self, c: ProxyColor) -> ProxyColor {
+        let r = (f32::from(c.r) * self.r_mul + f32::from(self.r_add))
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let g = (f32::from(c.g) * self.g_mul + f32::from(self.g_add))
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let b = (f32::from(c.b) * self.b_mul + f32::from(self.b_add))
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let a = (f32::from(c.a) * self.a_mul + f32::from(self.a_add))
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        ProxyColor { r, g, b, a }
+    }
+
+    fn write_binary(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.r_mul.to_le_bytes());
+        out.extend_from_slice(&self.g_mul.to_le_bytes());
+        out.extend_from_slice(&self.b_mul.to_le_bytes());
+        out.extend_from_slice(&self.a_mul.to_le_bytes());
+        out.extend_from_slice(&self.r_add.to_le_bytes());
+        out.extend_from_slice(&self.g_add.to_le_bytes());
+        out.extend_from_slice(&self.b_add.to_le_bytes());
+        out.extend_from_slice(&self.a_add.to_le_bytes());
+    }
 }
 
 impl From<ColorTransform> for ProxyColorTransform {
@@ -131,14 +291,13 @@ impl From<ColorTransform> for ProxyColorTransform {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProxyGradientStop {
     pub ratio: f32,
     pub color: ProxyColor,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ProxyFillStyle {
     Color {
         color: ProxyColor,
@@ -160,17 +319,110 @@ pub enum ProxyFillStyle {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+impl ProxyFillStyle {
+    fn write_binary(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Color { color } => {
+                out.push(0);
+                color.write_binary(out);
+            }
+            Self::LinearGradient { matrix, stops } => {
+                out.push(1);
+                matrix.write_binary(out);
+                let count = stops.len().min(u16::MAX as usize) as u16;
+                out.extend_from_slice(&count.to_le_bytes());
+                for stop in &stops[..count as usize] {
+                    out.extend_from_slice(&stop.ratio.to_le_bytes());
+                    stop.color.write_binary(out);
+                }
+            }
+            Self::RadialGradient {
+                matrix,
+                stops,
+                focal_point,
+            } => {
+                out.push(2);
+                matrix.write_binary(out);
+                out.extend_from_slice(&focal_point.to_le_bytes());
+                let count = stops.len().min(u16::MAX as usize) as u16;
+                out.extend_from_slice(&count.to_le_bytes());
+                for stop in &stops[..count as usize] {
+                    out.extend_from_slice(&stop.ratio.to_le_bytes());
+                    stop.color.write_binary(out);
+                }
+            }
+            Self::Bitmap {
+                bitmap_id,
+                matrix,
+                is_smoothed,
+                is_repeating,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&bitmap_id.to_le_bytes());
+                matrix.write_binary(out);
+                let flags = u8::from(*is_smoothed) | (u8::from(*is_repeating) << 1);
+                out.push(flags);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum ProxyDrawOp {
     M { x: f32, y: f32 },
     L { x: f32, y: f32 },
     Q { cx: f32, cy: f32, x: f32, y: f32 },
-    C { c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32 },
+    C {
+        c1x: f32,
+        c1y: f32,
+        c2x: f32,
+        c2y: f32,
+        x: f32,
+        y: f32,
+    },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+impl ProxyDrawOp {
+    fn write_binary(self, out: &mut Vec<u8>) {
+        match self {
+            Self::M { x, y } => {
+                out.push(0);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            Self::L { x, y } => {
+                out.push(1);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            Self::Q { cx, cy, x, y } => {
+                out.push(2);
+                out.extend_from_slice(&cx.to_le_bytes());
+                out.extend_from_slice(&cy.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            Self::C {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&c1x.to_le_bytes());
+                out.extend_from_slice(&c1y.to_le_bytes());
+                out.extend_from_slice(&c2x.to_le_bytes());
+                out.extend_from_slice(&c2y.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum ProxyDrawPath {
     Fill {
         style: ProxyFillStyle,
@@ -179,8 +431,8 @@ pub enum ProxyDrawPath {
     },
     Stroke {
         width: f32,
-        cap: String,
-        join: String,
+        cap: u8,  // 0 = butt, 1 = round, 2 = square
+        join: u8, // 0 = miter, 1 = round, 2 = bevel
         miter_limit: f32,
         style: ProxyFillStyle,
         is_closed: bool,
@@ -188,10 +440,61 @@ pub enum ProxyDrawPath {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl ProxyDrawPath {
+    fn write_binary(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Fill {
+                style,
+                even_odd,
+                ops,
+            } => {
+                out.push(0);
+                out.push(u8::from(*even_odd));
+                style.write_binary(out);
+                out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+                for &op in ops {
+                    op.write_binary(out);
+                }
+            }
+            Self::Stroke {
+                width,
+                cap,
+                join,
+                miter_limit,
+                style,
+                is_closed,
+                ops,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&width.to_le_bytes());
+                out.push(*cap);
+                out.push(*join);
+                out.extend_from_slice(&miter_limit.to_le_bytes());
+                out.push(u8::from(*is_closed));
+                style.write_binary(out);
+                out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+                for &op in ops {
+                    op.write_binary(out);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct StoredShape {
     pub id: u32,
     pub paths: Vec<ProxyDrawPath>,
+}
+
+impl StoredShape {
+    fn write_binary(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.id.to_le_bytes());
+        out.extend_from_slice(&(self.paths.len() as u32).to_le_bytes());
+        for path in &self.paths {
+            path.write_binary(out);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -202,8 +505,7 @@ pub struct StoredBitmap {
     pub rgba: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ProxyCommand {
     RenderShape {
         shape_id: u32,
@@ -234,13 +536,76 @@ pub enum ProxyCommand {
     DeactivateMask,
     PopMask,
     Blend {
-        mode: String,
+        mode: u8,
         commands: Vec<ProxyCommand>,
     },
     RenderAlphaMask {
         maskee: Vec<ProxyCommand>,
         mask: Vec<ProxyCommand>,
     },
+}
+
+fn encode_commands_binary(commands: &[ProxyCommand], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(commands.len() as u32).to_le_bytes());
+    for cmd in commands {
+        match cmd {
+            ProxyCommand::RenderShape {
+                shape_id,
+                matrix,
+                color_transform,
+            } => {
+                out.push(0);
+                out.extend_from_slice(&shape_id.to_le_bytes());
+                matrix.write_binary(out);
+                color_transform.write_binary(out);
+            }
+            ProxyCommand::RenderBitmap {
+                bitmap_id,
+                matrix,
+                color_transform,
+                smoothing,
+                region,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&bitmap_id.to_le_bytes());
+                matrix.write_binary(out);
+                color_transform.write_binary(out);
+                out.push(u8::from(*smoothing));
+                for &r in region {
+                    out.extend_from_slice(&r.to_le_bytes());
+                }
+            }
+            ProxyCommand::DrawRect { color, matrix } => {
+                out.push(2);
+                color.write_binary(out);
+                matrix.write_binary(out);
+            }
+            ProxyCommand::DrawLine { color, matrix } => {
+                out.push(3);
+                color.write_binary(out);
+                matrix.write_binary(out);
+            }
+            ProxyCommand::DrawLineRect { color, matrix } => {
+                out.push(4);
+                color.write_binary(out);
+                matrix.write_binary(out);
+            }
+            ProxyCommand::PushMask => out.push(5),
+            ProxyCommand::ActivateMask => out.push(6),
+            ProxyCommand::DeactivateMask => out.push(7),
+            ProxyCommand::PopMask => out.push(8),
+            ProxyCommand::Blend { mode, commands } => {
+                out.push(9);
+                out.push(*mode);
+                encode_commands_binary(commands, out);
+            }
+            ProxyCommand::RenderAlphaMask { maskee, mask } => {
+                out.push(10);
+                encode_commands_binary(maskee, out);
+                encode_commands_binary(mask, out);
+            }
+        }
+    }
 }
 
 pub struct ProxyRenderState {
@@ -251,8 +616,10 @@ pub struct ProxyRenderState {
     bitmaps: BTreeMap<u32, StoredBitmap>,
     dirty_shapes: BTreeSet<u32>,
     dirty_bitmaps: BTreeSet<u32>,
+    freed_shapes: BTreeSet<u32>,
+    freed_bitmaps: BTreeSet<u32>,
     last_clear: ProxyColor,
-    last_commands: Vec<ProxyCommand>,
+    last_commands_bin: Vec<u8>,
     last_render_digest: u64,
 }
 
@@ -266,13 +633,15 @@ impl ProxyRenderState {
             bitmaps: BTreeMap::new(),
             dirty_shapes: BTreeSet::new(),
             dirty_bitmaps: BTreeSet::new(),
+            freed_shapes: BTreeSet::new(),
+            freed_bitmaps: BTreeSet::new(),
             last_clear: ProxyColor {
                 r: 255,
                 g: 255,
                 b: 255,
                 a: 255,
             },
-            last_commands: Vec::new(),
+            last_commands_bin: vec![0, 0, 0, 0],
             last_render_digest: 0,
         }
     }
@@ -305,8 +674,13 @@ impl ProxyRenderHandle {
         (st.shapes.len(), st.bitmaps.len())
     }
 
-    /// Packs the latest frame's dirty resources, command list, and optional PCM audio
-    /// into a compact binary `RFDM` packet for the host canvas/audio bridge.
+    pub fn pending_freed_counts(&self) -> (usize, usize) {
+        let st = self.state.lock().unwrap();
+        (st.freed_shapes.len(), st.freed_bitmaps.len())
+    }
+
+    /// Packs the latest frame's freed IDs, dirty resources, binary command stream,
+    /// and optional PCM audio into a compact zero-JSON `RFD2` binary frame packet.
     pub fn encode_frame_packet(
         &self,
         frame_index: u32,
@@ -314,38 +688,46 @@ impl ProxyRenderHandle {
         audio_digest: u64,
     ) -> Vec<u8> {
         let mut st = self.state.lock().unwrap();
+        let freed_shapes: Vec<u32> = st.freed_shapes.iter().copied().collect();
+        st.freed_shapes.clear();
+        let freed_bitmaps: Vec<u32> = st.freed_bitmaps.iter().copied().collect();
+        st.freed_bitmaps.clear();
 
         let dirty_shape_ids: Vec<u32> = st.dirty_shapes.iter().copied().collect();
         st.dirty_shapes.clear();
-        let dirty_shapes: Vec<&StoredShape> = dirty_shape_ids
-            .iter()
-            .filter_map(|id| st.shapes.get(id))
-            .collect();
-        let shapes_json = serde_json::to_vec(&dirty_shapes).unwrap_or_else(|_| b"[]".to_vec());
-
         let dirty_bitmap_ids: Vec<u32> = st.dirty_bitmaps.iter().copied().collect();
         st.dirty_bitmaps.clear();
 
-        let commands_json =
-            serde_json::to_vec(&st.last_commands).unwrap_or_else(|_| b"[]".to_vec());
-
         let mut out = Vec::with_capacity(
-            64 + shapes_json.len() + commands_json.len() + pcm_interleaved.len() * 4,
+            64 + st.last_commands_bin.len() + pcm_interleaved.len() * 4,
         );
         out.extend_from_slice(&FRAME_PACKET_MAGIC);
         out.extend_from_slice(&st.dimensions.width.to_le_bytes());
         out.extend_from_slice(&st.dimensions.height.to_le_bytes());
-        out.push(st.last_clear.r);
-        out.push(st.last_clear.g);
-        out.push(st.last_clear.b);
-        out.push(st.last_clear.a);
+        st.last_clear.write_binary(&mut out);
         out.extend_from_slice(&frame_index.to_le_bytes());
         out.extend_from_slice(&st.last_render_digest.to_le_bytes());
         out.extend_from_slice(&audio_digest.to_le_bytes());
 
-        // Dirty shapes (JSON bytes)
-        out.extend_from_slice(&(shapes_json.len() as u32).to_le_bytes());
-        out.extend_from_slice(&shapes_json);
+        // Freed shape & bitmap IDs for host eviction
+        out.extend_from_slice(&(freed_shapes.len() as u32).to_le_bytes());
+        for id in freed_shapes {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out.extend_from_slice(&(freed_bitmaps.len() as u32).to_le_bytes());
+        for id in freed_bitmaps {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+
+        // Dirty shapes (compact binary)
+        let dirty_shapes: Vec<&StoredShape> = dirty_shape_ids
+            .iter()
+            .filter_map(|id| st.shapes.get(id))
+            .collect();
+        out.extend_from_slice(&(dirty_shapes.len() as u32).to_le_bytes());
+        for shape in dirty_shapes {
+            shape.write_binary(&mut out);
+        }
 
         // Dirty bitmaps (raw RGBA)
         let dirty_bitmaps: Vec<&StoredBitmap> = dirty_bitmap_ids
@@ -361,9 +743,9 @@ impl ProxyRenderHandle {
             out.extend_from_slice(&bmp.rgba);
         }
 
-        // Commands (JSON bytes)
-        out.extend_from_slice(&(commands_json.len() as u32).to_le_bytes());
-        out.extend_from_slice(&commands_json);
+        // Binary commands (already encoded during submit_frame!)
+        out.extend_from_slice(&(st.last_commands_bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&st.last_commands_bin);
 
         // PCM interleaved stereo f32 samples
         out.extend_from_slice(&(pcm_interleaved.len() as u32).to_le_bytes());
@@ -456,47 +838,49 @@ impl ProxyRenderBackend {
     }
 }
 
-fn convert_draw_commands(cmds: &[DrawCommand]) -> Vec<ProxyDrawOp> {
-    cmds.iter()
-        .map(|cmd| match cmd {
-            DrawCommand::MoveTo(pt) => ProxyDrawOp::M {
+fn extract_shape_id(handle: &ShapeHandle) -> Option<u32> {
+    let any_ref: &dyn Any = handle.0.as_ref();
+    any_ref.downcast_ref::<ProxyShapeHandle>().map(|h| h.id)
+}
+
+fn extract_bitmap_id(handle: &BitmapHandle) -> Option<u32> {
+    let any_ref: &dyn Any = handle.0.as_ref();
+    any_ref.downcast_ref::<ProxyBitmapHandle>().map(|h| h.id)
+}
+
+fn convert_draw_commands(commands: &[DrawCommand]) -> Vec<ProxyDrawOp> {
+    let mut ops = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        match *cmd {
+            DrawCommand::MoveTo(pt) => ops.push(ProxyDrawOp::M {
                 x: pt.x.to_pixels() as f32,
                 y: pt.y.to_pixels() as f32,
-            },
-            DrawCommand::LineTo(pt) => ProxyDrawOp::L {
+            }),
+            DrawCommand::LineTo(pt) => ops.push(ProxyDrawOp::L {
                 x: pt.x.to_pixels() as f32,
                 y: pt.y.to_pixels() as f32,
-            },
-            DrawCommand::QuadraticCurveTo { control, anchor } => ProxyDrawOp::Q {
+            }),
+            DrawCommand::QuadraticCurveTo { control, anchor } => ops.push(ProxyDrawOp::Q {
                 cx: control.x.to_pixels() as f32,
                 cy: control.y.to_pixels() as f32,
                 x: anchor.x.to_pixels() as f32,
                 y: anchor.y.to_pixels() as f32,
-            },
+            }),
             DrawCommand::CubicCurveTo {
                 control_a,
                 control_b,
                 anchor,
-            } => ProxyDrawOp::C {
+            } => ops.push(ProxyDrawOp::C {
                 c1x: control_a.x.to_pixels() as f32,
                 c1y: control_a.y.to_pixels() as f32,
                 c2x: control_b.x.to_pixels() as f32,
                 c2y: control_b.y.to_pixels() as f32,
                 x: anchor.x.to_pixels() as f32,
                 y: anchor.y.to_pixels() as f32,
-            },
-        })
-        .collect()
-}
-
-fn extract_shape_id(handle: &ShapeHandle) -> Option<u32> {
-    let any: &dyn Any = &*handle.0;
-    any.downcast_ref::<ProxyShapeHandle>().map(|h| h.0)
-}
-
-fn extract_bitmap_id(handle: &BitmapHandle) -> Option<u32> {
-    let any: &dyn Any = &*handle.0;
-    any.downcast_ref::<ProxyBitmapHandle>().map(|h| h.0)
+            }),
+        }
+    }
+    ops
 }
 
 fn convert_command_list(list: &CommandList) -> Vec<ProxyCommand> {
@@ -557,12 +941,12 @@ fn convert_command_list(list: &CommandList) -> Vec<ProxyCommand> {
             Command::DeactivateMask => out.push(ProxyCommand::DeactivateMask),
             Command::PopMask => out.push(ProxyCommand::PopMask),
             Command::Blend(inner, mode) => {
-                let mode_str = match mode {
-                    RenderBlendMode::Builtin(b) => format!("{b:?}"),
-                    RenderBlendMode::Shader(_) => "Normal".to_string(),
+                let mode_u8 = match mode {
+                    RenderBlendMode::Builtin(b) => *b as u8,
+                    RenderBlendMode::Shader(_) => BlendMode::Normal as u8,
                 };
                 out.push(ProxyCommand::Blend {
-                    mode: mode_str,
+                    mode: mode_u8,
                     commands: convert_command_list(inner),
                 });
             }
@@ -576,6 +960,840 @@ fn convert_command_list(list: &CommandList) -> Vec<ProxyCommand> {
         }
     }
     out
+}
+
+// ============================================================================
+// Deterministic pure-Rust CPU offscreen rasterizer (for BitmapData.draw / cacheAsBitmap)
+// ============================================================================
+
+struct SoftCanvas<'a> {
+    width: i32,
+    height: i32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    rgba: &'a mut [u8],
+    mask: Option<Vec<u8>>,
+}
+
+impl<'a> SoftCanvas<'a> {
+    fn new(width: u32, height: u32, bounds: PixelRegion, rgba: &'a mut [u8]) -> Self {
+        let w = width as i32;
+        let h = height as i32;
+        let clip_x0 = (bounds.x_min as i32).clamp(0, w);
+        let clip_y0 = (bounds.y_min as i32).clamp(0, h);
+        let clip_x1 = (bounds.x_max as i32).clamp(clip_x0, w);
+        let clip_y1 = (bounds.y_max as i32).clamp(clip_y0, h);
+        Self {
+            width: w,
+            height: h,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            rgba,
+            mask: None,
+        }
+    }
+
+    /// Blends a straight-alpha source pixel `(sr, sg, sb, sa)` onto the premultiplied
+    /// destination RGBA buffer at `(x, y)` using deterministic arithmetic.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn blend_straight(&mut self, x: i32, y: i32, sr: u8, sg: u8, sb: u8, sa: u8, mode: u8) {
+        if x < self.clip_x0 || x >= self.clip_x1 || y < self.clip_y0 || y >= self.clip_y1 {
+            return;
+        }
+        let pix_idx = (y * self.width + x) as usize;
+        if let Some(mask) = &self.mask
+            && mask[pix_idx] == 0
+        {
+            return;
+        }
+        if sa == 0 && mode != (BlendMode::Erase as u8) {
+            return;
+        }
+        let off = pix_idx * 4;
+        let sa_f = f32::from(sa) / 255.0;
+        let pr = f32::from(sr) * sa_f;
+        let pg = f32::from(sg) * sa_f;
+        let pb = f32::from(sb) * sa_f;
+        self.blend_premul_at(off, pr, pg, pb, sa_f, mode);
+    }
+
+    /// Blends an already-premultiplied RGBA pixel `(pr, pg, pb, pa)` onto `(x, y)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn blend_premul(&mut self, x: i32, y: i32, pr: u8, pg: u8, pb: u8, pa: u8, mode: u8) {
+        if x < self.clip_x0 || x >= self.clip_x1 || y < self.clip_y0 || y >= self.clip_y1 {
+            return;
+        }
+        let pix_idx = (y * self.width + x) as usize;
+        if let Some(mask) = &self.mask
+            && mask[pix_idx] == 0
+        {
+            return;
+        }
+        if pa == 0 && mode != (BlendMode::Erase as u8) {
+            return;
+        }
+        let off = pix_idx * 4;
+        self.blend_premul_at(
+            off,
+            f32::from(pr),
+            f32::from(pg),
+            f32::from(pb),
+            f32::from(pa) / 255.0,
+            mode,
+        );
+    }
+
+    #[inline]
+    fn blend_premul_at(&mut self, off: usize, sr: f32, sg: f32, sb: f32, sa: f32, mode: u8) {
+        let dr = f32::from(self.rgba[off]);
+        let dg = f32::from(self.rgba[off + 1]);
+        let db = f32::from(self.rgba[off + 2]);
+        let da = f32::from(self.rgba[off + 3]) / 255.0;
+        let inv_sa = 1.0 - sa;
+
+        let (or, og, ob, oa) = if mode == BlendMode::Add as u8 {
+            ((sr + dr).min(255.0), (sg + dg).min(255.0), (sb + db).min(255.0), (sa + da).min(1.0))
+        } else if mode == BlendMode::Subtract as u8 {
+            ((dr - sr).max(0.0), (dg - sg).max(0.0), (db - sb).max(0.0), da)
+        } else if mode == BlendMode::Multiply as u8 {
+            (
+                (sr * dr) / 255.0 + sr * (1.0 - da) + dr * inv_sa,
+                (sg * dg) / 255.0 + sg * (1.0 - da) + dg * inv_sa,
+                (sb * db) / 255.0 + sb * (1.0 - da) + db * inv_sa,
+                sa + da * inv_sa,
+            )
+        } else if mode == BlendMode::Screen as u8 {
+            (
+                sr + dr - (sr * dr) / 255.0,
+                sg + dg - (sg * dg) / 255.0,
+                sb + db - (sb * db) / 255.0,
+                sa + da * inv_sa,
+            )
+        } else if mode == BlendMode::Lighten as u8 {
+            (
+                (sr + dr * inv_sa).max(dr + sr * (1.0 - da)),
+                (sg + dg * inv_sa).max(dg + sg * (1.0 - da)),
+                (sb + db * inv_sa).max(db + sb * (1.0 - da)),
+                sa + da * inv_sa,
+            )
+        } else if mode == BlendMode::Darken as u8 {
+            (
+                (sr + dr * inv_sa).min(dr + sr * (1.0 - da)),
+                (sg + dg * inv_sa).min(dg + sg * (1.0 - da)),
+                (sb + db * inv_sa).min(db + sb * (1.0 - da)),
+                sa + da * inv_sa,
+            )
+        } else if mode == BlendMode::Difference as u8 {
+            (
+                (dr - sr).abs() * sa + dr * inv_sa,
+                (dg - sg).abs() * sa + dg * inv_sa,
+                (db - sb).abs() * sa + db * inv_sa,
+                sa + da * inv_sa,
+            )
+        } else if mode == BlendMode::Invert as u8 {
+            (
+                (255.0 * da - dr) * sa + dr * inv_sa,
+                (255.0 * da - dg) * sa + dg * inv_sa,
+                (255.0 * da - db) * sa + db * inv_sa,
+                da,
+            )
+        } else if mode == BlendMode::Erase as u8 {
+            (dr * inv_sa, dg * inv_sa, db * inv_sa, da * inv_sa)
+        } else if mode == BlendMode::Alpha as u8 {
+            (dr * sa, dg * sa, db * sa, da * sa)
+        } else {
+            // Normal / Layer / default Porter-Duff source-over
+            (
+                sr + dr * inv_sa,
+                sg + dg * inv_sa,
+                sb + db * inv_sa,
+                sa + da * inv_sa,
+            )
+        };
+
+        self.rgba[off] = or.clamp(0.0, 255.0).round() as u8;
+        self.rgba[off + 1] = og.clamp(0.0, 255.0).round() as u8;
+        self.rgba[off + 2] = ob.clamp(0.0, 255.0).round() as u8;
+        self.rgba[off + 3] = (oa * 255.0).clamp(0.0, 255.0).round() as u8;
+    }
+
+    fn fill_quad_solid(&mut self, matrix: ProxyMatrix, color: ProxyColor, mode: u8) {
+        let Some(inv) = matrix.invert() else {
+            return;
+        };
+        let corners = [
+            matrix.apply(0.0, 0.0),
+            matrix.apply(1.0, 0.0),
+            matrix.apply(0.0, 1.0),
+            matrix.apply(1.0, 1.0),
+        ];
+        let min_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::INFINITY, f32::min)
+            .floor() as i32;
+        let max_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil() as i32;
+        let min_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::INFINITY, f32::min)
+            .floor() as i32;
+        let max_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil() as i32;
+
+        let x0 = min_x.max(self.clip_x0);
+        let x1 = max_x.min(self.clip_x1);
+        let y0 = min_y.max(self.clip_y0);
+        let y1 = max_y.min(self.clip_y1);
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let (u, v) = inv.apply(px, py);
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    self.blend_straight(x, y, color.r, color.g, color.b, color.a, mode);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32, color: ProxyColor, mode: u8) {
+        let hw = half_w.max(0.5);
+        let min_x = (x0.min(x1) - hw).floor() as i32;
+        let max_x = (x0.max(x1) + hw).ceil() as i32;
+        let min_y = (y0.min(y1) - hw).floor() as i32;
+        let max_y = (y0.max(y1) + hw).ceil() as i32;
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+        let hw_sq = hw * hw;
+
+        for y in min_y.max(self.clip_y0)..max_y.min(self.clip_y1) {
+            let py = y as f32 + 0.5;
+            for x in min_x.max(self.clip_x0)..max_x.min(self.clip_x1) {
+                let px = x as f32 + 0.5;
+                let t = if len_sq > 1e-8 {
+                    (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = x0 + t * dx;
+                let cy = y0 + t * dy;
+                let dsq = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+                if dsq <= hw_sq {
+                    self.blend_straight(x, y, color.r, color.g, color.b, color.a, mode);
+                }
+            }
+        }
+    }
+}
+
+fn sample_gradient(stops: &[ProxyGradientStop], t: f32) -> ProxyColor {
+    if stops.is_empty() {
+        return ProxyColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        };
+    }
+    let clamped = t.clamp(0.0, 1.0);
+    if clamped <= stops[0].ratio {
+        return stops[0].color;
+    }
+    for win in stops.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if clamped <= b.ratio {
+            let span = (b.ratio - a.ratio).max(1e-6);
+            let f = ((clamped - a.ratio) / span).clamp(0.0, 1.0);
+            return ProxyColor {
+                r: (f32::from(a.color.r) + (f32::from(b.color.r) - f32::from(a.color.r)) * f)
+                    .round() as u8,
+                g: (f32::from(a.color.g) + (f32::from(b.color.g) - f32::from(a.color.g)) * f)
+                    .round() as u8,
+                b: (f32::from(a.color.b) + (f32::from(b.color.b) - f32::from(a.color.b)) * f)
+                    .round() as u8,
+                a: (f32::from(a.color.a) + (f32::from(b.color.a) - f32::from(a.color.a)) * f)
+                    .round() as u8,
+            };
+        }
+    }
+    stops[stops.len() - 1].color
+}
+
+fn sample_fill_style(
+    style: &ProxyFillStyle,
+    local_x: f32,
+    local_y: f32,
+    ct: ProxyColorTransform,
+    bitmaps: &BTreeMap<u32, StoredBitmap>,
+) -> (ProxyColor, bool) {
+    // Returns (color, is_premultiplied)
+    match style {
+        ProxyFillStyle::Color { color } => (ct.apply_rgba(*color), false),
+        ProxyFillStyle::LinearGradient { matrix, stops } => {
+            let t = if let Some(inv) = matrix.invert() {
+                let (gx, _) = inv.apply(local_x, local_y);
+                (gx + 819.2) / 1638.4
+            } else {
+                0.0
+            };
+            (ct.apply_rgba(sample_gradient(stops, t)), false)
+        }
+        ProxyFillStyle::RadialGradient {
+            matrix,
+            stops,
+            focal_point,
+        } => {
+            let t = if let Some(inv) = matrix.invert() {
+                let (gx, gy) = inv.apply(local_x, local_y);
+                let nx = gx / 819.2 - *focal_point;
+                let ny = gy / 819.2;
+                (nx * nx + ny * ny).sqrt()
+            } else {
+                0.0
+            };
+            (ct.apply_rgba(sample_gradient(stops, t)), false)
+        }
+        ProxyFillStyle::Bitmap {
+            bitmap_id,
+            matrix,
+            is_repeating,
+            ..
+        } => {
+            if let Some(bmp) = bitmaps.get(bitmap_id)
+                && bmp.width > 0
+                && bmp.height > 0
+                && let Some(inv) = matrix.invert()
+            {
+                let (bx, by) = inv.apply(local_x, local_y);
+                let w = bmp.width as i32;
+                let h = bmp.height as i32;
+                let (ix, iy) = if *is_repeating {
+                    ((bx.floor() as i32).rem_euclid(w), (by.floor() as i32).rem_euclid(h))
+                } else {
+                    ((bx.floor() as i32).clamp(0, w - 1), (by.floor() as i32).clamp(0, h - 1))
+                };
+                let off = ((iy * w + ix) as usize) * 4;
+                if off + 4 <= bmp.rgba.len() {
+                    let c = ProxyColor {
+                        r: bmp.rgba[off],
+                        g: bmp.rgba[off + 1],
+                        b: bmp.rgba[off + 2],
+                        a: bmp.rgba[off + 3],
+                    };
+                    return (ct.apply_rgba(c), true);
+                }
+            }
+            (
+                ProxyColor {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                },
+                true,
+            )
+        }
+    }
+}
+
+fn flatten_ops(ops: &[ProxyDrawOp], matrix: ProxyMatrix, close_subpaths: bool) -> Vec<Vec<(f32, f32)>> {
+    let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cur: Vec<(f32, f32)> = Vec::new();
+    let mut pen = (0.0f32, 0.0f32);
+
+    for &op in ops {
+        match op {
+            ProxyDrawOp::M { x, y } => {
+                if cur.len() >= 2 {
+                    if close_subpaths && cur.first() != cur.last() {
+                        cur.push(cur[0]);
+                    }
+                    subpaths.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                pen = (x, y);
+                cur.push(matrix.apply(x, y));
+            }
+            ProxyDrawOp::L { x, y } => {
+                if cur.is_empty() {
+                    cur.push(matrix.apply(pen.0, pen.1));
+                }
+                pen = (x, y);
+                cur.push(matrix.apply(x, y));
+            }
+            ProxyDrawOp::Q { cx, cy, x, y } => {
+                if cur.is_empty() {
+                    cur.push(matrix.apply(pen.0, pen.1));
+                }
+                let (x0, y0) = pen;
+                const STEPS: usize = 8;
+                for i in 1..=STEPS {
+                    let t = (i as f32) / (STEPS as f32);
+                    let u = 1.0 - t;
+                    let px = u * u * x0 + 2.0 * u * t * cx + t * t * x;
+                    let py = u * u * y0 + 2.0 * u * t * cy + t * t * y;
+                    cur.push(matrix.apply(px, py));
+                }
+                pen = (x, y);
+            }
+            ProxyDrawOp::C {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                if cur.is_empty() {
+                    cur.push(matrix.apply(pen.0, pen.1));
+                }
+                let (x0, y0) = pen;
+                const STEPS: usize = 10;
+                for i in 1..=STEPS {
+                    let t = (i as f32) / (STEPS as f32);
+                    let u = 1.0 - t;
+                    let px = u * u * u * x0
+                        + 3.0 * u * u * t * c1x
+                        + 3.0 * u * t * t * c2x
+                        + t * t * t * x;
+                    let py = u * u * u * y0
+                        + 3.0 * u * u * t * c1y
+                        + 3.0 * u * t * t * c2y
+                        + t * t * t * y;
+                    cur.push(matrix.apply(px, py));
+                }
+                pen = (x, y);
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        if close_subpaths && cur.first() != cur.last() {
+            cur.push(cur[0]);
+        }
+        subpaths.push(cur);
+    }
+    subpaths
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_polygon_scanline(
+    canvas: &mut SoftCanvas<'_>,
+    subpaths: &[Vec<(f32, f32)>],
+    even_odd: bool,
+    style: &ProxyFillStyle,
+    inv_matrix: Option<ProxyMatrix>,
+    ct: ProxyColorTransform,
+    bitmaps: &BTreeMap<u32, StoredBitmap>,
+    mode: u8,
+    mut write_mask: Option<&mut [u8]>,
+) {
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for sp in subpaths {
+        for &(_, y) in sp {
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() {
+        return;
+    }
+    let y0 = (min_y.floor() as i32).max(canvas.clip_y0);
+    let y1 = (max_y.ceil() as i32).min(canvas.clip_y1);
+    let mut crossings: Vec<(f32, i32)> = Vec::new();
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        crossings.clear();
+        for sp in subpaths {
+            for edge in sp.windows(2) {
+                let (x0, ey0) = edge[0];
+                let (x1, ey1) = edge[1];
+                if (ey0 <= py && ey1 > py) || (ey1 <= py && ey0 > py) {
+                    let t = (py - ey0) / (ey1 - ey0);
+                    let ix = x0 + t * (x1 - x0);
+                    let dir = if ey1 > ey0 { 1 } else { -1 };
+                    crossings.push((ix, dir));
+                }
+            }
+        }
+        if crossings.is_empty() {
+            continue;
+        }
+        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        if even_odd {
+            let mut i = 0;
+            while i + 1 < crossings.len() {
+                let sx0 = (crossings[i].0.ceil() as i32).max(canvas.clip_x0);
+                let sx1 = (crossings[i + 1].0.ceil() as i32).min(canvas.clip_x1);
+                for x in sx0..sx1 {
+                    if let Some(mask_buf) = write_mask.as_deref_mut() {
+                        mask_buf[(y * canvas.width + x) as usize] = 1;
+                    } else {
+                        let (lx, ly) = inv_matrix
+                            .map(|inv| inv.apply(x as f32 + 0.5, py))
+                            .unwrap_or((x as f32 + 0.5, py));
+                        let (col, is_premul) = sample_fill_style(style, lx, ly, ct, bitmaps);
+                        if is_premul {
+                            canvas.blend_premul(x, y, col.r, col.g, col.b, col.a, mode);
+                        } else {
+                            canvas.blend_straight(x, y, col.r, col.g, col.b, col.a, mode);
+                        }
+                    }
+                }
+                i += 2;
+            }
+        } else {
+            let mut winding = 0i32;
+            for win in crossings.windows(2) {
+                winding += win[0].1;
+                if winding != 0 {
+                    let sx0 = (win[0].0.ceil() as i32).max(canvas.clip_x0);
+                    let sx1 = (win[1].0.ceil() as i32).min(canvas.clip_x1);
+                    for x in sx0..sx1 {
+                        if let Some(mask_buf) = write_mask.as_deref_mut() {
+                            mask_buf[(y * canvas.width + x) as usize] = 1;
+                        } else {
+                            let (lx, ly) = inv_matrix
+                                .map(|inv| inv.apply(x as f32 + 0.5, py))
+                                .unwrap_or((x as f32 + 0.5, py));
+                            let (col, is_premul) = sample_fill_style(style, lx, ly, ct, bitmaps);
+                            if is_premul {
+                                canvas.blend_premul(x, y, col.r, col.g, col.b, col.a, mode);
+                            } else {
+                                canvas.blend_straight(x, y, col.r, col.g, col.b, col.a, mode);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rasterize_commands(
+    canvas: &mut SoftCanvas<'_>,
+    commands: &[ProxyCommand],
+    shapes: &BTreeMap<u32, StoredShape>,
+    bitmaps: &BTreeMap<u32, StoredBitmap>,
+    parent_matrix: ProxyMatrix,
+    blend_mode: u8,
+) {
+    let mut mask_stack: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut capturing_mask: Option<Vec<u8>> = None;
+
+    for cmd in commands {
+        match cmd {
+            ProxyCommand::PushMask => {
+                mask_stack.push(canvas.mask.clone());
+                capturing_mask = Some(vec![0u8; (canvas.width * canvas.height) as usize]);
+            }
+            ProxyCommand::ActivateMask => {
+                if let Some(mut new_mask) = capturing_mask.take() {
+                    if let Some(existing) = &canvas.mask {
+                        for (m, &e) in new_mask.iter_mut().zip(existing.iter()) {
+                            *m &= e;
+                        }
+                    }
+                    canvas.mask = Some(new_mask);
+                }
+            }
+            ProxyCommand::DeactivateMask => {}
+            ProxyCommand::PopMask => {
+                capturing_mask = None;
+                if let Some(prev) = mask_stack.pop() {
+                    canvas.mask = prev;
+                }
+            }
+            ProxyCommand::DrawRect { color, matrix } => {
+                let m = parent_matrix.mul(*matrix);
+                if let Some(mask_buf) = capturing_mask.as_mut() {
+                    let quad = vec![vec![
+                        m.apply(0.0, 0.0),
+                        m.apply(1.0, 0.0),
+                        m.apply(1.0, 1.0),
+                        m.apply(0.0, 1.0),
+                        m.apply(0.0, 0.0),
+                    ]];
+                    rasterize_polygon_scanline(
+                        canvas,
+                        &quad,
+                        false,
+                        &ProxyFillStyle::Color { color: *color },
+                        None,
+                        ProxyColorTransform::identity(),
+                        bitmaps,
+                        blend_mode,
+                        Some(mask_buf),
+                    );
+                } else {
+                    canvas.fill_quad_solid(m, *color, blend_mode);
+                }
+            }
+            ProxyCommand::DrawLine { color, matrix } => {
+                if capturing_mask.is_none() {
+                    let m = parent_matrix.mul(*matrix);
+                    let (x0, y0) = m.apply(0.0, 0.0);
+                    let (x1, y1) = m.apply(1.0, 0.0);
+                    canvas.draw_segment(x0, y0, x1, y1, 0.5, *color, blend_mode);
+                }
+            }
+            ProxyCommand::DrawLineRect { color, matrix } => {
+                if capturing_mask.is_none() {
+                    let m = parent_matrix.mul(*matrix);
+                    let p0 = m.apply(0.0, 0.0);
+                    let p1 = m.apply(1.0, 0.0);
+                    let p2 = m.apply(1.0, 1.0);
+                    let p3 = m.apply(0.0, 1.0);
+                    canvas.draw_segment(p0.0, p0.1, p1.0, p1.1, 0.5, *color, blend_mode);
+                    canvas.draw_segment(p1.0, p1.1, p2.0, p2.1, 0.5, *color, blend_mode);
+                    canvas.draw_segment(p2.0, p2.1, p3.0, p3.1, 0.5, *color, blend_mode);
+                    canvas.draw_segment(p3.0, p3.1, p0.0, p0.1, 0.5, *color, blend_mode);
+                }
+            }
+            ProxyCommand::RenderBitmap {
+                bitmap_id,
+                matrix,
+                color_transform,
+                smoothing,
+                region,
+            } => {
+                let Some(src) = bitmaps.get(bitmap_id) else {
+                    continue;
+                };
+                if src.width == 0 || src.height == 0 {
+                    continue;
+                }
+                let [rx0, ry0, rx1, ry1] = *region;
+                let rw = if rx1 > rx0 { rx1 - rx0 } else { src.width };
+                let rh = if ry1 > ry0 { ry1 - ry0 } else { src.height };
+                let m = parent_matrix.mul(*matrix);
+                let Some(inv) = m.invert() else {
+                    continue;
+                };
+                let corners = [
+                    m.apply(0.0, 0.0),
+                    m.apply(rw as f32, 0.0),
+                    m.apply(0.0, rh as f32),
+                    m.apply(rw as f32, rh as f32),
+                ];
+                let min_x = (corners
+                    .iter()
+                    .map(|c| c.0)
+                    .fold(f32::INFINITY, f32::min)
+                    .floor() as i32)
+                    .max(canvas.clip_x0);
+                let max_x = (corners
+                    .iter()
+                    .map(|c| c.0)
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .ceil() as i32)
+                    .min(canvas.clip_x1);
+                let min_y = (corners
+                    .iter()
+                    .map(|c| c.1)
+                    .fold(f32::INFINITY, f32::min)
+                    .floor() as i32)
+                    .max(canvas.clip_y0);
+                let max_y = (corners
+                    .iter()
+                    .map(|c| c.1)
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .ceil() as i32)
+                    .min(canvas.clip_y1);
+
+                let sw = src.width as i32;
+                let sh = src.height as i32;
+                let ct = *color_transform;
+
+                for y in min_y..max_y {
+                    let py = y as f32 + 0.5;
+                    for x in min_x..max_x {
+                        let px = x as f32 + 0.5;
+                        let (u, v) = inv.apply(px, py);
+                        if u < 0.0 || v < 0.0 || u >= rw as f32 || v >= rh as f32 {
+                            continue;
+                        }
+                        if let Some(mask_buf) = capturing_mask.as_mut() {
+                            mask_buf[(y * canvas.width + x) as usize] = 1;
+                            continue;
+                        }
+                        let sx_f = u + rx0 as f32;
+                        let sy_f = v + ry0 as f32;
+                        let (r, g, b, a) = if *smoothing {
+                            let x0 = (sx_f - 0.5).floor() as i32;
+                            let y0 = (sy_f - 0.5).floor() as i32;
+                            let fx = ((sx_f - 0.5) - x0 as f32).clamp(0.0, 1.0);
+                            let fy = ((sy_f - 0.5) - y0 as f32).clamp(0.0, 1.0);
+                            let sample = |ix: i32, iy: i32| -> [f32; 4] {
+                                let cx = ix.clamp(0, sw - 1);
+                                let cy = iy.clamp(0, sh - 1);
+                                let o = ((cy * sw + cx) as usize) * 4;
+                                [
+                                    f32::from(src.rgba[o]),
+                                    f32::from(src.rgba[o + 1]),
+                                    f32::from(src.rgba[o + 2]),
+                                    f32::from(src.rgba[o + 3]),
+                                ]
+                            };
+                            let c00 = sample(x0, y0);
+                            let c10 = sample(x0 + 1, y0);
+                            let c01 = sample(x0, y0 + 1);
+                            let c11 = sample(x0 + 1, y0 + 1);
+                            let mut ch = [0u8; 4];
+                            for (i, dst_c) in ch.iter_mut().enumerate() {
+                                let top = c00[i] + (c10[i] - c00[i]) * fx;
+                                let bot = c01[i] + (c11[i] - c01[i]) * fx;
+                                *dst_c = (top + (bot - top) * fy).clamp(0.0, 255.0).round() as u8;
+                            }
+                            (ch[0], ch[1], ch[2], ch[3])
+                        } else {
+                            let sx = (sx_f.floor() as i32).clamp(0, sw - 1);
+                            let sy = (sy_f.floor() as i32).clamp(0, sh - 1);
+                            let off = ((sy * sw + sx) as usize) * 4;
+                            (
+                                src.rgba[off],
+                                src.rgba[off + 1],
+                                src.rgba[off + 2],
+                                src.rgba[off + 3],
+                            )
+                        };
+                        let c = ct.apply_rgba(ProxyColor { r, g, b, a });
+                        canvas.blend_premul(x, y, c.r, c.g, c.b, c.a, blend_mode);
+                    }
+                }
+            }
+            ProxyCommand::RenderShape {
+                shape_id,
+                matrix,
+                color_transform,
+            } => {
+                let Some(shape) = shapes.get(shape_id) else {
+                    continue;
+                };
+                let m = parent_matrix.mul(*matrix);
+                let inv = m.invert();
+                let scale = ((m.a * m.a + m.b * m.b).sqrt() + (m.c * m.c + m.d * m.d).sqrt()) * 0.5;
+
+                for path in &shape.paths {
+                    match path {
+                        ProxyDrawPath::Fill {
+                            style,
+                            even_odd,
+                            ops,
+                        } => {
+                            let subpaths = flatten_ops(ops, m, true);
+                            rasterize_polygon_scanline(
+                                canvas,
+                                &subpaths,
+                                *even_odd,
+                                style,
+                                inv,
+                                *color_transform,
+                                bitmaps,
+                                blend_mode,
+                                capturing_mask.as_deref_mut(),
+                            );
+                        }
+                        ProxyDrawPath::Stroke {
+                            width,
+                            style,
+                            is_closed,
+                            ops,
+                            ..
+                        } => {
+                            if capturing_mask.is_some() {
+                                continue;
+                            }
+                            let subpaths = flatten_ops(ops, m, *is_closed);
+                            let half_w = (width.max(1.0) * scale.max(0.5)) * 0.5;
+                            let (stroke_color, _) = sample_fill_style(
+                                style,
+                                0.0,
+                                0.0,
+                                *color_transform,
+                                bitmaps,
+                            );
+                            for sp in &subpaths {
+                                for seg in sp.windows(2) {
+                                    canvas.draw_segment(
+                                        seg[0].0,
+                                        seg[0].1,
+                                        seg[1].0,
+                                        seg[1].1,
+                                        half_w,
+                                        stroke_color,
+                                        blend_mode,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ProxyCommand::Blend { mode, commands } => {
+                let sub_mode = if *mode == BlendMode::Layer as u8 {
+                    blend_mode
+                } else {
+                    *mode
+                };
+                rasterize_commands(canvas, commands, shapes, bitmaps, parent_matrix, sub_mode);
+            }
+            ProxyCommand::RenderAlphaMask { maskee, mask } => {
+                let len = (canvas.width * canvas.height * 4) as usize;
+                let bounds = PixelRegion::for_whole_size(canvas.width as u32, canvas.height as u32);
+                let mut maskee_buf = vec![0u8; len];
+                let mut mask_buf = vec![0u8; len];
+                {
+                    let mut c1 =
+                        SoftCanvas::new(canvas.width as u32, canvas.height as u32, bounds, &mut maskee_buf);
+                    rasterize_commands(&mut c1, maskee, shapes, bitmaps, parent_matrix, BlendMode::Normal as u8);
+                }
+                {
+                    let mut c2 =
+                        SoftCanvas::new(canvas.width as u32, canvas.height as u32, bounds, &mut mask_buf);
+                    rasterize_commands(&mut c2, mask, shapes, bitmaps, parent_matrix, BlendMode::Normal as u8);
+                }
+                for y in canvas.clip_y0..canvas.clip_y1 {
+                    for x in canvas.clip_x0..canvas.clip_x1 {
+                        let off = ((y * canvas.width + x) as usize) * 4;
+                        let ma = f32::from(mask_buf[off + 3]) / 255.0;
+                        if ma > 0.0 {
+                            let r = (f32::from(maskee_buf[off]) * ma).round() as u8;
+                            let g = (f32::from(maskee_buf[off + 1]) * ma).round() as u8;
+                            let b = (f32::from(maskee_buf[off + 2]) * ma).round() as u8;
+                            let a = (f32::from(maskee_buf[off + 3]) * ma).round() as u8;
+                            canvas.blend_premul(x, y, r, g, b, a, blend_mode);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl RenderBackend for ProxyRenderBackend {
@@ -614,15 +1832,14 @@ impl RenderBackend for ProxyRenderBackend {
                 } => {
                     let proxy_style = self.convert_fill_style(style.fill_style(), bitmap_source);
                     let cap = match style.start_cap() {
-                        LineCapStyle::Round => "round",
-                        LineCapStyle::None => "butt",
-                        LineCapStyle::Square => "square",
-                    }
-                    .to_string();
+                        LineCapStyle::None => 0,
+                        LineCapStyle::Round => 1,
+                        LineCapStyle::Square => 2,
+                    };
                     let (join, miter_limit) = match style.join_style() {
-                        LineJoinStyle::Round => ("round".to_string(), 3.0),
-                        LineJoinStyle::Bevel => ("bevel".to_string(), 3.0),
-                        LineJoinStyle::Miter(limit) => ("miter".to_string(), limit.to_f32()),
+                        LineJoinStyle::Miter(limit) => (0, limit.to_f32()),
+                        LineJoinStyle::Round => (1, 3.0),
+                        LineJoinStyle::Bevel => (2, 3.0),
                     };
                     paths.push(ProxyDrawPath::Stroke {
                         width: style.width().to_pixels() as f32,
@@ -637,22 +1854,76 @@ impl RenderBackend for ProxyRenderBackend {
             }
         }
 
+        let weak_state = Arc::downgrade(&self.state);
         let mut st = self.state.lock().unwrap();
         let id = st.next_shape_id;
         st.next_shape_id = st.next_shape_id.wrapping_add(1);
         st.shapes.insert(id, StoredShape { id, paths });
         st.dirty_shapes.insert(id);
-        ShapeHandle(Arc::new(ProxyShapeHandle(id)))
+        ShapeHandle(Arc::new(ProxyShapeHandle {
+            id,
+            state: weak_state,
+        }))
+    }
+
+    fn is_offscreen_supported(&self) -> bool {
+        true
     }
 
     fn render_offscreen(
         &mut self,
-        _handle: BitmapHandle,
-        _commands: CommandList,
+        handle: BitmapHandle,
+        commands: CommandList,
         _quality: StageQuality,
-        _bounds: PixelRegion,
+        bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
-        None
+        let id = extract_bitmap_id(&handle)?;
+        let converted = convert_command_list(&commands);
+
+        let mut st = self.state.lock().unwrap();
+        let (width, height, mut dst_rgba) = {
+            let bmp = st.bitmaps.get(&id)?;
+            (bmp.width, bmp.height, bmp.rgba.clone())
+        };
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        {
+            let mut canvas = SoftCanvas::new(width, height, bounds, &mut dst_rgba);
+            rasterize_commands(
+                &mut canvas,
+                &converted,
+                &st.shapes,
+                &st.bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+            );
+        }
+
+        let x0 = bounds.x_min.min(width);
+        let y0 = bounds.y_min.min(height);
+        let x1 = bounds.x_max.clamp(x0, width);
+        let y1 = bounds.y_max.clamp(y0, height);
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        let stride_bytes = rw * 4;
+        let mut region_rgba = Vec::with_capacity((stride_bytes * rh) as usize);
+        for y in y0..y1 {
+            let row_start = ((y * width + x0) as usize) * 4;
+            let row_end = row_start + (stride_bytes as usize);
+            region_rgba.extend_from_slice(&dst_rgba[row_start..row_end]);
+        }
+
+        if let Some(bmp) = st.bitmaps.get_mut(&id) {
+            bmp.rgba = dst_rgba;
+            st.dirty_bitmaps.insert(id);
+        }
+
+        Some(Box::new(ProxySyncHandle {
+            rgba: region_rgba,
+            stride_bytes,
+        }))
     }
 
     fn submit_frame(
@@ -663,16 +1934,17 @@ impl RenderBackend for ProxyRenderBackend {
     ) {
         let converted = convert_command_list(&commands);
         let clear_proxy: ProxyColor = clear.into();
-        let mut digest_buf = Vec::with_capacity(64);
-        digest_buf.extend_from_slice(&[clear_proxy.r, clear_proxy.g, clear_proxy.b, clear_proxy.a]);
-        if let Ok(cmd_bytes) = serde_json::to_vec(&converted) {
-            digest_buf.extend_from_slice(&cmd_bytes);
-        }
+        let mut cmd_bin = Vec::with_capacity(converted.len() * 48 + 4);
+        encode_commands_binary(&converted, &mut cmd_bin);
+
+        let mut digest_buf = Vec::with_capacity(4 + cmd_bin.len());
+        clear_proxy.write_binary(&mut digest_buf);
+        digest_buf.extend_from_slice(&cmd_bin);
         let digest = xxhash64(&digest_buf, 0x5246_5244);
 
         let mut st = self.state.lock().unwrap();
         st.last_clear = clear_proxy;
-        st.last_commands = converted;
+        st.last_commands_bin = cmd_bin;
         st.last_render_digest = digest;
     }
 
@@ -684,6 +1956,7 @@ impl RenderBackend for ProxyRenderBackend {
         let w = width.get();
         let h = height.get();
         let rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let weak_state = Arc::downgrade(&self.state);
         let mut st = self.state.lock().unwrap();
         let id = st.next_bitmap_id;
         st.next_bitmap_id = st.next_bitmap_id.wrapping_add(1);
@@ -697,7 +1970,10 @@ impl RenderBackend for ProxyRenderBackend {
             },
         );
         st.dirty_bitmaps.insert(id);
-        Ok(BitmapHandle(Arc::new(ProxyBitmapHandle(id))))
+        Ok(BitmapHandle(Arc::new(ProxyBitmapHandle {
+            id,
+            state: weak_state,
+        })))
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
@@ -705,6 +1981,7 @@ impl RenderBackend for ProxyRenderBackend {
         let w = rgba_bmp.width();
         let h = rgba_bmp.height();
         let rgba = rgba_bmp.data().to_vec();
+        let weak_state = Arc::downgrade(&self.state);
         let mut st = self.state.lock().unwrap();
         let id = st.next_bitmap_id;
         st.next_bitmap_id = st.next_bitmap_id.wrapping_add(1);
@@ -718,7 +1995,10 @@ impl RenderBackend for ProxyRenderBackend {
             },
         );
         st.dirty_bitmaps.insert(id);
-        Ok(BitmapHandle(Arc::new(ProxyBitmapHandle(id))))
+        Ok(BitmapHandle(Arc::new(ProxyBitmapHandle {
+            id,
+            state: weak_state,
+        })))
     }
 
     fn update_texture(
@@ -733,7 +2013,6 @@ impl RenderBackend for ProxyRenderBackend {
         let rgba_bmp = bitmap.to_rgba();
         let src_w = rgba_bmp.width() as usize;
         let src = rgba_bmp.data();
-
         let mut st = self.state.lock().unwrap();
         if let Some(dst) = st.bitmaps.get_mut(&id) {
             let dst_w = dst.width as usize;
@@ -765,7 +2044,7 @@ impl RenderBackend for ProxyRenderBackend {
     }
 
     fn debug_info(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Renderer: Deterministic Proxy")
+        Cow::Borrowed("Renderer: Deterministic Proxy (CPU Offscreen + RFD2)")
     }
 
     fn name(&self) -> &'static str {
@@ -792,10 +2071,13 @@ impl RenderBackend for ProxyRenderBackend {
 
     fn resolve_sync_handle(
         &mut self,
-        _handle: Box<dyn SyncHandle>,
-        _with_rgba: RgbaBufRead,
+        handle: Box<dyn SyncHandle>,
+        with_rgba: RgbaBufRead,
     ) -> Result<(), Error> {
-        Err(Error::Unimplemented("Sync handle resolution".into()))
+        let sync = Box::<dyn Any>::downcast::<ProxySyncHandle>(handle)
+            .map_err(|_| Error::Unimplemented("Unknown SyncHandle implementation".into()))?;
+        with_rgba(&sync.rgba, sync.stride_bytes);
+        Ok(())
     }
 }
 
@@ -932,5 +2214,260 @@ impl StorageBackend for TrackedStorageBackend {
 
     fn remove_key(&mut self, name: &str) {
         self.map.lock().unwrap().remove(name);
+    }
+}
+
+// ============================================================================
+// Deterministic VirtualNavigatorBackend (multi-SWF Loader / URLLoader bundle)
+// ============================================================================
+
+/// Computes a deterministic SHA-256 manifest digest over a sorted virtual asset bundle.
+/// Returns `[0u8; 32]` when the asset map is empty.
+pub fn compute_asset_manifest_sha256(assets: &BTreeMap<String, Vec<u8>>) -> [u8; 32] {
+    if assets.is_empty() {
+        return [0u8; 32];
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"RFAM1");
+    hasher.update((assets.len() as u32).to_le_bytes());
+    for (url, bytes) in assets {
+        hasher.update((url.len() as u32).to_le_bytes());
+        hasher.update(url.as_bytes());
+        let content_hash: [u8; 32] = Sha256::digest(bytes).into();
+        hasher.update(content_hash);
+    }
+    hasher.finalize().into()
+}
+
+fn noop_raw_waker() -> RawWaker {
+    fn clone(_: *const ()) -> RawWaker {
+        noop_raw_waker()
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    RawWaker::new(std::ptr::null(), &VTABLE)
+}
+
+fn noop_waker() -> Waker {
+    // SAFETY: `noop_raw_waker` uses a static no-op vtable with null data pointer.
+    unsafe { Waker::from_raw(noop_raw_waker()) }
+}
+
+struct VirtualSuccessResponse {
+    url: String,
+    data: Vec<u8>,
+    offset: usize,
+}
+
+impl SuccessResponse for VirtualSuccessResponse {
+    fn url(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.url)
+    }
+
+    fn set_url(&mut self, url: String) {
+        self.url = url;
+    }
+
+    fn body(self: Box<Self>) -> OwnedFuture<Vec<u8>, LoaderError> {
+        let data = self.data;
+        Box::pin(async move { Ok(data) })
+    }
+
+    fn text_encoding(&self) -> Option<&'static Encoding> {
+        None
+    }
+
+    fn status(&self) -> u16 {
+        200
+    }
+
+    fn redirected(&self) -> bool {
+        false
+    }
+
+    fn next_chunk(&mut self) -> OwnedFuture<Option<Vec<u8>>, LoaderError> {
+        if self.offset >= self.data.len() {
+            return Box::pin(async { Ok(None) });
+        }
+        let chunk = self.data[self.offset..].to_vec();
+        self.offset = self.data.len();
+        Box::pin(async move { Ok(Some(chunk)) })
+    }
+
+    fn expected_length(&self) -> Result<Option<u64>, LoaderError> {
+        Ok(Some(self.data.len() as u64))
+    }
+}
+
+/// Handle used by [`crate::vm::DeterministicVm`] to poll queued navigator futures
+/// synchronously on every frame and query the deterministic asset manifest digest.
+#[derive(Clone)]
+pub struct VirtualNavigatorHandle {
+    tasks: Arc<Mutex<VecDeque<OwnedFuture<(), LoaderError>>>>,
+    manifest_sha256: [u8; 32],
+    has_assets: bool,
+}
+
+impl VirtualNavigatorHandle {
+    pub fn asset_manifest_sha256(&self) -> [u8; 32] {
+        self.manifest_sha256
+    }
+
+    pub fn has_assets(&self) -> bool {
+        self.has_assets
+    }
+
+    /// Synchronously polls all queued navigator tasks in deterministic FIFO order.
+    /// Zero `wasm_bindgen_futures`, zero JS Promises, zero `externref`s.
+    pub fn poll_tasks(&self) {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        for _round in 0..64 {
+            let mut batch = {
+                let mut q = self.tasks.lock().unwrap();
+                if q.is_empty() {
+                    break;
+                }
+                std::mem::take(&mut *q)
+            };
+            let mut made_progress = false;
+            let mut pending = VecDeque::new();
+            while let Some(mut fut) = batch.pop_front() {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(_) => {
+                        made_progress = true;
+                    }
+                    Poll::Pending => {
+                        pending.push_back(fut);
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let mut q = self.tasks.lock().unwrap();
+                while let Some(fut) = pending.pop_front() {
+                    q.push_back(fut);
+                }
+            }
+            if !made_progress {
+                break;
+            }
+        }
+    }
+}
+
+/// Pure-Rust deterministic `NavigatorBackend` backed by an immutable virtual asset
+/// bundle (`BTreeMap<String, Vec<u8>>`). Never performs live network/filesystem I/O.
+pub struct VirtualNavigatorBackend {
+    base_url: Url,
+    assets: Arc<BTreeMap<String, Vec<u8>>>,
+    tasks: Arc<Mutex<VecDeque<OwnedFuture<(), LoaderError>>>>,
+}
+
+impl VirtualNavigatorBackend {
+    pub fn new(
+        swf_url: &str,
+        assets: BTreeMap<String, Vec<u8>>,
+    ) -> (Self, VirtualNavigatorHandle) {
+        let base_url = Url::parse(swf_url)
+            .unwrap_or_else(|_| Url::parse("https://ruffle.local/movie.swf").unwrap());
+        let manifest_sha256 = compute_asset_manifest_sha256(&assets);
+        let has_assets = !assets.is_empty();
+        let tasks = Arc::new(Mutex::new(VecDeque::new()));
+        let handle = VirtualNavigatorHandle {
+            tasks: Arc::clone(&tasks),
+            manifest_sha256,
+            has_assets,
+        };
+        (
+            Self {
+                base_url,
+                assets: Arc::new(assets),
+                tasks,
+            },
+            handle,
+        )
+    }
+
+    fn lookup_asset(&self, raw_url: &str) -> Option<(String, Vec<u8>)> {
+        if let Some(bytes) = self.assets.get(raw_url) {
+            return Some((raw_url.to_string(), bytes.clone()));
+        }
+        if let Ok(resolved) = self.resolve_url(raw_url) {
+            let full = resolved.as_str();
+            if let Some(bytes) = self.assets.get(full) {
+                return Some((full.to_string(), bytes.clone()));
+            }
+            let mut stripped = resolved.clone();
+            stripped.set_query(None);
+            stripped.set_fragment(None);
+            if let Some(bytes) = self.assets.get(stripped.as_str()) {
+                return Some((full.to_string(), bytes.clone()));
+            }
+            let rel_path = stripped.path().trim_start_matches('/');
+            if let Some(bytes) = self.assets.get(rel_path) {
+                return Some((full.to_string(), bytes.clone()));
+            }
+            if let Some(file_name) = rel_path.rsplit('/').next()
+                && let Some(bytes) = self.assets.get(file_name)
+            {
+                return Some((full.to_string(), bytes.clone()));
+            }
+        }
+        None
+    }
+}
+
+impl NavigatorBackend for VirtualNavigatorBackend {
+    fn navigate_to_url(
+        &self,
+        _url: &str,
+        _target: &str,
+        _vars_method: Option<(NavigationMethod, IndexMap<String, String>)>,
+    ) {
+    }
+
+    fn fetch(&self, request: Request) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
+        if let Some((url, data)) = self.lookup_asset(request.url()) {
+            let resp: Box<dyn SuccessResponse> = Box::new(VirtualSuccessResponse {
+                url,
+                data,
+                offset: 0,
+            });
+            async_return(Ok(resp))
+        } else {
+            async_return(Err(create_specific_fetch_error(
+                "Virtual asset not found in deterministic bundle",
+                request.url(),
+                "",
+            )))
+        }
+    }
+
+    fn resolve_url(&self, url: &str) -> Result<Url, ParseError> {
+        match Url::parse(url) {
+            Ok(parsed) => Ok(parsed),
+            Err(ParseError::RelativeUrlWithoutBase) => self.base_url.join(url),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn spawn_future(&mut self, future: OwnedFuture<(), LoaderError>) {
+        self.tasks.lock().unwrap().push_back(future);
+    }
+
+    fn pre_process_url(&self, url: Url) -> Url {
+        url
+    }
+
+    fn connect_socket(
+        &mut self,
+        _host: String,
+        _port: u16,
+        _timeout: Duration,
+        handle: SocketHandle,
+        _receiver: Receiver<Vec<u8>>,
+        sender: Sender<SocketAction>,
+    ) {
+        let _ = sender.try_send(SocketAction::Connect(handle, ConnectionState::Failed));
     }
 }

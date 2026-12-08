@@ -7,9 +7,9 @@
 
 use crate::backend::locale::LocaleBackend;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 /// Configuration for deterministic player execution.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,12 +52,14 @@ impl DeterministicConfig {
     }
 }
 
-/// Deterministic virtual clock driven exclusively by explicit frame steps.
+/// Deterministic virtual clock and per-`Player` deterministic state driven
+/// exclusively by explicit frame steps.
 #[derive(Debug, Clone)]
 pub struct VirtualClock {
     start_epoch_ms: i64,
     elapsed_ns: u128,
     shared_utc_ms: Arc<AtomicI64>,
+    next_object_id: Arc<AtomicU64>,
     timezone_offset_secs: i32,
 }
 
@@ -67,6 +69,7 @@ impl VirtualClock {
             start_epoch_ms,
             elapsed_ns: 0,
             shared_utc_ms: Arc::new(AtomicI64::new(start_epoch_ms)),
+            next_object_id: Arc::new(AtomicU64::new(1)),
             timezone_offset_secs,
         }
     }
@@ -141,24 +144,26 @@ fn utc_from_epoch_ms(epoch_ms: i64) -> DateTime<Utc> {
 
 thread_local! {
     static ACTIVE_VIRTUAL_UTC_MS: Cell<Option<i64>> = const { Cell::new(None) };
-    static DETERMINISTIC_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static NEXT_OBJECT_ID: Cell<u64> = const { Cell::new(1) };
+    static ACTIVE_OBJECT_ID_COUNTER: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
 }
 
-/// RAII scope guard that activates the deterministic virtual clock and object ID
-/// counter on the current thread while a deterministic `Player` executes.
+/// RAII scope guard that activates a specific `Player`'s deterministic virtual
+/// clock and isolated per-player object ID counter on the current thread while
+/// that `Player` executes. Multiple deterministic `Player` instances can safely
+/// interleave on the same OS thread without interfering with each other's IDs.
 pub(crate) struct DeterministicScopeGuard {
     prev_utc_ms: Option<i64>,
-    prev_active: bool,
+    prev_object_id_counter: Option<Arc<AtomicU64>>,
 }
 
 impl DeterministicScopeGuard {
-    pub(crate) fn enter(utc_ms: i64) -> Self {
-        let prev_utc_ms = ACTIVE_VIRTUAL_UTC_MS.with(|c| c.replace(Some(utc_ms)));
-        let prev_active = DETERMINISTIC_ACTIVE.with(|c| c.replace(true));
+    pub(crate) fn enter(clock: &VirtualClock) -> Self {
+        let prev_utc_ms = ACTIVE_VIRTUAL_UTC_MS.with(|c| c.replace(Some(clock.current_epoch_ms())));
+        let prev_object_id_counter = ACTIVE_OBJECT_ID_COUNTER
+            .with(|c| c.borrow_mut().replace(Arc::clone(&clock.next_object_id)));
         Self {
             prev_utc_ms,
-            prev_active,
+            prev_object_id_counter,
         }
     }
 }
@@ -166,8 +171,16 @@ impl DeterministicScopeGuard {
 impl Drop for DeterministicScopeGuard {
     fn drop(&mut self) {
         ACTIVE_VIRTUAL_UTC_MS.with(|c| c.set(self.prev_utc_ms));
-        DETERMINISTIC_ACTIVE.with(|c| c.set(self.prev_active));
+        ACTIVE_OBJECT_ID_COUNTER.with(|c| {
+            *c.borrow_mut() = self.prev_object_id_counter.take();
+        });
     }
+}
+
+/// Returns `true` while executing inside an active deterministic `Player` scope.
+#[inline]
+pub(crate) fn is_deterministic_active() -> bool {
+    ACTIVE_VIRTUAL_UTC_MS.with(|c| c.get().is_some())
 }
 
 /// Returns the active deterministic virtual clock time if inside a deterministic
@@ -181,24 +194,68 @@ pub(crate) fn utc_now() -> DateTime<Utc> {
     }
 }
 
-/// Allocates a deterministic non-zero hash ID for AVM2 objects when executing
-/// inside a deterministic player, or `0` in normal mode.
+/// Allocates a deterministic non-zero hash ID for AVM2 objects from the active
+/// `Player`'s isolated counter when executing inside a deterministic player, or
+/// `0` in normal mode.
 #[inline]
 pub(crate) fn next_object_id() -> u64 {
-    if DETERMINISTIC_ACTIVE.with(Cell::get) {
-        NEXT_OBJECT_ID.with(|c| {
-            let id = c.get();
-            let next = id.wrapping_add(1);
-            c.set(if next == 0 { 1 } else { next });
-            id
-        })
-    } else {
-        0
-    }
+    ACTIVE_OBJECT_ID_COUNTER.with(|c| {
+        if let Some(counter) = c.borrow().as_ref() {
+            let id = counter.fetch_add(1, Ordering::Relaxed);
+            if id == 0 {
+                // Avoid returning 0 on 64-bit wrap-around since 0 signals normal mode.
+                counter.fetch_add(1, Ordering::Relaxed)
+            } else {
+                id
+            }
+        } else {
+            0
+        }
+    })
 }
 
-/// Resets the deterministic AVM2 object hash ID counter to 1.
-/// Call once at deterministic VM startup before building a deterministic `Player`.
-pub fn reset_deterministic_object_counter() {
-    NEXT_OBJECT_ID.with(|c| c.set(1));
+/// Legacy compatibility helper; deterministic object hash IDs are now isolated
+/// per-`Player` inside [`VirtualClock`], so no global counter reset is needed.
+pub fn reset_deterministic_object_counter() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_player_object_id_counters_are_isolated_when_interleaved() {
+        assert!(!is_deterministic_active());
+        assert_eq!(next_object_id(), 0);
+
+        let clock_a = VirtualClock::new(1_700_000_000_000, 0);
+        let clock_b = VirtualClock::new(1_800_000_000_000, 0);
+
+        {
+            let _ga = DeterministicScopeGuard::enter(&clock_a);
+            assert!(is_deterministic_active());
+            assert_eq!(utc_now().timestamp_millis(), 1_700_000_000_000);
+            assert_eq!(next_object_id(), 1);
+            assert_eq!(next_object_id(), 2);
+
+            // Nested / interleaved execution of Player B on the same OS thread
+            // must start cleanly from 1 without disturbing Player A's sequence.
+            {
+                let _gb = DeterministicScopeGuard::enter(&clock_b);
+                assert!(is_deterministic_active());
+                assert_eq!(utc_now().timestamp_millis(), 1_800_000_000_000);
+                assert_eq!(next_object_id(), 1);
+                assert_eq!(next_object_id(), 2);
+                assert_eq!(next_object_id(), 3);
+            }
+
+            // Back in Player A's scope: continues cleanly at 3 with clock_a's timestamp!
+            assert!(is_deterministic_active());
+            assert_eq!(utc_now().timestamp_millis(), 1_700_000_000_000);
+            assert_eq!(next_object_id(), 3);
+        }
+
+        // Outside all deterministic scopes: disabled cleanly.
+        assert!(!is_deterministic_active());
+        assert_eq!(next_object_id(), 0);
+    }
 }

@@ -4,15 +4,25 @@
 //! `WebGlRenderingContext`, `AudioContext`, or `Closure` references inside WASM
 //! linear memory. The TypeScript host controller (`DeterministicController`)
 //! manages the `T0` baseline copy, 4 KB page-delta diff/restore over
-//! `WebAssembly.Memory`, rollback ring buffer, Canvas2D rendering, and WebAudio.
+//! `WebAssembly.Memory`, event log, checkpoints, rollback ring buffer, Canvas2D
+//! rendering, and WebAudio.
 
 use crate::format::{
-    ReplayEnvelope, ReplayInputEvent, SaveStateEnvelope, format_hex_bytes, format_hex_u64,
+    ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent, SaveStateEnvelope, StampedEvent,
+    format_hex_bytes, format_hex_u64,
 };
 use crate::vm::{DEFAULT_WASM_BUILD_ID, DeterministicVm};
 use ruffle_core::DeterministicConfig;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
+
+#[derive(Serialize)]
+struct JsReplayCheckpointMeta {
+    frame_index: u32,
+    state_hash: String,
+    byte_len: usize,
+}
 
 #[derive(Serialize)]
 struct JsReplayHeader {
@@ -20,6 +30,8 @@ struct JsReplayHeader {
     wasm_build_id: String,
     ruffle_commit: String,
     swf_sha256: String,
+    asset_manifest_sha256: Option<String>,
+    metadata_json: Option<String>,
     seed_lo: u32,
     seed_hi: u32,
     start_epoch_ms: f64,
@@ -27,7 +39,9 @@ struct JsReplayHeader {
     total_frames: u32,
     event_count: usize,
     checkpoint_count: usize,
+    checkpoints: Vec<JsReplayCheckpointMeta>,
     events_by_frame: Vec<(u32, Vec<ReplayInputEvent>)>,
+    stamped_events: Vec<StampedEvent>,
     initial_sols: Vec<(String, Vec<u8>)>,
 }
 
@@ -37,6 +51,7 @@ struct JsSaveStateHeader {
     wasm_build_id: String,
     ruffle_commit: String,
     swf_sha256: String,
+    asset_manifest_sha256: Option<String>,
     frame_index: u32,
     seed_lo: u32,
     seed_hi: u32,
@@ -47,6 +62,76 @@ struct JsSaveStateHeader {
     has_canonical_recipe: bool,
     has_page_delta: bool,
     sol_count: usize,
+}
+
+fn parse_assets_bin(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut map = BTreeMap::new();
+    if bytes.is_empty() {
+        return Ok(map);
+    }
+    let mut pos = 0usize;
+    let read_u32 = |p: &mut usize| -> Result<u32, String> {
+        if *p + 4 > bytes.len() {
+            return Err("Unexpected EOF reading assets bundle u32".into());
+        }
+        let v = u32::from_le_bytes([bytes[*p], bytes[*p + 1], bytes[*p + 2], bytes[*p + 3]]);
+        *p += 4;
+        Ok(v)
+    };
+    let count = read_u32(&mut pos)? as usize;
+    for _ in 0..count {
+        let url_len = read_u32(&mut pos)? as usize;
+        if pos + url_len > bytes.len() {
+            return Err("Unexpected EOF reading asset URL".into());
+        }
+        let url = std::str::from_utf8(&bytes[pos..pos + url_len])
+            .map_err(|e| format!("Invalid UTF-8 asset URL: {e}"))?
+            .to_string();
+        pos += url_len;
+        let data_len = read_u32(&mut pos)? as usize;
+        if pos + data_len > bytes.len() {
+            return Err("Unexpected EOF reading asset payload".into());
+        }
+        let data = bytes[pos..pos + data_len].to_vec();
+        pos += data_len;
+        map.insert(url, data);
+    }
+    Ok(map)
+}
+
+fn parse_checkpoints_bin(bytes: &[u8]) -> Result<Vec<ReplayCheckpoint>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pos = 0usize;
+    let read_u32 = |p: &mut usize| -> Result<u32, String> {
+        if *p + 4 > bytes.len() {
+            return Err("Unexpected EOF reading checkpoints u32".into());
+        }
+        let v = u32::from_le_bytes([bytes[*p], bytes[*p + 1], bytes[*p + 2], bytes[*p + 3]]);
+        *p += 4;
+        Ok(v)
+    };
+    let count = read_u32(&mut pos)? as usize;
+    let mut out = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let frame_index = read_u32(&mut pos)?;
+        let hash_lo = read_u32(&mut pos)?;
+        let hash_hi = read_u32(&mut pos)?;
+        let state_hash = (u64::from(hash_hi) << 32) | u64::from(hash_lo);
+        let delta_len = read_u32(&mut pos)? as usize;
+        if pos + delta_len > bytes.len() {
+            return Err("Unexpected EOF reading checkpoint page delta".into());
+        }
+        let page_delta_gz = bytes[pos..pos + delta_len].to_vec();
+        pos += delta_len;
+        out.push(ReplayCheckpoint {
+            frame_index,
+            state_hash,
+            page_delta_gz,
+        });
+    }
+    Ok(out)
 }
 
 #[wasm_bindgen]
@@ -69,6 +154,34 @@ impl WasmDeterministicVm {
         ruffle_commit: &str,
         initial_sols_json: &str,
     ) -> Result<WasmDeterministicVm, JsValue> {
+        Self::new_with_assets(
+            swf_bytes,
+            swf_url,
+            seed_lo,
+            seed_hi,
+            start_epoch_ms,
+            fixed_fps,
+            wasm_build_id,
+            ruffle_commit,
+            initial_sols_json,
+            &[],
+        )
+    }
+
+    /// Boots a deterministic VM with an optional binary-packed virtual asset bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_assets(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        seed_lo: u32,
+        seed_hi: u32,
+        start_epoch_ms: f64,
+        fixed_fps: f64,
+        wasm_build_id: &str,
+        ruffle_commit: &str,
+        initial_sols_json: &str,
+        assets_bin: &[u8],
+    ) -> Result<WasmDeterministicVm, JsValue> {
         console_error_panic_hook::set_once();
 
         let seed = (u64::from(seed_hi) << 32) | u64::from(seed_lo);
@@ -84,21 +197,28 @@ impl WasmDeterministicVm {
                 .map_err(|e| JsValue::from_str(&format!("Invalid initial_sols_json: {e}")))?
         };
 
+        let virtual_assets = parse_assets_bin(assets_bin).map_err(|e| JsValue::from_str(&e))?;
+
         let build_id = if wasm_build_id.is_empty() {
             DEFAULT_WASM_BUILD_ID.to_string()
         } else {
             wasm_build_id.to_string()
         };
 
-        let inner = DeterministicVm::new(
+        let mut inner = DeterministicVm::new_with_assets(
             swf_bytes,
             swf_url,
             cfg,
             initial_sols,
+            virtual_assets,
             build_id,
             ruffle_commit.to_string(),
         )
         .map_err(|e| JsValue::from_str(&e))?;
+
+        // Keep input recording in the JS host controller so WASM linear memory
+        // stays pure Flash VM state with fewer dirty snapshot pages.
+        inner.set_record_events(false);
 
         Ok(Self { inner })
     }
@@ -123,6 +243,10 @@ impl WasmDeterministicVm {
         self.inner.swf_sha256_hex()
     }
 
+    pub fn asset_manifest_sha256_hex(&self) -> String {
+        self.inner.asset_manifest_sha256_hex()
+    }
+
     pub fn logical_state_hash_hex(&self) -> String {
         self.inner.logical_state_hash_hex()
     }
@@ -131,7 +255,19 @@ impl WasmDeterministicVm {
         self.inner.wasm_build_id().to_string()
     }
 
-    /// Advances exactly 1 logical frame. Returns binary `RFDM` frame packet when `render` is true.
+    /// Zero-JSON fast-path frame step with no inputs.
+    pub fn step_frame_empty(&mut self, render: bool) -> Vec<u8> {
+        self.inner.step_frame_empty(render)
+    }
+
+    /// Zero-JSON fast-path frame step with a binary-encoded input batch.
+    pub fn step_frame_bin(&mut self, batch_bytes: &[u8], render: bool) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .step_frame_bin(batch_bytes, render)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Backwards-compatible JSON frame step. Returns binary `RFD2` frame packet when `render` is true.
     pub fn step_frame(&mut self, inputs_json: &str, render: bool) -> Result<Vec<u8>, JsValue> {
         let inputs: Vec<ReplayInputEvent> = if inputs_json.is_empty() || inputs_json == "[]" {
             Vec::new()
@@ -157,15 +293,83 @@ impl WasmDeterministicVm {
         self.inner.render_current_frame_packet()
     }
 
-    /// Exports recorded inputs as a compressed `RFRP` v1 replay blob.
+    /// Exports recorded inputs (supplied by host) + optional checkpoints + optional metadata
+    /// as a compressed `RFRP` v1 replay blob.
+    pub fn export_replay_with_log(
+        &self,
+        events_json: &str,
+        checkpoints_bin: &[u8],
+        metadata_json: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let events: Vec<StampedEvent> = if events_json.trim().is_empty() || events_json == "[]" {
+            Vec::new()
+        } else {
+            serde_json::from_str(events_json)
+                .map_err(|e| JsValue::from_str(&format!("Invalid events JSON: {e}")))?
+        };
+        let checkpoints =
+            parse_checkpoints_bin(checkpoints_bin).map_err(|e| JsValue::from_str(&e))?;
+        let meta = if metadata_json.trim().is_empty() {
+            None
+        } else {
+            Some(metadata_json)
+        };
+        self.inner
+            .export_replay_envelope_with_overrides(Some(&events), Some(&checkpoints), meta)
+            .encode()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Legacy export (uses internal VM event log if recording was enabled).
     pub fn export_replay(&self) -> Result<Vec<u8>, JsValue> {
         self.inner
             .export_replay_bytes()
             .map_err(|e| JsValue::from_str(&e))
     }
 
-    /// Wraps a host-computed 4 KB page-delta + Layer 1 canonical recipe + Layer 3 `.sol`s
-    /// into a versioned `RFSS` v1 save-state blob.
+    /// Wraps a host-computed 4 KB page-delta + Layer 1 canonical recipe (built from
+    /// host-owned event log) + Layer 3 `.sol`s into a versioned `RFSS` v1 save-state blob.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_save_state_with_log(
+        &mut self,
+        page_delta_gz: &[u8],
+        raw_mem_len: u32,
+        mem_hash_lo: u32,
+        mem_hash_hi: u32,
+        events_json: &str,
+        metadata_json: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let mem_hash = (u64::from(mem_hash_hi) << 32) | u64::from(mem_hash_lo);
+        let delta_opt = if page_delta_gz.is_empty() {
+            None
+        } else {
+            Some(page_delta_gz.to_vec())
+        };
+        let events: Vec<StampedEvent> = if events_json.trim().is_empty() || events_json == "[]" {
+            Vec::new()
+        } else {
+            serde_json::from_str(events_json)
+                .map_err(|e| JsValue::from_str(&format!("Invalid events JSON: {e}")))?
+        };
+        let meta = if metadata_json.trim().is_empty() {
+            None
+        } else {
+            Some(metadata_json)
+        };
+        let env = self
+            .inner
+            .export_save_state_envelope_with_overrides(
+                delta_opt,
+                raw_mem_len,
+                Some(mem_hash),
+                Some(&events),
+                meta,
+            )
+            .map_err(|e| JsValue::from_str(&e))?;
+        env.encode().map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Legacy save-state export.
     pub fn export_save_state(
         &mut self,
         page_delta_gz: &[u8],
@@ -203,19 +407,29 @@ impl WasmDeterministicVm {
 #[wasm_bindgen]
 pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
     let env = ReplayEnvelope::decode(bytes).map_err(|e| JsValue::from_str(&e))?;
-    let mut grouped: std::collections::BTreeMap<u32, Vec<ReplayInputEvent>> =
-        std::collections::BTreeMap::new();
+    let mut grouped: BTreeMap<u32, Vec<ReplayInputEvent>> = BTreeMap::new();
     for stamped in &env.events {
         grouped
             .entry(stamped.frame)
             .or_default()
             .push(stamped.event.clone());
     }
+    let checkpoints = env
+        .checkpoints
+        .iter()
+        .map(|cp| JsReplayCheckpointMeta {
+            frame_index: cp.frame_index,
+            state_hash: format_hex_u64(cp.state_hash),
+            byte_len: cp.page_delta_gz.len(),
+        })
+        .collect();
     let header = JsReplayHeader {
         format_version: env.format_version,
-        wasm_build_id: env.wasm_build_id,
-        ruffle_commit: env.ruffle_commit,
+        wasm_build_id: env.wasm_build_id.clone(),
+        ruffle_commit: env.ruffle_commit.clone(),
         swf_sha256: format_hex_bytes(&env.swf_sha256),
+        asset_manifest_sha256: env.asset_manifest_sha256().map(|h| format_hex_bytes(&h)),
+        metadata_json: env.replay_metadata_json().map(|s| s.to_string()),
         seed_lo: env.seed as u32,
         seed_hi: (env.seed >> 32) as u32,
         start_epoch_ms: env.start_epoch_ms as f64,
@@ -223,10 +437,22 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
         total_frames: env.total_frames,
         event_count: env.events.len(),
         checkpoint_count: env.checkpoints.len(),
+        checkpoints,
         events_by_frame: grouped.into_iter().collect(),
+        stamped_events: env.events,
         initial_sols: env.initial_sols,
     };
     serde_json::to_string(&header).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Extracts the gzip-compressed 4 KB page-delta bytes of checkpoint `index` from an `RFRP` blob.
+#[wasm_bindgen]
+pub fn extract_replay_checkpoint_delta(bytes: &[u8], index: u32) -> Result<Vec<u8>, JsValue> {
+    let env = ReplayEnvelope::decode(bytes).map_err(|e| JsValue::from_str(&e))?;
+    env.checkpoints
+        .get(index as usize)
+        .map(|cp| cp.page_delta_gz.clone())
+        .ok_or_else(|| JsValue::from_str(&format!("Replay checkpoint index {index} out of range")))
 }
 
 /// Inspects an `RFSS` v1 save-state envelope header as JSON.
@@ -235,9 +461,10 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
     let env = SaveStateEnvelope::decode(bytes).map_err(|e| JsValue::from_str(&e))?;
     let header = JsSaveStateHeader {
         format_version: env.format_version,
-        wasm_build_id: env.wasm_build_id,
-        ruffle_commit: env.ruffle_commit,
+        wasm_build_id: env.wasm_build_id.clone(),
+        ruffle_commit: env.ruffle_commit.clone(),
         swf_sha256: format_hex_bytes(&env.swf_sha256),
+        asset_manifest_sha256: env.asset_manifest_sha256().map(|h| format_hex_bytes(&h)),
         frame_index: env.frame_index,
         seed_lo: env.seed as u32,
         seed_hi: (env.seed >> 32) as u32,
@@ -275,10 +502,8 @@ pub fn default_wasm_build_id() -> String {
 /// Deterministic `getrandom` v0.4 custom backend for `ruffle_det_vm.wasm`.
 /// Activated via `RUSTFLAGS='--cfg getrandom_backend="custom"'` in `build_det_vm.ts`.
 ///
-/// Guarantees that `std::collections::HashMap` and `ahash::RandomState` inside
-/// `ruffle_core`, `hashbrown`, and `indexmap` receive 100% deterministic seeds across
-/// every browser, OS, and WebAssembly instance — eliminating both non-deterministic
-/// map iteration AND raw WASM linear-memory divergence!
+/// NOTE: `getrandom` v0.4 expects the exported symbol `__getrandom_v03_custom`.
+/// If upgrading `getrandom` in `Cargo.toml`, verify its custom backend ABI symbol name.
 #[cfg(getrandom_backend = "custom")]
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(

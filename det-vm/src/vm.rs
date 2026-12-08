@@ -2,16 +2,14 @@
 
 use crate::backends::{
     ProxyRenderBackend, ProxyRenderHandle, SyncAudioBackend, SyncAudioHandle,
-    TrackedStorageBackend, TrackedStorageHandle,
+    TrackedStorageBackend, TrackedStorageHandle, VirtualNavigatorBackend, VirtualNavigatorHandle,
 };
 use crate::format::{
     REPLAY_FORMAT_VERSION, ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent,
-    SAVESTATE_FORMAT_VERSION, SaveStateEnvelope, StampedEvent, format_hex_bytes, format_hex_u64,
-    xxhash64,
+    SAVESTATE_FORMAT_VERSION, SaveStateEnvelope, StampedEvent, TLV_ASSET_MANIFEST_SHA256,
+    TLV_REPLAY_METADATA_JSON, decode_input_batch, format_hex_bytes, format_hex_u64, xxhash64,
 };
-use ruffle_core::backend::navigator::NullNavigatorBackend;
 use ruffle_core::backend::ui::NullUiBackend;
-use ruffle_core::determinism::reset_deterministic_object_counter;
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::{DeterministicConfig, Player, PlayerBuilder};
 use ruffle_render::backend::ViewportDimensions;
@@ -22,7 +20,7 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_WASM_BUILD_ID: &str = concat!(
     "ruffle-det-vm-",
     env!("CARGO_PKG_VERSION"),
-    "-single-flavor-v1"
+    "-single-flavor-v2"
 );
 
 /// Pure-Rust deterministic Ruffle VM instance with zero host/DOM handles inside
@@ -32,6 +30,7 @@ pub struct DeterministicVm {
     render_handle: ProxyRenderHandle,
     audio_handle: SyncAudioHandle,
     storage_handle: TrackedStorageHandle,
+    navigator_handle: VirtualNavigatorHandle,
     config: DeterministicConfig,
     effective_fps: f64,
     stage_width: u32,
@@ -42,13 +41,16 @@ pub struct DeterministicVm {
     wasm_build_id: String,
     ruffle_commit: String,
     initial_sols: Vec<(String, Vec<u8>)>,
+    /// When `false` (used by `WasmDeterministicVm`), input recording lives in the JS
+    /// host controller so snapshotted WASM linear memory holds pure Flash VM state.
+    record_events: bool,
     event_log: Vec<StampedEvent>,
     checkpoints: Vec<ReplayCheckpoint>,
 }
 
 impl DeterministicVm {
-    /// Boots a SWF deterministically, runs blocking preload + full GC, and settles
-    /// at the post-preload baseline `T0` (`frame_index == 0`).
+    /// Boots a SWF deterministically with no virtual side-assets, runs blocking
+    /// preload + full GC, and settles at the post-preload baseline `T0` (`frame_index == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         swf_bytes: &[u8],
@@ -58,9 +60,29 @@ impl DeterministicVm {
         wasm_build_id: String,
         ruffle_commit: String,
     ) -> Result<Self, String> {
-        // Ensure AVM2 object hash IDs start cleanly from 1 for every fresh VM boot.
-        reset_deterministic_object_counter();
+        Self::new_with_assets(
+            swf_bytes,
+            swf_url,
+            config,
+            initial_sols,
+            BTreeMap::new(),
+            wasm_build_id,
+            ruffle_commit,
+        )
+    }
 
+    /// Boots a SWF deterministically with an immutable virtual asset bundle for
+    /// multi-SWF `Loader`/`loadMovie` and `URLLoader` requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_assets(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        config: DeterministicConfig,
+        initial_sols: Vec<(String, Vec<u8>)>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        wasm_build_id: String,
+        ruffle_commit: String,
+    ) -> Result<Self, String> {
         let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
         let movie = SwfMovieData::from_data(swf_bytes, swf_url.to_string(), None, None)
             .map_err(|e| format!("Invalid SWF data: {e}"))?;
@@ -87,6 +109,7 @@ impl DeterministicVm {
         let (renderer, render_handle) = ProxyRenderBackend::new(dimensions);
         let (audio, audio_handle) = SyncAudioBackend::new();
         let (storage, storage_handle) = TrackedStorageBackend::new(&initial_sols);
+        let (navigator, navigator_handle) = VirtualNavigatorBackend::new(swf_url, virtual_assets);
 
         let player = PlayerBuilder::new()
             .with_movie(movie)
@@ -95,7 +118,7 @@ impl DeterministicVm {
             .with_renderer(renderer)
             .with_audio(audio)
             .with_storage(Box::new(storage))
-            .with_navigator(NullNavigatorBackend::new())
+            .with_navigator(navigator)
             .with_ui(NullUiBackend::new())
             .with_autoplay(true)
             .build();
@@ -104,6 +127,10 @@ impl DeterministicVm {
         {
             let mut lock = player.lock().unwrap();
             lock.preload_blocking();
+        }
+        navigator_handle.poll_tasks();
+        {
+            let mut lock = player.lock().unwrap();
             lock.collect_all_gc();
         }
 
@@ -112,6 +139,7 @@ impl DeterministicVm {
             render_handle,
             audio_handle,
             storage_handle,
+            navigator_handle,
             config: config.with_fixed_fps(Some(effective_fps)),
             effective_fps,
             stage_width,
@@ -122,22 +150,44 @@ impl DeterministicVm {
             wasm_build_id,
             ruffle_commit,
             initial_sols,
+            record_events: true,
             event_log: Vec::new(),
             checkpoints: Vec::new(),
         })
     }
 
+    /// Enables or disables internal `event_log` recording inside VM memory.
+    /// The WASM host controller disables internal recording and keeps the event log
+    /// in JS so WASM linear memory stays pure Flash VM state.
+    pub fn set_record_events(&mut self, record: bool) {
+        self.record_events = record;
+    }
+
+    /// Fast-path frame step with zero input events (no slice / JSON overhead).
+    pub fn step_frame_empty(&mut self, render: bool) -> Vec<u8> {
+        self.step_frame(&[], render)
+    }
+
+    /// Fast-path frame step with a compact binary input batch (`encode_input_batch`).
+    pub fn step_frame_bin(&mut self, batch_bytes: &[u8], render: bool) -> Result<Vec<u8>, String> {
+        let inputs = decode_input_batch(batch_bytes)?;
+        Ok(self.step_frame(&inputs, render))
+    }
+
     /// Advances the VM by exactly 1 deterministic logical frame.
-    /// When `render` is `true`, returns an encoded `RFDM` binary frame packet for the host
+    /// When `render` is `true`, returns an encoded `RFD2` binary frame packet for the host
     /// canvas/WebAudio bridge; when `false`, skips draw & packet encoding for fast-forward/rollback.
     pub fn step_frame(&mut self, inputs: &[ReplayInputEvent], render: bool) -> Vec<u8> {
         let dt_ms = 1000.0 / self.effective_fps;
 
-        for input in inputs {
-            self.event_log.push(StampedEvent {
-                frame: self.frame_index,
-                event: input.clone(),
-            });
+        if self.record_events {
+            for input in inputs {
+                self.event_log.push(StampedEvent {
+                    frame: self.frame_index,
+                    player_id: 0,
+                    event: input.clone(),
+                });
+            }
         }
 
         {
@@ -149,6 +199,9 @@ impl DeterministicVm {
             }
             lock.step_frame(dt_ms, render);
         }
+
+        // Poll any virtual Loader/URLLoader futures synchronously in deterministic FIFO order.
+        self.navigator_handle.poll_tasks();
 
         let (pcm, audio_digest) = self.audio_handle.mix_frame(dt_ms, render);
         self.frame_index = self.frame_index.saturating_add(1);
@@ -248,6 +301,22 @@ impl DeterministicVm {
         format_hex_bytes(&self.swf_sha256)
     }
 
+    pub fn asset_manifest_sha256(&self) -> [u8; 32] {
+        self.navigator_handle.asset_manifest_sha256()
+    }
+
+    pub fn asset_manifest_sha256_hex(&self) -> String {
+        if self.navigator_handle.has_assets() {
+            format_hex_bytes(&self.navigator_handle.asset_manifest_sha256())
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn render_resource_counts(&self) -> (usize, usize) {
+        self.render_handle.resource_counts()
+    }
+
     pub fn config(&self) -> DeterministicConfig {
         self.config
     }
@@ -282,6 +351,30 @@ impl DeterministicVm {
 
     /// Exports the recorded deterministic input log as a compressed `RFRP` v1 envelope.
     pub fn export_replay_envelope(&self) -> ReplayEnvelope {
+        self.export_replay_envelope_with_overrides(None, None, None)
+    }
+
+    /// Exports a `RFRP` v1 envelope, optionally supplying host-owned events, checkpoints,
+    /// and metadata JSON (used by `WasmDeterministicVm` so event logs live outside WASM RAM).
+    pub fn export_replay_envelope_with_overrides(
+        &self,
+        events: Option<&[StampedEvent]>,
+        checkpoints: Option<&[ReplayCheckpoint]>,
+        metadata_json: Option<&str>,
+    ) -> ReplayEnvelope {
+        let mut extensions = Vec::new();
+        if self.navigator_handle.has_assets() {
+            extensions.push((
+                TLV_ASSET_MANIFEST_SHA256,
+                self.navigator_handle.asset_manifest_sha256().to_vec(),
+            ));
+        }
+        if let Some(meta) = metadata_json
+            && !meta.trim().is_empty()
+        {
+            extensions.push((TLV_REPLAY_METADATA_JSON, meta.as_bytes().to_vec()));
+        }
+
         ReplayEnvelope {
             format_version: REPLAY_FORMAT_VERSION,
             wasm_build_id: self.wasm_build_id.clone(),
@@ -292,8 +385,13 @@ impl DeterministicVm {
             fixed_fps: self.effective_fps,
             total_frames: self.frame_index,
             initial_sols: self.initial_sols.clone(),
-            checkpoints: self.checkpoints.clone(),
-            events: self.event_log.clone(),
+            checkpoints: checkpoints
+                .map(|c| c.to_vec())
+                .unwrap_or_else(|| self.checkpoints.clone()),
+            events: events
+                .map(|e| e.to_vec())
+                .unwrap_or_else(|| self.event_log.clone()),
+            extensions,
         }
     }
 
@@ -311,10 +409,36 @@ impl DeterministicVm {
         raw_mem_len: u32,
         mem_state_hash: Option<u64>,
     ) -> Result<SaveStateEnvelope, String> {
-        let sols = self.export_sols();
-        let canonical_recipe = self.export_replay_bytes()?;
-        let state_hash = mem_state_hash.unwrap_or_else(|| self.logical_state_hash());
+        self.export_save_state_envelope_with_overrides(
+            page_delta_gz,
+            raw_mem_len,
+            mem_state_hash,
+            None,
+            None,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_save_state_envelope_with_overrides(
+        &mut self,
+        page_delta_gz: Option<Vec<u8>>,
+        raw_mem_len: u32,
+        mem_state_hash: Option<u64>,
+        events: Option<&[StampedEvent]>,
+        metadata_json: Option<&str>,
+    ) -> Result<SaveStateEnvelope, String> {
+        let sols = self.export_sols();
+        let canonical_recipe = self
+            .export_replay_envelope_with_overrides(events, Some(&[]), metadata_json)
+            .encode()?;
+        let state_hash = mem_state_hash.unwrap_or_else(|| self.logical_state_hash());
+        let mut extensions = Vec::new();
+        if self.navigator_handle.has_assets() {
+            extensions.push((
+                TLV_ASSET_MANIFEST_SHA256,
+                self.navigator_handle.asset_manifest_sha256().to_vec(),
+            ));
+        }
         Ok(SaveStateEnvelope {
             format_version: SAVESTATE_FORMAT_VERSION,
             wasm_build_id: self.wasm_build_id.clone(),
@@ -329,19 +453,40 @@ impl DeterministicVm {
             canonical_recipe,
             page_delta_gz,
             sols,
+            extensions,
         })
     }
 
     /// Reconstructs a `DeterministicVm` at `target_frame` by booting from frame 0 and
     /// headless fast-forwarding (`render: false`) the canonical replay recipe.
-    ///
-    /// Powers both arbitrary replay `seek()` and **cross-version save-state recovery**
-    /// when a save state was created on a different `wasm_build_id` / Ruffle version!
     pub fn rebuild_from_replay(
         swf_bytes: &[u8],
         swf_url: &str,
         envelope: &ReplayEnvelope,
         target_frame: u32,
+        wasm_build_id: String,
+        ruffle_commit: String,
+    ) -> Result<Self, String> {
+        Self::rebuild_from_replay_with_assets(
+            swf_bytes,
+            swf_url,
+            envelope,
+            target_frame,
+            BTreeMap::new(),
+            wasm_build_id,
+            ruffle_commit,
+        )
+    }
+
+    /// Reconstructs a `DeterministicVm` with virtual side-assets and validates
+    /// `TLV_ASSET_MANIFEST_SHA256` if present on the replay envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_from_replay_with_assets(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        envelope: &ReplayEnvelope,
+        target_frame: u32,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
         wasm_build_id: String,
         ruffle_commit: String,
     ) -> Result<Self, String> {
@@ -354,13 +499,25 @@ impl DeterministicVm {
             ));
         }
 
+        let actual_manifest = crate::backends::compute_asset_manifest_sha256(&virtual_assets);
+        if let Some(expected_manifest) = envelope.asset_manifest_sha256()
+            && expected_manifest != actual_manifest
+        {
+            return Err(format!(
+                "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
+                format_hex_bytes(&expected_manifest),
+                format_hex_bytes(&actual_manifest)
+            ));
+        }
+
         let cfg = DeterministicConfig::new(envelope.seed, envelope.start_epoch_ms)
             .with_fixed_fps(Some(envelope.fixed_fps));
-        let mut vm = Self::new(
+        let mut vm = Self::new_with_assets(
             swf_bytes,
             swf_url,
             cfg,
             envelope.initial_sols.clone(),
+            virtual_assets,
             wasm_build_id,
             ruffle_commit,
         )?;
@@ -394,6 +551,24 @@ impl DeterministicVm {
         wasm_build_id: String,
         ruffle_commit: String,
     ) -> Result<Self, String> {
+        Self::rebuild_from_save_state_recipe_with_assets(
+            swf_bytes,
+            swf_url,
+            save,
+            BTreeMap::new(),
+            wasm_build_id,
+            ruffle_commit,
+        )
+    }
+
+    pub fn rebuild_from_save_state_recipe_with_assets(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        save: &SaveStateEnvelope,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        wasm_build_id: String,
+        ruffle_commit: String,
+    ) -> Result<Self, String> {
         let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
         if swf_sha256 != save.swf_sha256 {
             return Err(format!(
@@ -402,15 +577,26 @@ impl DeterministicVm {
                 format_hex_bytes(&swf_sha256)
             ));
         }
+        let actual_manifest = crate::backends::compute_asset_manifest_sha256(&virtual_assets);
+        if let Some(expected_manifest) = save.asset_manifest_sha256()
+            && expected_manifest != actual_manifest
+        {
+            return Err(format!(
+                "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
+                format_hex_bytes(&expected_manifest),
+                format_hex_bytes(&actual_manifest)
+            ));
+        }
         if save.canonical_recipe.is_empty() {
-            return Err("Save state contains no Layer 1 canonical recipe for cross-version recovery".into());
+            return Err("Save state does not contain a Layer 1 canonical recipe for cross-version recovery".into());
         }
         let replay = ReplayEnvelope::decode(&save.canonical_recipe)?;
-        Self::rebuild_from_replay(
+        Self::rebuild_from_replay_with_assets(
             swf_bytes,
             swf_url,
             &replay,
             save.frame_index,
+            virtual_assets,
             wasm_build_id,
             ruffle_commit,
         )
@@ -493,6 +679,7 @@ impl NativeRollbackSession {
                 for ev in evs {
                     events.push(StampedEvent {
                         frame,
+                        player_id: 0,
                         event: ev.clone(),
                     });
                 }

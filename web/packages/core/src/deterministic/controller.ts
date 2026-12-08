@@ -1,81 +1,200 @@
 /**
- * Deterministic Ruffle Controller (`DeterministicController`).
- *
- * Orchestrates an isolated zero-externref `ruffle_det_vm.wasm` instance alongside:
- * - Post-preload `T0` linear-memory baseline capture (stored outside WASM RAM!)
- * - Pre-snapshot GC compaction + 4 KB page-delta save/load (`RFSS` v1)
- * - Automatic cross-version Layer-1 recipe fallback when `wasmBuildId` changes
- * - Shareable compressed replays (`RFRP` v1) with play/pause/1x/2x/4x/seek/takeOver
- * - Optional in-memory rollback ring buffer + `rollbackAndResimulate`
- * - Host-side Canvas2D + WebAudio bridge (`CanvasAudioBridge`)
+ * Host controller (`DeterministicController`) managing the isolated zero-externref
+ * `ruffle_det_vm.wasm` instance, compiled `WebAssembly.Module` reuse cache,
+ * `T0` baseline copy, 4 KB page-delta save states with shrinking-memory protection,
+ * host-owned event logs, checkpoint-accelerated replays, rollback ring buffer,
+ * and Canvas2D/WebAudio output bridge.
  */
 
 import { currentScriptURL } from "../current-script.js";
 import { CanvasAudioBridge } from "./canvas-bridge.js";
 import {
     applyPageDeltaToWasmMemory,
+    encodeInputBatch,
     encodePageDeltaRaw,
     formatHex64,
     gzipCompress,
     gzipDecompress,
     hashDirtyPages,
+    packAssetsBundle,
+    packCheckpointsBin,
     parseSaveStateEnvelope,
 } from "./codec.js";
 import type {
-    DeterminismConfig,
     DetVmWasmBinding,
+    DeterminismConfig,
+    DeterministicPlayerAPI,
     LoadStateResult,
     ReplayHeader,
     ReplayInputEvent,
+    ReplayInputEventBase,
     ReplayPlaybackState,
+    StampedReplayEvent,
     StepFrameOptions,
     WasmDetVmInstance,
 } from "./types.js";
 
 let nextDetVmImportNonce = 0;
 
+/**
+ * Module-level cache of compiled `WebAssembly.Module`s keyed by resolved `.wasm` URL.
+ * Reusing a compiled `WebAssembly.Module` avoids re-fetching and re-compiling the
+ * multi-megabyte deterministic WASM binary on every reboot, replay load, or seek,
+ * while still instantiating a 100% clean `WebAssembly.Instance` + linear memory.
+ */
+const compiledWasmModuleCache = new Map<string, Promise<WebAssembly.Module>>();
+const compiledBytesCache = new WeakMap<ArrayBuffer | Uint8Array, Promise<WebAssembly.Module>>();
+let detVmModuleCompileCount = 0;
+
+export function getDetVmModuleCompileCount(): number {
+    return detVmModuleCompileCount;
+}
+
+export function clearDetVmModuleCache(): void {
+    compiledWasmModuleCache.clear();
+    detVmModuleCompileCount = 0;
+}
+
+async function resolveCompiledWasmModule(
+    baseModuleUrl: string,
+    source?: DeterminismConfig["detVmWasmSource"],
+): Promise<WebAssembly.Module> {
+    if (
+        typeof WebAssembly !== "undefined" &&
+        source instanceof WebAssembly.Module
+    ) {
+        return source;
+    }
+    if (source instanceof ArrayBuffer || source instanceof Uint8Array) {
+        const cached = compiledBytesCache.get(source);
+        if (cached) {
+            return cached;
+        }
+        detVmModuleCompileCount++;
+        const ab = new ArrayBuffer(source.byteLength);
+        const copy = new Uint8Array(ab);
+        copy.set(
+            source instanceof Uint8Array ? source : new Uint8Array(source),
+        );
+        const promise = WebAssembly.compile(copy);
+        compiledBytesCache.set(source, promise);
+        return promise;
+    }
+
+    const wasmUrl =
+        source !== undefined
+            ? String(source)
+            : new URL("ruffle_det_vm_bg.wasm", baseModuleUrl).href;
+
+    const cached = compiledWasmModuleCache.get(wasmUrl);
+    if (cached) {
+        return cached;
+    }
+
+    detVmModuleCompileCount++;
+    const promise = (async (): Promise<WebAssembly.Module> => {
+        const response = await fetch(wasmUrl);
+        if (!response.ok) {
+            throw new Error(
+                `Failed to fetch deterministic WASM (${response.status}): ${wasmUrl}`,
+            );
+        }
+        const bytes = await response.arrayBuffer();
+        return WebAssembly.compile(bytes);
+    })();
+    compiledWasmModuleCache.set(wasmUrl, promise);
+    promise.catch(() => {
+        compiledWasmModuleCache.delete(wasmUrl);
+    });
+    return promise;
+}
+
 interface RollbackSlot {
     frameIndex: number;
+    targetLen: number;
     deltaRaw: Uint8Array;
 }
 
-export class DeterministicController {
+interface RecordedCheckpoint {
+    frameIndex: number;
+    stateHash: bigint;
+    deltaRaw: Uint8Array;
+}
+
+function stripPlayerId(ev: ReplayInputEvent): ReplayInputEventBase {
+    const copy = { ...ev };
+    delete copy.playerId;
+    return copy;
+}
+
+export class DeterministicController implements DeterministicPlayerAPI {
     #config: DeterminismConfig | null = null;
     #binding: DetVmWasmBinding | null = null;
     #vm: WasmDetVmInstance | null = null;
-    #baselineT0: Uint8Array | null = null;
     #swfBytes: Uint8Array | null = null;
-    #swfUrl = "file:///movie.swf";
-    #initialSols: Array<[string, number[]]> = [];
+    #swfUrl = "movie.swf";
     #wasmBuildId = "";
     #swfSha256Hex = "";
-
+    #assetManifestSha256Hex = "";
+    #initialSols: Array<[string, number[]]> = [];
+    #baselineT0: Uint8Array | null = null;
     #bridge = new CanvasAudioBridge();
+
+    // Host-owned live input queue & canonical recorded event log (kept outside WASM RAM!)
     #pendingLiveInputs: ReplayInputEvent[] = [];
+    #recordedInputsByFrame: Map<number, ReplayInputEvent[]> = new Map();
+    #recordedCheckpoints: RecordedCheckpoint[] = [];
+    #checkpointIntervalFrames = 0;
 
     // Replay playback state
     #loadedReplay: ReplayHeader | null = null;
-    #replayEventsMap = new Map<number, ReplayInputEvent[]>();
+    #loadedReplayBlob: Uint8Array | null = null;
+    #replayEventsMap: Map<number, ReplayInputEvent[]> = new Map();
     #replayPlaying = false;
-    #replaySpeed: 1 | 2 | 4 = 1;
     #replayTakenOver = false;
+    #replaySpeed: 1 | 2 | 4 = 1;
+    #lastSeekUsedCheckpoint = false;
 
-    // Rollback ring buffer state (stored in JS heap, completely outside WASM RAM!)
+    // Rollback ring buffer (in JS heap, outside WASM RAM)
     #rollbackCapacity = 0;
+    #rollbackSnapshotInterval = 1;
     #rollbackRing: RollbackSlot[] = [];
-    #recordedInputsByFrame = new Map<number, ReplayInputEvent[]>();
 
-    // Optional browser fixed-timestep loop
+    // Fixed-timestep rAF loop state
     #rafId: number | null = null;
     #lastRafMs = 0;
     #accumulatorMs = 0;
 
     configureDeterminism(config: DeterminismConfig): void {
         this.#config = { ...config };
+        this.#checkpointIntervalFrames = Math.max(
+            0,
+            Math.floor(config.checkpointIntervalFrames ?? 0),
+        );
+        this.#rollbackSnapshotInterval = Math.max(
+            1,
+            Math.floor(config.rollbackSnapshotInterval ?? 1),
+        );
     }
 
-    get config(): DeterminismConfig | null {
-        return this.#config;
+    get isConfigured(): boolean {
+        return this.#config !== null;
+    }
+
+    get wasmBuildId(): string {
+        return this.#wasmBuildId;
+    }
+
+    get swfSha256(): string {
+        return this.#swfSha256Hex;
+    }
+
+    get assetManifestSha256(): string {
+        return this.#assetManifestSha256Hex;
+    }
+
+    get canvasBridge(): CanvasAudioBridge {
+        return this.#bridge;
     }
 
     attachCanvas(canvas: HTMLCanvasElement): void {
@@ -90,21 +209,31 @@ export class DeterministicController {
         this.#bridge.setVolume(volume);
     }
 
+    /**
+     * Loads a SWF into a freshly instantiated, isolated deterministic WASM VM,
+     * preloads to frame 0, and automatically captures the post-preload `T0` baseline.
+     */
     async loadSwf(
         swfBytes: Uint8Array,
-        swfUrl: string = "file:///movie.swf",
+        swfUrl: string = "movie.swf",
         initialSols: Array<[string, number[]]> = [],
     ): Promise<void> {
         if (!this.#config) {
             throw new Error(
-                "Call configureDeterminism({ seed, startEpochMs, fixedFps? }) before loadSwf()",
+                "Deterministic mode not configured. Call configureDeterminism() before load().",
             );
         }
-
         this.#swfBytes = new Uint8Array(swfBytes);
         this.#swfUrl = swfUrl;
         this.#initialSols = initialSols.map(([k, v]) => [k, [...v]]);
+        this.#loadedReplay = null;
+        this.#loadedReplayBlob = null;
+        this.#replayEventsMap.clear();
+        this.#replayPlaying = false;
+        this.#replayTakenOver = false;
+        this.#lastSeekUsedCheckpoint = false;
         this.#recordedInputsByFrame.clear();
+        this.#recordedCheckpoints = [];
         this.#rollbackRing = [];
         this.#pendingLiveInputs = [];
         this.#bridge.clearResources();
@@ -124,10 +253,10 @@ export class DeterministicController {
             this.#vm.free();
             this.#vm = null;
         }
-        // Always instantiate a fresh WebAssembly.Instance so linear memory starts
-        // from an identical clean heap across sessions and cross-instance tests.
-        this.#binding = await this.#loadBinding(cfg);
 
+        // Always instantiate a fresh WebAssembly.Instance (reusing the compiled
+        // WebAssembly.Module!) so linear memory starts from an identical clean heap.
+        this.#binding = await this.#loadBinding(cfg);
         const seedMask = 0xffff_ffffn;
         const seedLo = Number(cfg.seed & seedMask);
         const seedHi = Number((cfg.seed >> 32n) & seedMask);
@@ -136,20 +265,44 @@ export class DeterministicController {
         const ruffleCommit = cfg.ruffleCommit ?? "unknown";
         const solsJson =
             initialSols.length > 0 ? JSON.stringify(initialSols) : "";
+        const assetsBin = packAssetsBundle(cfg.virtualAssets);
 
-        this.#vm = new this.#binding.WasmDeterministicVm(
-            this.#swfBytes,
-            this.#swfUrl,
-            seedLo,
-            seedHi,
-            cfg.startEpochMs,
-            fixedFps,
-            wasmBuildId,
-            ruffleCommit,
-            solsJson,
-        );
+        if (
+            assetsBin.byteLength > 0 &&
+            typeof this.#binding.WasmDeterministicVm.new_with_assets ===
+                "function"
+        ) {
+            this.#vm = this.#binding.WasmDeterministicVm.new_with_assets(
+                this.#swfBytes,
+                this.#swfUrl,
+                seedLo,
+                seedHi,
+                cfg.startEpochMs,
+                fixedFps,
+                wasmBuildId,
+                ruffleCommit,
+                solsJson,
+                assetsBin,
+            );
+        } else {
+            this.#vm = new this.#binding.WasmDeterministicVm(
+                this.#swfBytes,
+                this.#swfUrl,
+                seedLo,
+                seedHi,
+                cfg.startEpochMs,
+                fixedFps,
+                wasmBuildId,
+                ruffleCommit,
+                solsJson,
+            );
+        }
         this.#wasmBuildId = wasmBuildId;
         this.#swfSha256Hex = this.#vm.swf_sha256_hex();
+        this.#assetManifestSha256Hex =
+            typeof this.#vm.asset_manifest_sha256_hex === "function"
+                ? this.#vm.asset_manifest_sha256_hex()
+                : "";
     }
 
     async #loadBinding(cfg: DeterminismConfig): Promise<DetVmWasmBinding> {
@@ -160,26 +313,37 @@ export class DeterministicController {
             ? new URL("det-vm/ruffle_det_vm.js", currentScriptURL).href
             : "./det-vm/ruffle_det_vm.js";
         const baseUrl = cfg.detVmModuleUrl ?? defaultUrl;
-        const sep = baseUrl.includes("?") ? "&" : "?";
-        const moduleUrl = `${baseUrl}${sep}detInstance=${++nextDetVmImportNonce}`;
-        const mod = (await import(
-            /* webpackIgnore: true */ moduleUrl
-        )) as {
-            default: (
-                source?: string | URL | ArrayBuffer | Uint8Array,
-            ) => Promise<{ memory: WebAssembly.Memory }>;
-            WasmDeterministicVm: DetVmWasmBinding["WasmDeterministicVm"];
-            decode_replay_blob: DetVmWasmBinding["decode_replay_blob"];
-            decode_save_state_header: DetVmWasmBinding["decode_save_state_header"];
-            extract_save_state_page_delta: DetVmWasmBinding["extract_save_state_page_delta"];
-            extract_save_state_recipe: DetVmWasmBinding["extract_save_state_recipe"];
-            default_wasm_build_id: DetVmWasmBinding["default_wasm_build_id"];
-        };
-        const initOut = await mod.default(cfg.detVmWasmSource);
+        const resolvedBaseUrl =
+            typeof location !== "undefined"
+                ? new URL(baseUrl, location.href).href
+                : baseUrl;
+        const sep = resolvedBaseUrl.includes("?") ? "&" : "?";
+        const moduleUrl = `${resolvedBaseUrl}${sep}detInstance=${++nextDetVmImportNonce}`;
+
+        const [compiledModule, mod] = await Promise.all([
+            resolveCompiledWasmModule(resolvedBaseUrl, cfg.detVmWasmSource),
+            import(/* webpackIgnore: true */ moduleUrl) as Promise<{
+                default: (
+                    source?:
+                        | WebAssembly.Module
+                        | { module_or_path: WebAssembly.Module },
+                ) => Promise<{ memory: WebAssembly.Memory }>;
+                WasmDeterministicVm: DetVmWasmBinding["WasmDeterministicVm"];
+                decode_replay_blob: DetVmWasmBinding["decode_replay_blob"];
+                extract_replay_checkpoint_delta?: DetVmWasmBinding["extract_replay_checkpoint_delta"];
+                decode_save_state_header: DetVmWasmBinding["decode_save_state_header"];
+                extract_save_state_page_delta: DetVmWasmBinding["extract_save_state_page_delta"];
+                extract_save_state_recipe: DetVmWasmBinding["extract_save_state_recipe"];
+                default_wasm_build_id: DetVmWasmBinding["default_wasm_build_id"];
+            }>,
+        ]);
+
+        const initOut = await mod.default({ module_or_path: compiledModule });
         return {
             memory: initOut.memory,
             WasmDeterministicVm: mod.WasmDeterministicVm,
             decode_replay_blob: mod.decode_replay_blob,
+            extract_replay_checkpoint_delta: mod.extract_replay_checkpoint_delta,
             decode_save_state_header: mod.decode_save_state_header,
             extract_save_state_page_delta: mod.extract_save_state_page_delta,
             extract_save_state_recipe: mod.extract_save_state_recipe,
@@ -200,8 +364,36 @@ export class DeterministicController {
     }
 
     /**
+     * Manually captures a replay keyframe checkpoint at the current frame in JS heap.
+     * Included automatically on `exportReplay()` for fast `seekReplay()`.
+     */
+    captureReplayCheckpoint(): void {
+        const { vm, binding } = this.#requireReady();
+        if (!this.#baselineT0) {
+            return;
+        }
+        const frameIndex = vm.frame_index();
+        const memView = new Uint8Array(binding.memory.buffer);
+        const { raw, stateHash } = encodePageDeltaRaw(this.#baselineT0, memView);
+        const existingIdx = this.#recordedCheckpoints.findIndex(
+            (c) => c.frameIndex === frameIndex,
+        );
+        const entry: RecordedCheckpoint = {
+            frameIndex,
+            stateHash,
+            deltaRaw: raw,
+        };
+        if (existingIdx >= 0) {
+            this.#recordedCheckpoints[existingIdx] = entry;
+        } else {
+            this.#recordedCheckpoints.push(entry);
+            this.#recordedCheckpoints.sort((a, b) => a.frameIndex - b.frameIndex);
+        }
+    }
+
+    /**
      * Advances the VM by exactly 1 deterministic logical frame.
-     * When `options.render === false`, skips draw calls, packet serialization, and audio output.
+     * Uses zero-JSON `step_frame_empty` / `step_frame_bin` when available.
      */
     stepFrame(
         inputs?: ReplayInputEvent[],
@@ -224,8 +416,12 @@ export class DeterministicController {
             effectiveInputs = [];
         }
 
-        // Save pre-frame state into rollback ring buffer if enabled
-        if (this.#rollbackCapacity > 0 && this.#baselineT0) {
+        // Save pre-frame state into rollback ring buffer if enabled & on interval boundary
+        if (
+            this.#rollbackCapacity > 0 &&
+            this.#baselineT0 &&
+            frameBefore % this.#rollbackSnapshotInterval === 0
+        ) {
             this.#recordRollbackSlot(frameBefore, binding.memory);
         }
 
@@ -233,9 +429,34 @@ export class DeterministicController {
             this.#recordedInputsByFrame.set(frameBefore, [...effectiveInputs]);
         }
 
-        const inputsJson =
-            effectiveInputs.length > 0 ? JSON.stringify(effectiveInputs) : "[]";
-        const packet = vm.step_frame(inputsJson, render);
+        let packet: Uint8Array;
+        if (
+            effectiveInputs.length === 0 &&
+            typeof vm.step_frame_empty === "function"
+        ) {
+            packet = vm.step_frame_empty(render);
+        } else if (
+            effectiveInputs.length > 0 &&
+            typeof vm.step_frame_bin === "function"
+        ) {
+            packet = vm.step_frame_bin(encodeInputBatch(effectiveInputs), render);
+        } else {
+            const inputsJson =
+                effectiveInputs.length > 0
+                    ? JSON.stringify(effectiveInputs.map(stripPlayerId))
+                    : "[]";
+            packet = vm.step_frame(inputsJson, render);
+        }
+
+        const frameAfter = vm.frame_index();
+        if (
+            this.#checkpointIntervalFrames > 0 &&
+            this.#baselineT0 &&
+            frameAfter > 0 &&
+            frameAfter % this.#checkpointIntervalFrames === 0
+        ) {
+            this.captureReplayCheckpoint();
+        }
 
         if (render && packet.byteLength > 0) {
             this.#bridge.presentPacket(packet);
@@ -244,15 +465,48 @@ export class DeterministicController {
         return null;
     }
 
+    #serializeHostEvents(upToFrame?: number): string {
+        const frames = Array.from(this.#recordedInputsByFrame.keys()).sort(
+            (a, b) => a - b,
+        );
+        const stamped: StampedReplayEvent[] = [];
+        for (const frame of frames) {
+            if (upToFrame !== undefined && frame >= upToFrame) {
+                break;
+            }
+            const evs = this.#recordedInputsByFrame.get(frame);
+            if (!evs) {
+                continue;
+            }
+            for (const ev of evs) {
+                stamped.push({
+                    frame,
+                    player_id: (ev.playerId ?? 0) & 0xff,
+                    event: stripPlayerId(ev),
+                });
+            }
+        }
+        return stamped.length > 0 ? JSON.stringify(stamped) : "[]";
+    }
+
+    #serializeMetadataJson(): string {
+        if (!this.#config?.replayMetadata) {
+            return "";
+        }
+        return JSON.stringify(this.#config.replayMetadata);
+    }
+
     /**
      * Captures a portable compressed 4 KB page-delta save state (`RFSS` v1)
-     * bundled with Layer 1 canonical replay recipe (for cross-version survival)
+     * bundled with Layer 1 canonical replay recipe (built from host-owned event log)
      * and Layer 3 `.sol` SharedObjects.
      */
     async saveStateDelta(): Promise<Uint8Array> {
         const { vm, binding } = this.#requireReady();
         if (!this.#baselineT0) {
-            throw new Error("Baseline T0 not captured. Call captureBaseline() first.");
+            throw new Error(
+                "Baseline T0 not captured. Call captureBaseline() first.",
+            );
         }
 
         vm.prepare_for_snapshot();
@@ -262,6 +516,16 @@ export class DeterministicController {
 
         const hashLo = Number(stateHash & 0xffff_ffffn);
         const hashHi = Number((stateHash >> 32n) & 0xffff_ffffn);
+        if (typeof vm.export_save_state_with_log === "function") {
+            return vm.export_save_state_with_log(
+                pageDeltaGz,
+                memView.byteLength,
+                hashLo,
+                hashHi,
+                this.#serializeHostEvents(vm.frame_index()),
+                this.#serializeMetadataJson(),
+            );
+        }
         return vm.export_save_state(
             pageDeltaGz,
             memView.byteLength,
@@ -271,23 +535,33 @@ export class DeterministicController {
     }
 
     /**
-     * Restores a save state (`RFSS` v1) with zero page reload.
-     * - If `wasmBuildId` & `swfSha256` match and Layer 2 page-delta exists:
-     *   patches WASM linear memory directly (<10ms) and re-hydrates host resources cleanly.
-     * - If `wasmBuildId` differs (Ruffle upgrade!):
-     *   transparently falls back to Layer 1 canonical recipe headless fast-forward!
+     * Restores a portable `RFSS` v1 save state:
+     * - Same `wasm_build_id` + valid page delta -> instant O(dirty pages) WASM RAM restore
+     *   with shrinking-memory guard (re-instantiates from cached `WebAssembly.Module` if
+     *   current memory grew larger than `raw_mem_len` so future `memory.grow()` pointers stay exact).
+     * - Different `wasm_build_id` (Ruffle upgraded!) -> automatic transparent fallback
+     *   to Layer 1 canonical input recipe replay!
      */
     async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
-        const { vm, binding } = this.#requireReady();
-        // Parse RFSS header & sections in pure JS so we allocate 0 bytes in
-        // WASM linear memory prior to patching (avoids growing WASM memory).
+        const ready = this.#requireReady();
+        let { vm, binding } = ready;
+
+        // Parse the RFSS envelope in pure JS so we allocate 0 bytes in
+        // WASM linear memory prior to patching.
         const { header, canonicalRecipe, pageDeltaGz } =
             parseSaveStateEnvelope(blob);
-
         const currentSha = this.#swfSha256Hex;
         if (header.swf_sha256 !== currentSha) {
             throw new Error(
                 `Save state SWF SHA-256 mismatch: expected ${currentSha}, got ${header.swf_sha256}`,
+            );
+        }
+        if (
+            header.asset_manifest_sha256 &&
+            header.asset_manifest_sha256 !== this.#assetManifestSha256Hex
+        ) {
+            throw new Error(
+                `Save state virtual asset manifest mismatch: expected ${this.#assetManifestSha256Hex || "<none>"}, got ${header.asset_manifest_sha256}`,
             );
         }
 
@@ -300,8 +574,32 @@ export class DeterministicController {
 
         if (canFastRestore && this.#baselineT0 && pageDeltaGz) {
             const deltaRaw = await gzipDecompress(pageDeltaGz);
+            const targetLen = new DataView(
+                deltaRaw.buffer,
+                deltaRaw.byteOffset,
+                4,
+            ).getUint32(0, true);
+
+            // Decode Layer 1 recipe BEFORE patching WASM RAM so temporary WASM
+            // allocations from decode_replay_blob are completely overwritten.
+            const recipeHeader = canonicalRecipe
+                ? (JSON.parse(
+                      binding.decode_replay_blob(canonicalRecipe),
+                  ) as ReplayHeader)
+                : null;
+
+            // Shrinking-memory guard: WebAssembly.Memory can never shrink in place.
+            // If current memory grew past `targetLen`, spin up a fresh instance from the
+            // cached WebAssembly.Module (~1ms) so subsequent `memory.grow()` returns
+            // identical pointers to a clean run!
+            if (binding.memory.buffer.byteLength > targetLen && this.#config) {
+                await this.#bootFreshVm(this.#config, this.#initialSols);
+                this.captureBaseline();
+                ({ vm, binding } = this.#requireReady());
+            }
+
             const { dirtyPages } = applyPageDeltaToWasmMemory(
-                this.#baselineT0,
+                this.#baselineT0!,
                 deltaRaw,
                 binding.memory,
             );
@@ -311,6 +609,11 @@ export class DeterministicController {
             if (pkt.byteLength > 0) {
                 this.#bridge.presentPacket(pkt);
             }
+
+            if (recipeHeader) {
+                this.#restoreHostEventLog(recipeHeader, vm.frame_index());
+            }
+
             this.#rollbackRing = [];
             return {
                 mode: "fast-delta",
@@ -328,7 +631,6 @@ export class DeterministicController {
         const replayHeader = JSON.parse(
             binding.decode_replay_blob(canonicalRecipe),
         ) as ReplayHeader;
-
         await this.#rebuildToFrame(replayHeader, header.frame_index);
         return {
             mode: "cross-version-recipe",
@@ -378,10 +680,29 @@ export class DeterministicController {
     }
 
     /**
-     * Exports the recorded canonical input log as a compressed `RFRP` v1 blob.
+     * Exports the host-recorded canonical input log, optional checkpoints, and metadata
+     * as a compressed `RFRP` v1 blob.
      */
     async exportReplay(): Promise<Uint8Array> {
-        return this.#requireReady().vm.export_replay();
+        const { vm } = this.#requireReady();
+        if (typeof vm.export_replay_with_log === "function") {
+            const packedInputs = await Promise.all(
+                this.#recordedCheckpoints
+                    .filter((cp) => cp.frameIndex <= vm.frame_index())
+                    .map(async (cp) => ({
+                        frameIndex: cp.frameIndex,
+                        stateHash: cp.stateHash,
+                        pageDeltaGz: await gzipCompress(cp.deltaRaw),
+                    })),
+            );
+            const checkpointsBin = packCheckpointsBin(packedInputs);
+            return vm.export_replay_with_log(
+                this.#serializeHostEvents(vm.frame_index()),
+                checkpointsBin,
+                this.#serializeMetadataJson(),
+            );
+        }
+        return vm.export_replay();
     }
 
     /**
@@ -393,23 +714,27 @@ export class DeterministicController {
         const header = JSON.parse(
             binding.decode_replay_blob(blob),
         ) as ReplayHeader;
-
         const currentSha = vm.swf_sha256_hex();
         if (header.swf_sha256 !== currentSha) {
             throw new Error(
                 `Replay SWF SHA-256 mismatch: expected ${currentSha}, got ${header.swf_sha256}`,
             );
         }
-
-        this.#loadedReplay = header;
-        this.#replayEventsMap.clear();
-        for (const [frame, evs] of header.events_by_frame) {
-            this.#replayEventsMap.set(frame, evs);
+        if (
+            header.asset_manifest_sha256 &&
+            header.asset_manifest_sha256 !== this.#assetManifestSha256Hex
+        ) {
+            throw new Error(
+                `Replay virtual asset manifest mismatch: expected ${this.#assetManifestSha256Hex || "<none>"}, got ${header.asset_manifest_sha256}`,
+            );
         }
+        this.#loadedReplay = header;
+        this.#loadedReplayBlob = new Uint8Array(blob);
+        this.#replayEventsMap = this.#buildEventMapFromHeader(header);
         this.#replayPlaying = false;
         this.#replayTakenOver = false;
         this.#replaySpeed = 1;
-
+        this.#lastSeekUsedCheckpoint = false;
         await this.#rebuildToFrame(header, 0);
         return header;
     }
@@ -430,8 +755,11 @@ export class DeterministicController {
     }
 
     /**
-     * Seeks the loaded replay to an arbitrary `targetFrame` by resetting to T0
-     * (or nearest rollback slot) and headless fast-forwarding (`render: false`).
+     * Seeks the loaded replay to an arbitrary `targetFrame`:
+     * - If the replay has a compatible (`wasm_build_id` match) checkpoint `<= targetFrame`,
+     *   restores that 4 KB page-delta checkpoint in <5 ms and headless fast-forwards only
+     *   the remaining frames!
+     * - Otherwise (or across Ruffle versions), transparently rebuilds from frame 0.
      */
     async seekReplay(targetFrame: number): Promise<void> {
         if (!this.#loadedReplay) {
@@ -441,6 +769,77 @@ export class DeterministicController {
             0,
             Math.min(Math.floor(targetFrame), this.#loadedReplay.total_frames),
         );
+
+        const checkpoints = this.#loadedReplay.checkpoints ?? [];
+        const { binding } = this.#requireReady();
+        if (
+            this.#loadedReplayBlob &&
+            this.#loadedReplay.wasm_build_id === this.#wasmBuildId &&
+            checkpoints.length > 0 &&
+            typeof binding.extract_replay_checkpoint_delta === "function" &&
+            this.#baselineT0
+        ) {
+            let bestIdx = -1;
+            let bestFrame = 0;
+            for (let i = 0; i < checkpoints.length; i++) {
+                const cp = checkpoints[i]!;
+                if (cp.frame_index <= clamped && cp.frame_index > bestFrame) {
+                    bestFrame = cp.frame_index;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx >= 0) {
+                const deltaGz = binding.extract_replay_checkpoint_delta(
+                    this.#loadedReplayBlob,
+                    bestIdx,
+                );
+                const deltaRaw = await gzipDecompress(deltaGz);
+                const targetLen = new DataView(
+                    deltaRaw.buffer,
+                    deltaRaw.byteOffset,
+                    4,
+                ).getUint32(0, true);
+
+                let active = this.#requireReady();
+                if (
+                    active.binding.memory.buffer.byteLength > targetLen &&
+                    this.#config
+                ) {
+                    await this.#bootFreshVm(this.#config, this.#initialSols);
+                    this.captureBaseline();
+                    active = this.#requireReady();
+                }
+
+                applyPageDeltaToWasmMemory(
+                    this.#baselineT0!,
+                    deltaRaw,
+                    active.binding.memory,
+                );
+                active.vm.post_restore_sync();
+                this.#bridge.clearResources();
+                this.#rollbackRing = [];
+                this.#restoreHostEventLog(this.#loadedReplay, bestFrame);
+
+                const remaining = clamped - bestFrame;
+                if (remaining === 0) {
+                    const pkt = active.vm.render_current_frame();
+                    if (pkt.byteLength > 0) {
+                        this.#bridge.presentPacket(pkt);
+                    }
+                } else {
+                    for (let f = bestFrame; f < clamped; f++) {
+                        const inputs = this.#replayEventsMap.get(f) ?? [];
+                        const isLast = f + 1 === clamped;
+                        this.stepFrame(inputs, { render: isLast });
+                    }
+                }
+                this.#lastSeekUsedCheckpoint = true;
+                return;
+            }
+        }
+
+        this.#lastSeekUsedCheckpoint = false;
         await this.#rebuildToFrame(this.#loadedReplay, clamped);
     }
 
@@ -462,15 +861,26 @@ export class DeterministicController {
             currentFrame: this.frameIndex,
             totalFrames: this.#loadedReplay?.total_frames ?? 0,
             takenOver: this.#replayTakenOver,
+            lastSeekUsedCheckpoint: this.#lastSeekUsedCheckpoint,
         };
     }
 
     /**
      * Enables the in-memory rollback ring buffer storing up to `capacityFrames`
-     * recent 4 KB page-delta snapshots in JS heap (outside WASM RAM).
+     * recent 4 KB page-delta snapshots in JS heap (outside WASM RAM), captured every
+     * `snapshotInterval` frames (default `1`).
      */
-    enableRollbackBuffer(capacityFrames: number = 20): void {
+    enableRollbackBuffer(
+        capacityFrames: number = 20,
+        snapshotInterval?: number,
+    ): void {
         this.#rollbackCapacity = Math.max(0, Math.floor(capacityFrames));
+        if (snapshotInterval !== undefined) {
+            this.#rollbackSnapshotInterval = Math.max(
+                1,
+                Math.floor(snapshotInterval),
+            );
+        }
         if (this.#rollbackCapacity === 0) {
             this.#rollbackRing = [];
         } else if (this.#rollbackRing.length > this.#rollbackCapacity) {
@@ -490,7 +900,7 @@ export class DeterministicController {
             | Map<number, ReplayInputEvent[]>
             | Record<number, ReplayInputEvent[]>,
     ): Promise<void> {
-        const { vm, binding } = this.#requireReady();
+        let { vm, binding } = this.#requireReady();
         const currentFrame = vm.frame_index();
         if (targetFrame < 0 || targetFrame > currentFrame) {
             throw new Error(
@@ -519,6 +929,11 @@ export class DeterministicController {
             }
         }
 
+        // Prune checkpoints after targetFrame since timeline changed
+        this.#recordedCheckpoints = this.#recordedCheckpoints.filter(
+            (cp) => cp.frameIndex <= targetFrame,
+        );
+
         // Find exact or nearest earlier ring-buffer snapshot
         let slot: RollbackSlot | undefined;
         for (let i = this.#rollbackRing.length - 1; i >= 0; i--) {
@@ -530,11 +945,14 @@ export class DeterministicController {
         }
 
         if (slot && this.#baselineT0) {
-            // Instant O(1) WASM linear-memory restore from ring buffer!
-            // Unlike cross-machine loadStateDelta(), the local CanvasAudioBridge
-            // already holds all pre-rollback resources; leaving WASM memory
-            // untouched ensures rollback + resimulation matches a clean run
-            // 100% bit-for-bit in both logical state AND raw WASM RAM.
+            if (
+                binding.memory.buffer.byteLength > slot.targetLen &&
+                this.#config
+            ) {
+                await this.#bootFreshVm(this.#config, this.#initialSols);
+                this.captureBaseline();
+                ({ vm, binding } = this.#requireReady());
+            }
             applyPageDeltaToWasmMemory(
                 this.#baselineT0,
                 slot.deltaRaw,
@@ -544,12 +962,20 @@ export class DeterministicController {
                 (s) => s.frameIndex < slot.frameIndex,
             );
         } else if (this.#baselineT0) {
-            // Restore clean T0 baseline directly in memory
-            const mem = new Uint8Array(binding.memory.buffer);
-            const copyLen = Math.min(this.#baselineT0.length, mem.length);
-            mem.set(this.#baselineT0.subarray(0, copyLen), 0);
-            if (mem.length > copyLen) {
-                mem.fill(0, copyLen, mem.length);
+            if (
+                binding.memory.buffer.byteLength > this.#baselineT0.byteLength &&
+                this.#config
+            ) {
+                await this.#bootFreshVm(this.#config, this.#initialSols);
+                this.captureBaseline();
+                ({ vm, binding } = this.#requireReady());
+            } else {
+                const mem = new Uint8Array(binding.memory.buffer);
+                const copyLen = Math.min(this.#baselineT0.length, mem.length);
+                mem.set(this.#baselineT0.subarray(0, copyLen), 0);
+                if (mem.length > copyLen) {
+                    mem.fill(0, copyLen, mem.length);
+                }
             }
             this.#rollbackRing = [];
         } else {
@@ -583,7 +1009,9 @@ export class DeterministicController {
             if (this.#vm) {
                 const frameMs = 1000 / this.effectiveFps;
                 const speed =
-                    this.#loadedReplay && this.#replayPlaying && !this.#replayTakenOver
+                    this.#loadedReplay &&
+                    this.#replayPlaying &&
+                    !this.#replayTakenOver
                         ? this.#replaySpeed
                         : 1;
                 this.#accumulatorMs += dt * speed;
@@ -593,12 +1021,10 @@ export class DeterministicController {
                 while (this.#accumulatorMs >= frameMs && steps < maxSteps) {
                     this.#accumulatorMs -= frameMs;
                     steps++;
-                    const isLastStep = this.#accumulatorMs < frameMs || steps === maxSteps;
+                    const isLastStep =
+                        this.#accumulatorMs < frameMs || steps === maxSteps;
 
-                    if (
-                        this.#loadedReplay &&
-                        !this.#replayTakenOver
-                    ) {
+                    if (this.#loadedReplay && !this.#replayTakenOver) {
                         if (!this.#replayPlaying) {
                             this.#accumulatorMs = 0;
                             break;
@@ -632,6 +1058,38 @@ export class DeterministicController {
         }
     }
 
+    #buildEventMapFromHeader(
+        header: ReplayHeader,
+    ): Map<number, ReplayInputEvent[]> {
+        const map = new Map<number, ReplayInputEvent[]>();
+        if (header.stamped_events && header.stamped_events.length > 0) {
+            for (const s of header.stamped_events) {
+                const list = map.get(s.frame) ?? [];
+                list.push(
+                    s.player_id !== 0
+                        ? { ...s.event, playerId: s.player_id }
+                        : { ...s.event },
+                );
+                map.set(s.frame, list);
+            }
+            return map;
+        }
+        for (const [frame, evs] of header.events_by_frame) {
+            map.set(frame, evs);
+        }
+        return map;
+    }
+
+    #restoreHostEventLog(header: ReplayHeader, upToFrame: number): void {
+        this.#recordedInputsByFrame.clear();
+        const evMap = this.#buildEventMapFromHeader(header);
+        for (const [frame, evs] of evMap.entries()) {
+            if (frame < upToFrame) {
+                this.#recordedInputsByFrame.set(frame, [...evs]);
+            }
+        }
+    }
+
     async #rebuildToFrame(
         replay: ReplayHeader,
         targetFrame: number,
@@ -650,18 +1108,18 @@ export class DeterministicController {
         this.#config = cfg;
         this.#initialSols = replay.initial_sols.map(([k, v]) => [k, [...v]]);
         this.#recordedInputsByFrame.clear();
+        this.#recordedCheckpoints = [];
         this.#rollbackRing = [];
         this.#bridge.clearResources();
 
         await this.#bootFreshVm(cfg, this.#initialSols);
         this.captureBaseline();
 
-        const evMap = new Map<number, ReplayInputEvent[]>();
-        for (const [frame, evs] of replay.events_by_frame) {
-            evMap.set(frame, evs);
-        }
-
-        const clampedTarget = Math.max(0, Math.min(targetFrame, replay.total_frames));
+        const evMap = this.#buildEventMapFromHeader(replay);
+        const clampedTarget = Math.max(
+            0,
+            Math.min(targetFrame, replay.total_frames),
+        );
         for (let f = 0; f < clampedTarget; f++) {
             const inputs = evMap.get(f) ?? [];
             const isLast = f + 1 === clampedTarget;
@@ -681,7 +1139,11 @@ export class DeterministicController {
         }
         const memView = new Uint8Array(memory.buffer);
         const { raw } = encodePageDeltaRaw(this.#baselineT0, memView);
-        this.#rollbackRing.push({ frameIndex, deltaRaw: raw });
+        this.#rollbackRing.push({
+            frameIndex,
+            targetLen: memView.byteLength,
+            deltaRaw: raw,
+        });
         if (this.#rollbackRing.length > this.#rollbackCapacity) {
             this.#rollbackRing.shift();
         }
@@ -705,5 +1167,6 @@ export class DeterministicController {
         }
         this.#baselineT0 = null;
         this.#rollbackRing = [];
+        this.#recordedCheckpoints = [];
     }
 }

@@ -397,3 +397,293 @@ fn headless_fast_forward_throughput_benchmark() {
         "Headless fast-forward too slow: {fps:.1} fps (min {min_fps}, {elapsed:?} for {frames} frames)"
     );
 }
+
+
+#[test]
+fn interleaved_two_vms_same_thread_have_isolated_object_ids() {
+    let bytes_a = repo_swf("avm2/dictionary_in/test.swf");
+    let bytes_b = repo_swf("avm2/dictionary_foreach/test.swf");
+    let cfg_a = DeterministicConfig::new(111_222, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+    let cfg_b = DeterministicConfig::new(333_444, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    // Solo reference run of VM A
+    let mut vm_a_solo = DeterministicVm::new(
+        &bytes_a,
+        "file:///dict_in.swf",
+        cfg_a,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    for f in 0..60u32 {
+        vm_a_solo.step_frame(&[], f == 59);
+    }
+
+    // Interleaved run of VM A and VM B on the exact same OS thread
+    let mut vm_a = DeterministicVm::new(
+        &bytes_a,
+        "file:///dict_in.swf",
+        cfg_a,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut vm_b = DeterministicVm::new(
+        &bytes_b,
+        "file:///dict_foreach.swf",
+        cfg_b,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+
+    for f in 0..60u32 {
+        vm_b.step_frame(&[], false);
+        vm_a.step_frame(&[], f == 59);
+        vm_b.step_frame(&[], false);
+    }
+
+    assert_eq!(
+        vm_a.logical_state_hash(),
+        vm_a_solo.logical_state_hash(),
+        "Interleaved second VM on same OS thread must never pollute first VM's object hash IDs"
+    );
+}
+
+#[test]
+fn proxy_render_backend_drop_evicts_resources_and_emits_freed_ids_in_rfd2() {
+    use ruffle_det_vm::backends::{FRAME_PACKET_MAGIC, ProxyRenderBackend};
+    use ruffle_render::backend::{RenderBackend, ViewportDimensions};
+    use ruffle_render::bitmap::{Bitmap, BitmapFormat};
+    use std::num::NonZeroU32;
+
+    let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions {
+        width: 100,
+        height: 100,
+        scale_factor: 1.0,
+    });
+
+    let mut bitmaps = Vec::new();
+    for _ in 0..200 {
+        let bmp = backend
+            .create_empty_texture(NonZeroU32::new(4).unwrap(), NonZeroU32::new(4).unwrap())
+            .unwrap();
+        bitmaps.push(bmp);
+    }
+    let reg_bmp = backend
+        .register_bitmap(Bitmap::new(2, 2, BitmapFormat::Rgba, vec![255u8; 16]))
+        .unwrap();
+    assert_eq!(handle.resource_counts(), (0, 201));
+
+    // Drop 151 bitmaps -> Drop impl must evict them immediately and queue freed IDs.
+    drop(reg_bmp);
+    bitmaps.truncate(50);
+    assert_eq!(handle.resource_counts(), (0, 50));
+    assert_eq!(handle.pending_freed_counts(), (0, 151));
+
+    let pkt = handle.encode_frame_packet(1, &[], 0);
+    assert_eq!(&pkt[0..4], &FRAME_PACKET_MAGIC);
+    // Header is 36 bytes: magic(4)+w(4)+h(4)+clear(4)+frame(4)+render_digest(8)+audio_digest(8)
+    let freed_shape_count = u32::from_le_bytes(pkt[36..40].try_into().unwrap());
+    let freed_bitmap_count = u32::from_le_bytes(pkt[40..44].try_into().unwrap());
+    assert_eq!(freed_shape_count, 0);
+    assert_eq!(freed_bitmap_count, 151);
+    assert_eq!(handle.pending_freed_counts(), (0, 0));
+
+    drop(bitmaps);
+    assert_eq!(handle.resource_counts(), (0, 0));
+}
+
+#[test]
+fn offscreen_bitmapdata_draw_rasterizes_deterministically() {
+    for rel in [
+        "avm2/bitmapdata_draw/test.swf",
+        "avm2/bitmapdata_draw_colortransform/test.swf",
+    ] {
+        let bytes = repo_swf(rel);
+        let cfg = DeterministicConfig::new(424_242, 1_710_000_000_000).with_fixed_fps(Some(60.0));
+
+        let mut vm1 = DeterministicVm::new(
+            &bytes,
+            "file:///bmd_draw.swf",
+            cfg,
+            vec![],
+            DEFAULT_WASM_BUILD_ID.into(),
+            "test".into(),
+        )
+        .unwrap();
+        let mut vm2 = DeterministicVm::new(
+            &bytes,
+            "file:///bmd_draw.swf",
+            cfg,
+            vec![],
+            DEFAULT_WASM_BUILD_ID.into(),
+            "test".into(),
+        )
+        .unwrap();
+
+        let mut pkt1 = Vec::new();
+        let mut pkt2 = Vec::new();
+        for f in 0..30u32 {
+            pkt1 = vm1.step_frame(&[], f == 29);
+            pkt2 = vm2.step_frame(&[], f == 29);
+        }
+        assert_eq!(&pkt1[0..4], b"RFD2");
+        assert_eq!(pkt1, pkt2, "RFD2 packet mismatch on {rel}");
+        assert_eq!(
+            vm1.logical_state_hash(),
+            vm2.logical_state_hash(),
+            "Logical state hash mismatch on {rel}"
+        );
+
+        let replay = vm1.export_replay_envelope();
+        let rebuilt = DeterministicVm::rebuild_from_replay(
+            &bytes,
+            "file:///bmd_draw.swf",
+            &replay,
+            30,
+            DEFAULT_WASM_BUILD_ID.into(),
+            "test".into(),
+        )
+        .unwrap();
+        assert_eq!(rebuilt.logical_state_hash(), vm1.logical_state_hash());
+    }
+}
+
+#[test]
+fn virtual_navigator_manifest_validated_in_replay_and_save_state() {
+    let bytes = synthetic_minimal_swf();
+    let cfg = DeterministicConfig::new(777, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    let mut assets = BTreeMap::new();
+    assets.insert("level1.xml".to_string(), b"<level id=\"1\"/>".to_vec());
+    assets.insert("child.swf".to_string(), bytes.clone());
+
+    let mut vm = DeterministicVm::new_with_assets(
+        &bytes,
+        "https://game.local/main.swf",
+        cfg,
+        vec![],
+        assets.clone(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    assert!(!vm.asset_manifest_sha256_hex().is_empty());
+
+    for f in 0..20u32 {
+        vm.step_frame(&[], f == 19);
+    }
+
+    let replay_bytes = vm.export_replay_bytes().unwrap();
+    let decoded_replay = ReplayEnvelope::decode(&replay_bytes).unwrap();
+    assert_eq!(
+        decoded_replay.asset_manifest_sha256(),
+        Some(vm.asset_manifest_sha256())
+    );
+
+    // Exact matching virtual asset bundle succeeds
+    let rebuilt = DeterministicVm::rebuild_from_replay_with_assets(
+        &bytes,
+        "https://game.local/main.swf",
+        &decoded_replay,
+        20,
+        assets.clone(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    assert_eq!(rebuilt.logical_state_hash(), vm.logical_state_hash());
+
+    // Tampered virtual asset bundle is rejected cleanly
+    let mut bad_assets = assets.clone();
+    bad_assets.insert("level1.xml".to_string(), b"<level id=\"999\"/>".to_vec());
+    let err = DeterministicVm::rebuild_from_replay_with_assets(
+        &bytes,
+        "https://game.local/main.swf",
+        &decoded_replay,
+        20,
+        bad_assets,
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .err()
+    .expect("Tampered asset bundle must fail manifest validation");
+    assert!(err.contains("manifest"), "Unexpected error: {err}");
+
+    // Same validation on RFSS save state
+    let save = vm.export_save_state_envelope(None, 0, None).unwrap();
+    let save_bytes = save.encode().unwrap();
+    let decoded_save = SaveStateEnvelope::decode(&save_bytes).unwrap();
+    assert_eq!(
+        decoded_save.asset_manifest_sha256(),
+        Some(vm.asset_manifest_sha256())
+    );
+    let err_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
+        &bytes,
+        "https://game.local/main.swf",
+        &decoded_save,
+        BTreeMap::new(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .err()
+    .expect("Missing asset bundle must fail RFSS manifest validation");
+    assert!(err_save.contains("manifest"), "Unexpected error: {err_save}");
+}
+
+#[test]
+fn binary_step_frame_bin_matches_step_frame_bit_for_bit() {
+    use ruffle_det_vm::format::encode_input_batch;
+
+    let bytes = repo_swf("avm1/mouse_events/test.swf");
+    let cfg = DeterministicConfig::new(55_66_77, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+    let mut vm_slice = DeterministicVm::new(
+        &bytes,
+        "file:///mouse.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut vm_bin = DeterministicVm::new(
+        &bytes,
+        "file:///mouse.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+
+    for f in 0..90u32 {
+        let render = f == 89;
+        if f % 15 == 3 {
+            let evs = vec![
+                ReplayInputEvent::MouseMove {
+                    x: f64::from(f * 3),
+                    y: f64::from(f * 2),
+                },
+                ReplayInputEvent::KeyDown {
+                    code: "Space".into(),
+                    key: " ".into(),
+                    location: 0,
+                },
+            ];
+            let p1 = vm_slice.step_frame(&evs, render);
+            let p2 = vm_bin
+                .step_frame_bin(&encode_input_batch(&evs), render)
+                .unwrap();
+            assert_eq!(p1, p2);
+        } else {
+            let p1 = vm_slice.step_frame(&[], render);
+            let p2 = vm_bin.step_frame_empty(render);
+            assert_eq!(p1, p2);
+        }
+    }
+    assert_eq!(vm_slice.logical_state_hash(), vm_bin.logical_state_hash());
+}

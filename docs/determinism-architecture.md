@@ -64,3 +64,24 @@ player.takeOverReplay();                     // "Play from here"
 player.enableRollbackBuffer(20);
 await player.rollbackAndResimulate(114, { 114: [{ kind: "mouse_down", x: 64, y: 64, button: 0 }] });
 ```
+
+
+## Recent Hardening & Future-Proofing (v2)
+
+1. **Per-`Player` Object ID Isolation & Pointer-Free `ValueKey` Hashing**:
+   - `VirtualClock` owns each player's isolated `Arc<AtomicU64>` object hash counter, swapped via `DeterministicScopeGuard` so multiple deterministic `Player` instances can safely interleave on the same OS thread without ID interference.
+   - `ValueKey::hash` uses `o.hash(state)` (deterministic `det_hash_id()`) for `Value::Object` and hashes `s.as_wstr()` for `Value::String` while deterministic mode is active.
+2. **Leak-Free `ProxyRenderBackend` & Pure-Rust CPU Offscreen Rasterizer**:
+   - `ProxyShapeHandle` and `ProxyBitmapHandle` implement `Drop` with `Weak<Mutex<ProxyRenderState>>`, immediately evicting dropped entries and emitting `freed_shape_ids` / `freed_bitmap_ids` in `RFD2` packets so `CanvasAudioBridge` stays bounded over long sessions.
+   - `ProxyRenderBackend` implements `is_offscreen_supported() -> true`, deterministic pure-Rust CPU `render_offscreen()`, and `resolve_sync_handle()` so `BitmapData.draw()` and `cacheAsBitmap` run deterministically without GPU/Canvas2D readbacks.
+3. **Zero-JSON Binary Hot Path (`RFD2` + `step_frame_bin`)**:
+   - Frame packets use compact binary `RFD2` (shapes, bitmaps, freed IDs, commands, PCM) and `submit_frame` hashes the binary command buffer directly.
+   - `step_frame_empty(render)` and `step_frame_bin(batch_bytes, render)` eliminate per-frame JSON serialization.
+4. **Compiled `WebAssembly.Module` Reuse & Shrinking-Memory Guard**:
+   - `DeterministicController` fetches and compiles `ruffle_det_vm_bg.wasm` once per URL and reuses the compiled `WebAssembly.Module` across reboots, replay loads, and seeks.
+   - `loadStateDelta()`, `seekReplay()`, and `rollbackAndResimulate()` detect if current linear memory grew past `targetLen` and spin up a fresh instance from the cached `WebAssembly.Module` before patching `T0 + delta`, guaranteeing identical future `memory.grow()` addresses.
+5. **Forward-Compatible TLV Trailers, Checkpoints, Host-Side `event_log`, & Virtual Assets**:
+   - Both `RFRP` v1 and `RFSS` v1 support optional trailing TLV extensions (`0x0001` `asset_manifest_sha256`, `0x0002` `replay_metadata_json`, `0x0003` `player_id` tags); unknown tags are skipped and preserved verbatim.
+   - `WasmDeterministicVm` disables internal event recording (`set_record_events(false)`) so JS owns the event log & periodic checkpoints (`checkpointIntervalFrames`), keeping WASM linear memory pure Flash VM state.
+   - `VirtualNavigatorBackend` serves immutable multi-SWF / data asset bundles via a pure-Rust synchronous FIFO task queue (zero `wasm_bindgen_futures` / JS Promise externrefs) validated by `asset_manifest_sha256`.
+   - Note: `det-vm/src/wasm_api.rs` implements `__getrandom_v03_custom` for `getrandom` v0.4; if `getrandom` is upgraded in `Cargo.toml`, verify its custom backend ABI symbol name.

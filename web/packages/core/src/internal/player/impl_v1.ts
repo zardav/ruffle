@@ -199,8 +199,15 @@ export class PlayerV1Impl implements PlayerV1 {
         return this.#detHost.getReplayState();
     }
 
-    enableRollbackBuffer(capacityFrames?: number): void {
-        this.#detHost.enableRollbackBuffer(capacityFrames);
+    captureReplayCheckpoint(): void {
+        this.#detHost.captureReplayCheckpoint();
+    }
+
+    enableRollbackBuffer(
+        capacityFrames?: number,
+        snapshotInterval?: number,
+    ): void {
+        this.#detHost.enableRollbackBuffer(capacityFrames, snapshotInterval);
     }
 
     async rollbackAndResimulate(

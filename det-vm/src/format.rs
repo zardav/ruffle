@@ -19,6 +19,12 @@ pub const SAVESTATE_FORMAT_VERSION: u16 = 1;
 
 pub const PAGE_SIZE: usize = 4096;
 
+/// Well-known TLV extension tags for backward- and forward-compatible `RFRP`/`RFSS` trailers.
+/// Readers MUST ignore unknown tags and preserve them verbatim on re-encode.
+pub const TLV_ASSET_MANIFEST_SHA256: u16 = 0x0001;
+pub const TLV_REPLAY_METADATA_JSON: u16 = 0x0002;
+pub const TLV_PLAYER_IDS: u16 = 0x0003;
+
 /// Canonical xxHash64 implementation matching the JS `xxHash64` implementation bit-for-bit.
 pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;
@@ -298,9 +304,36 @@ impl ReplayInputEvent {
     }
 }
 
+/// Encodes a single frame's input batch into compact binary bytes (zero JSON).
+pub fn encode_input_batch(events: &[ReplayInputEvent]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + events.len() * 12);
+    write_varuint(&mut out, events.len() as u64);
+    for ev in events {
+        ev.write_binary(&mut out);
+    }
+    out
+}
+
+/// Decodes a compact binary input batch produced by [`encode_input_batch`] or JS `encodeInputBatch`.
+pub fn decode_input_batch(bytes: &[u8]) -> Result<Vec<ReplayInputEvent>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cur = Cursor::new(bytes);
+    let count = cur.read_varuint()? as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        out.push(ReplayInputEvent::read_binary(&mut cur)?);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StampedEvent {
     pub frame: u32,
+    /// Optional netplay player slot (`0` for single-player / default).
+    #[serde(default)]
+    pub player_id: u8,
     pub event: ReplayInputEvent,
 }
 
@@ -325,6 +358,10 @@ pub struct ReplayEnvelope {
     pub initial_sols: Vec<(String, Vec<u8>)>,
     pub checkpoints: Vec<ReplayCheckpoint>,
     pub events: Vec<StampedEvent>,
+    /// Forward-compatible TLV extensions `(tag, value)`. Unknown tags are skipped cleanly
+    /// during decode and preserved verbatim across encode/decode round-trips.
+    #[serde(default)]
+    pub extensions: Vec<(u16, Vec<u8>)>,
 }
 
 impl ReplayEnvelope {
@@ -358,6 +395,22 @@ impl ReplayEnvelope {
             last_frame = stamped.frame;
             write_varuint(&mut payload, u64::from(delta));
             stamped.event.write_binary(&mut payload);
+        }
+
+        // Write optional TLV extension trailer only if needed (100% v1 byte-compatible when empty).
+        let has_nonzero_player = self.events.iter().any(|e| e.player_id != 0);
+        let mut tlvs: Vec<(u16, Vec<u8>)> = self
+            .extensions
+            .iter()
+            .filter(|(tag, _)| *tag != TLV_PLAYER_IDS)
+            .cloned()
+            .collect();
+        if has_nonzero_player {
+            let pids: Vec<u8> = self.events.iter().map(|e| e.player_id).collect();
+            tlvs.push((TLV_PLAYER_IDS, pids));
+        }
+        if !tlvs.is_empty() {
+            write_tlv_trailer(&mut payload, &tlvs);
         }
 
         let compressed = gzip_compress(&payload)?;
@@ -420,8 +473,23 @@ impl ReplayEnvelope {
             let event = ReplayInputEvent::read_binary(&mut cur)?;
             events.push(StampedEvent {
                 frame: current_frame,
+                player_id: 0,
                 event,
             });
+        }
+
+        let mut extensions = Vec::new();
+        if cur.remaining() > 0 {
+            let raw_tlvs = read_tlv_trailer(&mut cur)?;
+            for (tag, val) in raw_tlvs {
+                if tag == TLV_PLAYER_IDS && val.len() == events.len() {
+                    for (ev, pid) in events.iter_mut().zip(val.into_iter()) {
+                        ev.player_id = pid;
+                    }
+                } else {
+                    extensions.push((tag, val));
+                }
+            }
         }
 
         Ok(Self {
@@ -436,7 +504,33 @@ impl ReplayEnvelope {
             initial_sols,
             checkpoints,
             events,
+            extensions,
         })
+    }
+
+    pub fn get_extension(&self, tag: u16) -> Option<&[u8]> {
+        self.extensions
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    pub fn set_extension(&mut self, tag: u16, value: Vec<u8>) {
+        if let Some(existing) = self.extensions.iter_mut().find(|(t, _)| *t == tag) {
+            existing.1 = value;
+        } else {
+            self.extensions.push((tag, value));
+        }
+    }
+
+    pub fn asset_manifest_sha256(&self) -> Option<[u8; 32]> {
+        let bytes = self.get_extension(TLV_ASSET_MANIFEST_SHA256)?;
+        bytes.try_into().ok()
+    }
+
+    pub fn replay_metadata_json(&self) -> Option<&str> {
+        let bytes = self.get_extension(TLV_REPLAY_METADATA_JSON)?;
+        std::str::from_utf8(bytes).ok()
     }
 }
 
@@ -462,6 +556,9 @@ pub struct SaveStateEnvelope {
     pub page_delta_gz: Option<Vec<u8>>,
     /// Layer 3: Durable SharedObjects captured at `frame_index`.
     pub sols: Vec<(String, Vec<u8>)>,
+    /// Forward-compatible TLV extensions `(tag, value)`.
+    #[serde(default)]
+    pub extensions: Vec<(u16, Vec<u8>)>,
 }
 
 impl SaveStateEnvelope {
@@ -509,6 +606,9 @@ impl SaveStateEnvelope {
             }
             let sol_gz = gzip_compress(&sol_buf)?;
             write_bytes(&mut out, &sol_gz);
+        }
+        if !self.extensions.is_empty() {
+            write_tlv_trailer(&mut out, &self.extensions);
         }
         Ok(out)
     }
@@ -565,6 +665,12 @@ impl SaveStateEnvelope {
             Vec::new()
         };
 
+        let extensions = if cur.remaining() > 0 {
+            read_tlv_trailer(&mut cur)?
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             format_version,
             wasm_build_id,
@@ -579,7 +685,28 @@ impl SaveStateEnvelope {
             canonical_recipe,
             page_delta_gz,
             sols,
+            extensions,
         })
+    }
+
+    pub fn get_extension(&self, tag: u16) -> Option<&[u8]> {
+        self.extensions
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    pub fn set_extension(&mut self, tag: u16, value: Vec<u8>) {
+        if let Some(existing) = self.extensions.iter_mut().find(|(t, _)| *t == tag) {
+            existing.1 = value;
+        } else {
+            self.extensions.push((tag, value));
+        }
+    }
+
+    pub fn asset_manifest_sha256(&self) -> Option<[u8; 32]> {
+        let bytes = self.get_extension(TLV_ASSET_MANIFEST_SHA256)?;
+        bytes.try_into().ok()
     }
 }
 
@@ -750,9 +877,36 @@ struct Cursor<'a> {
     pos: usize,
 }
 
+fn write_tlv_trailer(out: &mut Vec<u8>, tlvs: &[(u16, Vec<u8>)]) {
+    write_varuint(out, tlvs.len() as u64);
+    for (tag, val) in tlvs {
+        out.extend_from_slice(&tag.to_le_bytes());
+        write_bytes(out, val);
+    }
+}
+
+fn read_tlv_trailer(cur: &mut Cursor<'_>) -> Result<Vec<(u16, Vec<u8>)>, String> {
+    let count = cur.read_varuint()? as usize;
+    let mut out = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let tag = cur.read_u16()?;
+        let val = cur.read_bytes()?;
+        out.push((tag, val));
+    }
+    Ok(out)
+}
+
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -1045,10 +1199,12 @@ mod tests {
             events: vec![
                 StampedEvent {
                     frame: 5,
+                    player_id: 0,
                     event: ReplayInputEvent::MouseMove { x: 100.5, y: 200.25 },
                 },
                 StampedEvent {
                     frame: 12,
+                    player_id: 2,
                     event: ReplayInputEvent::KeyDown {
                         code: "Space".into(),
                         key: " ".into(),
@@ -1056,10 +1212,25 @@ mod tests {
                     },
                 },
             ],
+            extensions: vec![
+                (TLV_ASSET_MANIFEST_SHA256, vec![0x33; 32]),
+                (TLV_REPLAY_METADATA_JSON, br#"{"title":"speedrun"}"#.to_vec()),
+                (0xBEEF, vec![1, 2, 3, 4, 5]),
+            ],
         };
         let encoded_replay = replay.encode().unwrap();
         let decoded_replay = ReplayEnvelope::decode(&encoded_replay).unwrap();
         assert_eq!(decoded_replay, replay);
+        assert_eq!(decoded_replay.asset_manifest_sha256(), Some([0x33; 32]));
+        assert_eq!(
+            decoded_replay.replay_metadata_json(),
+            Some(r#"{"title":"speedrun"}"#)
+        );
+        assert_eq!(
+            decoded_replay.get_extension(0xBEEF),
+            Some(&[1, 2, 3, 4, 5][..])
+        );
+        assert_eq!(decoded_replay.events[1].player_id, 2);
 
         let save = SaveStateEnvelope {
             format_version: SAVESTATE_FORMAT_VERSION,
@@ -1075,9 +1246,36 @@ mod tests {
             canonical_recipe: encoded_replay,
             page_delta_gz: Some(vec![1, 2, 3, 4]),
             sols: vec![("save1".into(), vec![9, 8, 7])],
+            extensions: vec![
+                (TLV_ASSET_MANIFEST_SHA256, vec![0x33; 32]),
+                (0xCAFE, vec![9, 8, 7, 6]),
+            ],
         };
         let encoded_save = save.encode().unwrap();
         let decoded_save = SaveStateEnvelope::decode(&encoded_save).unwrap();
         assert_eq!(decoded_save, save);
+        assert_eq!(decoded_save.asset_manifest_sha256(), Some([0x33; 32]));
+        assert_eq!(decoded_save.get_extension(0xCAFE), Some(&[9, 8, 7, 6][..]));
+    }
+
+    #[test]
+    fn binary_input_batch_round_trip() {
+        let batch = vec![
+            ReplayInputEvent::MouseMove { x: 12.5, y: 99.25 },
+            ReplayInputEvent::KeyDown {
+                code: "ArrowRight".into(),
+                key: "ArrowRight".into(),
+                location: 0,
+            },
+            ReplayInputEvent::TextInput { codepoint: 65 },
+            ReplayInputEvent::FocusGained,
+        ];
+        let encoded = encode_input_batch(&batch);
+        let decoded = decode_input_batch(&encoded).unwrap();
+        assert_eq!(decoded, batch);
+        assert_eq!(
+            decode_input_batch(&[]).unwrap(),
+            Vec::<ReplayInputEvent>::new()
+        );
     }
 }

@@ -271,6 +271,10 @@ const SWFS = [
         name: "AVM2-bitmapdata_colortransform",
         url: "/swfs/avm2/bitmapdata_colortransform/test.swf",
     },
+    {
+        name: "AVM2-bitmapdata_draw",
+        url: "/swfs/avm2/bitmapdata_draw/test.swf",
+    },
 ];
 
 const primaryEngine = BROWSERS[0];
@@ -299,20 +303,25 @@ try {
             "/app/play/index.html",
             async (page) => {
                 await page.evaluate((c) => window.__bootDet(c), cfg);
+                await page.evaluate(() => window.__stepRange(0, 120, false));
                 const step180 = await page.evaluate(() =>
-                    window.__stepRange(0, 180, true),
+                    window.__stepRange(120, 60, true),
                 );
                 const canvas180 = await page.evaluate(() =>
                     window.__canvasStats(),
                 );
                 const exported = await page.evaluate(async () => {
-                    const st = await window.__p.saveStateDelta();
                     const rp = await window.__p.exportReplay();
+                    window.__p.captureReplayCheckpoint();
+                    const rpCp = await window.__p.exportReplay();
+                    const st = await window.__p.saveStateDelta();
                     return {
                         stB64: window.__toB64(st),
                         stLen: st.byteLength,
                         rpB64: window.__toB64(rp),
                         rpLen: rp.byteLength,
+                        rpCpB64: window.__toB64(rpCp),
+                        rpCpLen: rpCp.byteLength,
                     };
                 });
 
@@ -496,6 +505,22 @@ try {
                         };
                     }, s1.exported.rpB64);
 
+                    // 3b2. Cross-browser checkpoint-accelerated seekReplay(180)
+                    const cpReplayRes = await page.evaluate(async (b64) => {
+                        const p = window.__p;
+                        const header = await p.loadReplay(
+                            window.__fromB64(b64),
+                        );
+                        await p.seekReplay(180);
+                        const rs = p.getReplayState();
+                        return {
+                            checkpointCount: header.checkpoint_count,
+                            usedCheckpoint: rs.lastSeekUsedCheckpoint,
+                            frameIndex: p.getFrameIndex(),
+                            logicalHash: p.getLogicalStateHash(),
+                        };
+                    }, s1.exported.rpCpB64);
+
                     // 3c. Cross-browser real DOM input replay transfer!
                     const domReplayRes = await page.evaluate(async (b64) => {
                         const p = window.__p;
@@ -549,7 +574,7 @@ try {
                     await page.evaluate((c) => window.__bootDet(c), cfg);
                     const rb = await page.evaluate(async () => {
                         const p = window.__p;
-                        p.enableRollbackBuffer(20);
+                        p.enableRollbackBuffer(20, 4);
                         for (let f = 0; f < 30; f++) {
                             const evs =
                                 f >= 20
@@ -584,6 +609,7 @@ try {
                         peerSave240,
                         peerPostRev280,
                         replayRes,
+                        cpReplayRes,
                         domReplayRes,
                         crossVer,
                         rb,
@@ -622,6 +648,22 @@ try {
                 s1.step180.logicalHash,
             );
             assert.strictEqual(peerRes.replayRes.takenOver, true);
+            assert.strictEqual(
+                peerRes.cpReplayRes.checkpointCount,
+                1,
+                `${peer}: expected 1 replay checkpoint`,
+            );
+            assert.strictEqual(
+                peerRes.cpReplayRes.usedCheckpoint,
+                true,
+                `${peer}: expected checkpoint-accelerated seekReplay()`,
+            );
+            assert.strictEqual(peerRes.cpReplayRes.frameIndex, 180);
+            assert.strictEqual(
+                peerRes.cpReplayRes.logicalHash,
+                s1.step180.logicalHash,
+                `${primaryEngine} -> ${peer} checkpoint seekReplay logical hash mismatch`,
+            );
             assert.strictEqual(
                 peerRes.domReplayRes.totalFrames,
                 s1.domRec.frameIndex,

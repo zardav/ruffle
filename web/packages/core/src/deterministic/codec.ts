@@ -3,7 +3,7 @@
  * Matches `det-vm/src/format.rs` bit-for-bit.
  */
 
-import type { SaveStateHeader } from "./types.js";
+import type { ReplayInputEvent, SaveStateHeader } from "./types.js";
 
 export const PAGE_SIZE = 4096;
 
@@ -537,12 +537,33 @@ export function parseSaveStateEnvelope(
         readBytes();
     }
 
+    let assetManifestSha256: string | null = null;
+    if (pos < bytes.length) {
+        const tlvCount = readVarUint();
+        for (let i = 0; i < tlvCount; i++) {
+            if (pos + 2 > bytes.length) {
+                throw new Error("Unexpected EOF reading RFSS TLV tag");
+            }
+            const tag = view.getUint16(pos, true);
+            pos += 2;
+            const val = readBytes();
+            if (tag === 0x0001 && val.length === 32) {
+                let hex = "";
+                for (let j = 0; j < 32; j++) {
+                    hex += val[j]!.toString(16).padStart(2, "0");
+                }
+                assetManifestSha256 = hex;
+            }
+        }
+    }
+
     return {
         header: {
             format_version: formatVersion,
             wasm_build_id: wasmBuildId,
             ruffle_commit: ruffleCommit,
             swf_sha256: swfSha256,
+            asset_manifest_sha256: assetManifestSha256,
             frame_index: frameIndex,
             seed_lo: seedLo,
             seed_hi: seedHi,
@@ -557,4 +578,180 @@ export function parseSaveStateEnvelope(
         canonicalRecipe,
         pageDeltaGz,
     };
+}
+
+const textEncoder = new TextEncoder();
+
+function pushVarUint(out: number[], val: number): void {
+    let v = Math.max(0, Math.floor(val));
+    for (;;) {
+        let byte = v & 0x7f;
+        v = Math.floor(v / 128);
+        if (v !== 0) {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if (v === 0) {
+            break;
+        }
+    }
+}
+
+const f32Scratch = new ArrayBuffer(4);
+const f32View = new DataView(f32Scratch);
+const f32Bytes = new Uint8Array(f32Scratch);
+
+function pushF32Quantized(out: number[], v: number): void {
+    f32View.setFloat32(0, v, true);
+    out.push(f32Bytes[0]!, f32Bytes[1]!, f32Bytes[2]!, f32Bytes[3]!);
+}
+
+function pushStr(out: number[], s: string): void {
+    const encoded = textEncoder.encode(s);
+    pushVarUint(out, encoded.length);
+    for (let i = 0; i < encoded.length; i++) {
+        out.push(encoded[i]!);
+    }
+}
+
+/**
+ * Encodes a single frame's input events into compact binary matching Rust `decode_input_batch`.
+ * Eliminates JSON stringify/parse overhead on the 60 fps `stepFrame()` hot path.
+ */
+export function encodeInputBatch(events: ReplayInputEvent[]): Uint8Array {
+    if (events.length === 0) {
+        return new Uint8Array(0);
+    }
+    const out: number[] = [];
+    pushVarUint(out, events.length);
+    for (const ev of events) {
+        switch (ev.kind) {
+            case "mouse_move":
+                out.push(0);
+                pushF32Quantized(out, ev.x);
+                pushF32Quantized(out, ev.y);
+                break;
+            case "mouse_down":
+                out.push(1);
+                pushF32Quantized(out, ev.x);
+                pushF32Quantized(out, ev.y);
+                out.push(ev.button & 0xff);
+                break;
+            case "mouse_up":
+                out.push(2);
+                pushF32Quantized(out, ev.x);
+                pushF32Quantized(out, ev.y);
+                out.push(ev.button & 0xff);
+                break;
+            case "mouse_leave":
+                out.push(3);
+                break;
+            case "mouse_wheel":
+                out.push(4);
+                pushF32Quantized(out, ev.delta_lines);
+                break;
+            case "key_down":
+                out.push(5);
+                pushStr(out, ev.code);
+                pushStr(out, ev.key);
+                out.push(ev.location & 0xff);
+                break;
+            case "key_up":
+                out.push(6);
+                pushStr(out, ev.code);
+                pushStr(out, ev.key);
+                out.push(ev.location & 0xff);
+                break;
+            case "text_input":
+                out.push(7);
+                pushVarUint(out, ev.codepoint >>> 0);
+                break;
+            case "focus_gained":
+                out.push(8);
+                break;
+            case "focus_lost":
+                out.push(9);
+                break;
+        }
+    }
+    return new Uint8Array(out);
+}
+
+/**
+ * Packs a virtual asset bundle (`Record<string, Uint8Array>`) into binary format
+ * for `WasmDeterministicVm.new_with_assets`.
+ */
+export function packAssetsBundle(
+    assets?: Record<string, Uint8Array>,
+): Uint8Array {
+    if (!assets) {
+        return new Uint8Array(0);
+    }
+    const keys = Object.keys(assets).sort();
+    if (keys.length === 0) {
+        return new Uint8Array(0);
+    }
+    const entries: Array<{ urlBytes: Uint8Array; data: Uint8Array }> = [];
+    let total = 4;
+    for (const k of keys) {
+        const data = assets[k]!;
+        const urlBytes = textEncoder.encode(k);
+        total += 4 + urlBytes.byteLength + 4 + data.byteLength;
+        entries.push({ urlBytes, data });
+    }
+    const out = new Uint8Array(total);
+    const view = new DataView(out.buffer);
+    let pos = 0;
+    view.setUint32(pos, entries.length, true);
+    pos += 4;
+    for (const { urlBytes, data } of entries) {
+        view.setUint32(pos, urlBytes.byteLength, true);
+        pos += 4;
+        out.set(urlBytes, pos);
+        pos += urlBytes.byteLength;
+        view.setUint32(pos, data.byteLength, true);
+        pos += 4;
+        out.set(data, pos);
+        pos += data.byteLength;
+    }
+    return out;
+}
+
+export interface PackedCheckpointInput {
+    frameIndex: number;
+    stateHash: bigint;
+    pageDeltaGz: Uint8Array;
+}
+
+/**
+ * Packs compressed replay checkpoints into compact binary for `export_replay_with_log`.
+ */
+export function packCheckpointsBin(
+    checkpoints: PackedCheckpointInput[],
+): Uint8Array {
+    if (checkpoints.length === 0) {
+        return new Uint8Array(0);
+    }
+    let total = 4;
+    for (const cp of checkpoints) {
+        total += 16 + cp.pageDeltaGz.byteLength;
+    }
+    const out = new Uint8Array(total);
+    const view = new DataView(out.buffer);
+    let pos = 0;
+    view.setUint32(pos, checkpoints.length, true);
+    pos += 4;
+    for (const cp of checkpoints) {
+        view.setUint32(pos, cp.frameIndex >>> 0, true);
+        pos += 4;
+        view.setUint32(pos, Number(cp.stateHash & 0xffff_ffffn), true);
+        pos += 4;
+        view.setUint32(pos, Number((cp.stateHash >> 32n) & 0xffff_ffffn), true);
+        pos += 4;
+        view.setUint32(pos, cp.pageDeltaGz.byteLength, true);
+        pos += 4;
+        out.set(cp.pageDeltaGz, pos);
+        pos += cp.pageDeltaGz.byteLength;
+    }
+    return out;
 }

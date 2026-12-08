@@ -4,11 +4,16 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     DeterministicController,
+    clearDetVmModuleCache,
+    decodeFramePacket,
+    encodeInputBatch,
     encodePageDeltaRaw,
     formatHex64,
+    getDetVmModuleCompileCount,
     gzipCompress,
     gzipDecompress,
     hashDirtyPages,
+    parseSaveStateEnvelope,
     xxHash64,
 } from "../src/deterministic/index.js";
 import type {
@@ -29,31 +34,44 @@ const detVmWasmPath = path.join(
 
 let instanceCounter = 0;
 
-function makeNodeWasmLoader(): () => Promise<DetVmWasmBinding> {
-    const wasmBytes = fs.readFileSync(detVmWasmPath);
+function makeNodeWasmLoader(
+    onBinding?: (b: DetVmWasmBinding) => void,
+): () => Promise<DetVmWasmBinding> {
+    const rawBuf = fs.readFileSync(detVmWasmPath);
+    const wasmBytes = new Uint8Array(new ArrayBuffer(rawBuf.byteLength));
+    wasmBytes.set(rawBuf);
+    let compiledPromise: Promise<WebAssembly.Module> | null = null;
     return async () => {
+        if (!compiledPromise) {
+            compiledPromise = WebAssembly.compile(wasmBytes);
+        }
+        const compiled = await compiledPromise;
         const modUrl = `${pathToFileURL(detVmJsPath).href}?testInst=${++instanceCounter}`;
         const mod = (await import(modUrl)) as {
             default: (
-                moduleOrPath: Uint8Array,
+                moduleOrPath: { module_or_path: WebAssembly.Module },
             ) => Promise<{ memory: WebAssembly.Memory }>;
             WasmDeterministicVm: DetVmWasmBinding["WasmDeterministicVm"];
             decode_replay_blob: DetVmWasmBinding["decode_replay_blob"];
+            extract_replay_checkpoint_delta: DetVmWasmBinding["extract_replay_checkpoint_delta"];
             decode_save_state_header: DetVmWasmBinding["decode_save_state_header"];
             extract_save_state_page_delta: DetVmWasmBinding["extract_save_state_page_delta"];
             extract_save_state_recipe: DetVmWasmBinding["extract_save_state_recipe"];
             default_wasm_build_id: DetVmWasmBinding["default_wasm_build_id"];
         };
-        const out = await mod.default(wasmBytes);
-        return {
+        const out = await mod.default({ module_or_path: compiled });
+        const binding: DetVmWasmBinding = {
             memory: out.memory,
             WasmDeterministicVm: mod.WasmDeterministicVm,
             decode_replay_blob: mod.decode_replay_blob,
+            extract_replay_checkpoint_delta: mod.extract_replay_checkpoint_delta,
             decode_save_state_header: mod.decode_save_state_header,
             extract_save_state_page_delta: mod.extract_save_state_page_delta,
             extract_save_state_recipe: mod.extract_save_state_recipe,
             default_wasm_build_id: mod.default_wasm_build_id,
         };
+        onBinding?.(binding);
+        return binding;
     };
 }
 
@@ -327,6 +345,220 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             live.getLogicalStateHash(),
             truth.getLogicalStateHash(),
         );
+
+        rec.destroy();
+        player.destroy();
+        truth.destroy();
+        live.destroy();
+    });
+
+    it("reuses a single compiled WebAssembly.Module across reboots and seeks", async () => {
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/mouse_events/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const rawWasm = fs.readFileSync(detVmWasmPath);
+        const wasmBytes = new Uint8Array(new ArrayBuffer(rawWasm.byteLength));
+        wasmBytes.set(rawWasm);
+        clearDetVmModuleCache();
+
+        const cfg = {
+            seed: 4242n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 60,
+            detVmModuleUrl: pathToFileURL(detVmJsPath).href,
+            detVmWasmSource: wasmBytes,
+        };
+
+        const a = new DeterministicController();
+        a.configureDeterminism(cfg);
+        await a.loadSwf(swfBytes, "file:///mouse.swf");
+        for (let f = 0; f < 30; f++) {
+            a.stepFrame(sampleInputs(f), { render: f === 29 });
+        }
+        const replay = await a.exportReplay();
+
+        const b = new DeterministicController();
+        b.configureDeterminism(cfg);
+        await b.loadSwf(swfBytes, "file:///mouse.swf");
+        await b.loadReplay(replay);
+        await b.seekReplay(15);
+        await b.seekReplay(30);
+
+        assert.strictEqual(
+            getDetVmModuleCompileCount(),
+            1,
+            "WebAssembly.Module must be compiled exactly once across all reboots and seeks",
+        );
+        assert.strictEqual(b.getLogicalStateHash(), a.getLogicalStateHash());
+
+        a.destroy();
+        b.destroy();
+    });
+
+    it("guards against shrinking WASM linear memory in loadStateDelta and preserves parity", async () => {
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm2/dictionary_foreach/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        let activeBinding: DetVmWasmBinding | null = null;
+        const loader = makeNodeWasmLoader((b) => {
+            activeBinding = b;
+        });
+
+        const cfg = {
+            seed: 314_159n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 60,
+            wasmLoader: loader,
+        };
+
+        // Reference clean run to frame 60
+        const ref = new DeterministicController();
+        ref.configureDeterminism(cfg);
+        await ref.loadSwf(swfBytes, "file:///dict.swf");
+        for (let f = 0; f < 60; f++) {
+            ref.stepFrame(sampleInputs(f), { render: f === 59 });
+        }
+        const refHash60 = ref.getLogicalStateHash();
+
+        // Live run: save at frame 30, grow WASM memory beyond raw_mem_len, then restore!
+        const live = new DeterministicController();
+        live.configureDeterminism(cfg);
+        await live.loadSwf(swfBytes, "file:///dict.swf");
+        for (let f = 0; f < 30; f++) {
+            live.stepFrame(sampleInputs(f), { render: f === 29 });
+        }
+        const snap30 = await live.saveStateDelta();
+        const parsed = parseSaveStateEnvelope(snap30);
+        assert.ok(activeBinding !== null);
+
+        // Force WASM memory to grow 4 pages (256 KB) past snap30.raw_mem_len
+        (activeBinding as DetVmWasmBinding).memory.grow(4);
+        const grownLen = (activeBinding as DetVmWasmBinding).memory.buffer.byteLength;
+        assert.ok(grownLen > parsed.header.raw_mem_len);
+
+        const res = await live.loadStateDelta(snap30);
+        assert.strictEqual(res.mode, "fast-delta");
+        assert.strictEqual(res.frameIndex, 30);
+        // After shrinking-memory guard reboots & restores, memory byteLength equals raw_mem_len!
+        assert.strictEqual(
+            (activeBinding as DetVmWasmBinding).memory.buffer.byteLength,
+            parsed.header.raw_mem_len,
+        );
+
+        for (let f = 30; f < 60; f++) {
+            live.stepFrame(sampleInputs(f), { render: f === 59 });
+        }
+        assert.strictEqual(live.getLogicalStateHash(), refHash60);
+
+        ref.destroy();
+        live.destroy();
+    });
+
+    it("supports checkpoint-accelerated seekReplay, playerId, replayMetadata, rollbackSnapshotInterval > 1, and RFD2", async () => {
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm2/bitmapdata_draw/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const loader = makeNodeWasmLoader();
+
+        // Verify compact binary input batch encoding
+        const batch = encodeInputBatch([
+            { kind: "mouse_move", x: 10, y: 20, playerId: 2 },
+            { kind: "key_down", code: "Space", key: " ", location: 0, playerId: 1 },
+        ]);
+        assert.ok(batch.byteLength > 0);
+
+        const cfg = {
+            seed: 888_777n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 60,
+            checkpointIntervalFrames: 60,
+            rollbackSnapshotInterval: 4,
+            replayMetadata: { mode: "ranked", players: ["p1", "p2"] },
+            wasmLoader: loader,
+        };
+
+        const rec = new DeterministicController();
+        rec.configureDeterminism(cfg);
+        await rec.loadSwf(swfBytes, "file:///bmd_draw.swf");
+
+        let hash150 = "";
+        let lastPacket: Uint8Array | null = null;
+        for (let f = 0; f < 240; f++) {
+            const evs: ReplayInputEvent[] =
+                f === 10
+                    ? [{ kind: "mouse_move", x: 50, y: 60, playerId: 2 }]
+                    : [];
+            const pkt = rec.stepFrame(evs, { render: f === 149 || f === 239 });
+            if (pkt) {
+                lastPacket = pkt;
+            }
+            if (f === 149) {
+                hash150 = rec.getLogicalStateHash();
+            }
+        }
+        assert.ok(lastPacket !== null);
+        const decodedPkt = decodeFramePacket(lastPacket);
+        assert.strictEqual(decodedPkt.frameIndex, 240);
+
+        const replayBlob = await rec.exportReplay();
+        const player = new DeterministicController();
+        player.configureDeterminism(cfg);
+        await player.loadSwf(swfBytes, "file:///bmd_draw.swf");
+        const header = await player.loadReplay(replayBlob);
+
+        assert.strictEqual(header.checkpoint_count, 4);
+        assert.strictEqual(
+            header.metadata_json,
+            JSON.stringify({ mode: "ranked", players: ["p1", "p2"] }),
+        );
+        assert.strictEqual(header.stamped_events?.[0]?.player_id, 2);
+
+        // Seek to frame 150 -> must jump to frame 120 checkpoint and step only 30 frames!
+        await player.seekReplay(150);
+        assert.strictEqual(player.frameIndex, 150);
+        assert.strictEqual(player.getReplayState().lastSeekUsedCheckpoint, true);
+        assert.strictEqual(player.getLogicalStateHash(), hash150);
+
+        // Seek to frame 30 (before first checkpoint at 60) -> transparent frame-0 path
+        await player.seekReplay(30);
+        assert.strictEqual(player.frameIndex, 30);
+        assert.strictEqual(player.getReplayState().lastSeekUsedCheckpoint, false);
+
+        // Rollback with rollbackSnapshotInterval = 4 on non-multiple targetFrame (114)
+        const truth = new DeterministicController();
+        const live = new DeterministicController();
+        truth.configureDeterminism(cfg);
+        live.configureDeterminism(cfg);
+        await truth.loadSwf(swfBytes, "file:///bmd_draw.swf");
+        await live.loadSwf(swfBytes, "file:///bmd_draw.swf");
+        live.enableRollbackBuffer(20, 4);
+
+        const realClick: ReplayInputEvent[] = [
+            { kind: "mouse_down", x: 40, y: 40, button: 0, playerId: 1 },
+        ];
+        for (let f = 0; f < 120; f++) {
+            const render = f === 119;
+            if (f === 114) {
+                truth.stepFrame(realClick, { render });
+                live.stepFrame([], { render });
+            } else {
+                truth.stepFrame([], { render });
+                live.stepFrame([], { render });
+            }
+        }
+        await live.rollbackAndResimulate(114, { 114: realClick });
+        assert.strictEqual(live.frameIndex, 120);
+        assert.strictEqual(
+            live.getLogicalStateHash(),
+            truth.getLogicalStateHash(),
+        );
+        assert.strictEqual(live.getStateHash(), truth.getStateHash());
 
         rec.destroy();
         player.destroy();

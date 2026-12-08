@@ -1991,11 +1991,20 @@ impl Hash for ValueKey<'_> {
             }
             Value::String(s) => {
                 state.write_u8(5);
-                state.write_usize(s.as_ptr() as usize);
+                if crate::determinism::is_deterministic_active() {
+                    // Pointer-equality semantics still hold because equal pointers imply
+                    // equal contents; hashing content avoids leaking heap addresses into
+                    // Dictionary/HashMap bucket ordering in deterministic mode.
+                    s.as_wstr().hash(state);
+                } else {
+                    state.write_usize(s.as_ptr() as usize);
+                }
             }
             Value::Object(o) => {
                 state.write_u8(6);
-                state.write_usize(o.as_ptr() as usize);
+                // Uses deterministic per-player `det_hash_id()` when deterministic mode is
+                // active, and falls back to `as_ptr()` in normal mode.
+                o.hash(state);
             }
         }
     }

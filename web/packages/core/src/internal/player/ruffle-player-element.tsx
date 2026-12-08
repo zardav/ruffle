@@ -279,8 +279,18 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         return this.#requireDetController().getReplayState();
     }
 
-    enableRollbackBuffer(capacityFrames?: number): void {
-        this.#requireDetController().enableRollbackBuffer(capacityFrames);
+    captureReplayCheckpoint(): void {
+        this.#requireDetController().captureReplayCheckpoint();
+    }
+
+    enableRollbackBuffer(
+        capacityFrames?: number,
+        snapshotInterval?: number,
+    ): void {
+        this.#requireDetController().enableRollbackBuffer(
+            capacityFrames,
+            snapshotInterval,
+        );
     }
 
     async rollbackAndResimulate(
