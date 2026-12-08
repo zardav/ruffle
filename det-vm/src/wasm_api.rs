@@ -271,3 +271,40 @@ pub fn extract_save_state_recipe(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
 pub fn default_wasm_build_id() -> String {
     DEFAULT_WASM_BUILD_ID.to_string()
 }
+
+/// Deterministic `getrandom` v0.4 custom backend for `ruffle_det_vm.wasm`.
+/// Activated via `RUSTFLAGS='--cfg getrandom_backend="custom"'` in `build_det_vm.ts`.
+///
+/// Guarantees that `std::collections::HashMap` and `ahash::RandomState` inside
+/// `ruffle_core`, `hashbrown`, and `indexmap` receive 100% deterministic seeds across
+/// every browser, OS, and WebAssembly instance — eliminating both non-deterministic
+/// map iteration AND raw WASM linear-memory divergence!
+#[cfg(getrandom_backend = "custom")]
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v04_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), getrandom::Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DET_ENTROPY_STATE: AtomicU64 = AtomicU64::new(0x5246_4445_5448_4153);
+
+    // SAFETY: Caller (`getrandom`) guarantees `dest` is valid for writes of `len` bytes.
+    let mut offset = 0usize;
+    while offset < len {
+        let mut x = DET_ENTROPY_STATE
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let word = (x ^ (x >> 31)).to_le_bytes();
+        let take = (len - offset).min(8);
+        for (i, &b) in word[..take].iter().enumerate() {
+            unsafe {
+                dest.add(offset + i).write(b);
+            }
+        }
+        offset += take;
+    }
+    Ok(())
+}

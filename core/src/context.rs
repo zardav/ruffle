@@ -197,10 +197,10 @@ pub struct UpdateContext<'gc> {
     pub virtual_elapsed_ms: Option<u32>,
 
     /// The instant at which the SWF was launched.
-    pub start_time: Instant,
+    pub start_time: Option<Instant>,
 
     /// The instant at which the current update started.
-    pub update_start: Instant,
+    pub update_start: Option<Instant>,
 
     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
     /// is raised. This defaults to 15 seconds but can be changed.
@@ -269,10 +269,10 @@ impl<'gc> UpdateContext<'gc> {
     pub fn elapsed_millis(&self) -> u32 {
         if let Some(ms) = self.virtual_elapsed_ms {
             ms
+        } else if let Some(start) = self.start_time {
+            Instant::now().duration_since(start).as_millis() as u32
         } else {
-            Instant::now()
-                .duration_since(self.start_time)
-                .as_millis() as u32
+            0
         }
     }
 
@@ -282,8 +282,10 @@ impl<'gc> UpdateContext<'gc> {
     pub fn is_execution_timed_out(&self, limit: Duration) -> bool {
         if self.deterministic {
             false
+        } else if let Some(start) = self.update_start {
+            start.elapsed() >= limit
         } else {
-            self.update_start.elapsed() >= limit
+            false
         }
     }
 

@@ -400,7 +400,7 @@ pub struct Player {
     virtual_clock: Option<VirtualClock>,
 
     /// The instant at which the SWF was launched.
-    start_time: Instant,
+    start_time: Option<Instant>,
 
     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
     /// is raised. This defaults to 15 seconds but can be changed.
@@ -2440,7 +2440,11 @@ impl Player {
                 deterministic: this.deterministic,
                 virtual_elapsed_ms: this.virtual_clock.as_ref().map(VirtualClock::elapsed_millis_u32),
                 start_time: this.start_time,
-                update_start: Instant::now(),
+                update_start: if this.deterministic {
+                    None
+                } else {
+                    Some(Instant::now())
+                },
                 max_execution_duration: this.max_execution_duration,
                 focus_tracker: stage.focus_tracker(),
                 times_get_time_called: 0,
@@ -3236,7 +3240,7 @@ impl PlayerBuilder {
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 deterministic,
                 virtual_clock: virtual_clock.clone(),
-                start_time: Instant::now(),
+                start_time: if deterministic { None } else { Some(Instant::now()) },
                 time_offset: 0,
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,

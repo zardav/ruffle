@@ -36,13 +36,15 @@ jobs:
 
       - name: Run sample of upstream Ruffle SWF regression tests
         run: |
-          cargo test -p tests --test tests -- \
+          for filter in \
             avm1/array_sort_random \
             avm1/date \
             avm1/mouse_events \
             avm2/array_sort_random \
             avm2/dictionary_foreach \
-            avm2/date
+            avm2/date; do
+            cargo test -p tests --test tests -- "$filter"
+          done
 
   det-vm-integration-tests:
     name: Deterministic VM Integration & Rollback Tests (Release)

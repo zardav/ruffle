@@ -17,10 +17,14 @@ function run(cmd: string, args: string[], cwd: string): void {
         stdio: "inherit",
         env: {
             ...process.env,
-            RUSTFLAGS:
+            RUSTFLAGS: [
                 process.env["DET_VM_RUSTFLAGS"] ??
-                process.env["RUSTFLAGS"] ??
-                "",
+                    process.env["RUSTFLAGS"] ??
+                    "",
+                '--cfg getrandom_backend="custom"',
+            ]
+                .filter((x) => x.length > 0)
+                .join(" "),
         },
     });
 }
