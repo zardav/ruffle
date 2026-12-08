@@ -46,6 +46,7 @@ pub struct DeterministicVm {
     record_events: bool,
     event_log: Vec<StampedEvent>,
     checkpoints: Vec<ReplayCheckpoint>,
+    prepared_snapshot_frame: Option<u32>,
 }
 
 impl DeterministicVm {
@@ -153,6 +154,7 @@ impl DeterministicVm {
             record_events: true,
             event_log: Vec::new(),
             checkpoints: Vec::new(),
+            prepared_snapshot_frame: Some(0),
         })
     }
 
@@ -205,6 +207,7 @@ impl DeterministicVm {
 
         let (pcm, audio_digest) = self.audio_handle.mix_frame(dt_ms, render);
         self.frame_index = self.frame_index.saturating_add(1);
+        self.prepared_snapshot_frame = None;
 
         if render {
             self.render_handle
@@ -217,9 +220,15 @@ impl DeterministicVm {
     /// Flushes SharedObjects and runs a full `gc_arena` compaction cycle before taking
     /// a WASM linear-memory snapshot so dead ActionScript objects don't bloat dirty pages.
     pub fn prepare_for_snapshot(&mut self) {
-        let mut lock = self.player.lock().unwrap();
-        lock.flush_shared_objects();
-        lock.collect_all_gc();
+        if self.prepared_snapshot_frame == Some(self.frame_index) {
+            return;
+        }
+        {
+            let mut lock = self.player.lock().unwrap();
+            lock.flush_shared_objects();
+            lock.collect_all_gc();
+        }
+        self.prepared_snapshot_frame = Some(self.frame_index);
     }
 
     /// Called immediately after restoring WASM linear memory from a snapshot or rollback.
