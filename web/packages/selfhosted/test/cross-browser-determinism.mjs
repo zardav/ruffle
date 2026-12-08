@@ -303,9 +303,8 @@ try {
             "/app/play/index.html",
             async (page) => {
                 await page.evaluate((c) => window.__bootDet(c), cfg);
-                await page.evaluate(() => window.__stepRange(0, 120, false));
                 const step180 = await page.evaluate(() =>
-                    window.__stepRange(120, 60, true),
+                    window.__stepRange(0, 180, true),
                 );
                 const canvas180 = await page.evaluate(() =>
                     window.__canvasStats(),
