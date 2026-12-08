@@ -130,23 +130,20 @@ jobs:
     name: Playwright Multi-Browser & Cross-Session Transfer E2E (Chromium, Firefox, WebKit)
     needs: [ web-wasm-build-and-e2e ]
     runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
+      options: --ipc=host
     steps:
       - uses: actions/checkout@v7
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: "24"
       - name: Download drop-in selfhosted build artifact
         uses: actions/download-artifact@v4
         with:
           name: ruffle-det-selfhosted
           path: downloaded-selfhosted-dist
-      - name: Install Playwright & browsers (Chromium, Firefox, WebKit)
+      - name: Install matching playwright-core driver
         run: |
-          sudo sed -i -E 's|https?://[a-z0-9.-]*ec2\.archive\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
           mkdir -p /tmp/pw-runner
-          npm --prefix /tmp/pw-runner install --no-save playwright-core
-          /tmp/pw-runner/node_modules/.bin/playwright-core install --with-deps chromium firefox webkit
+          npm --prefix /tmp/pw-runner install --no-save playwright-core@1.65.2
       - name: Run cross-browser & cross-session Playwright E2E suite
         env:
           PLAYWRIGHT_MODULE: /tmp/pw-runner/node_modules/playwright-core
