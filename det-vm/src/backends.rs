@@ -25,10 +25,10 @@ use ruffle_render::bitmap::{
 use ruffle_render::commands::{Command, CommandList, RenderBlendMode};
 use ruffle_render::error::Error;
 use ruffle_render::matrix::Matrix;
-use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderArgument, PixelBenderShaderHandle};
+use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
+use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
-use ruffle_render::transform::Transform;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::borrow::Cow;
@@ -837,7 +837,7 @@ impl SyncAudioHandle {
     /// Advances the software audio mixer synchronously for exactly `dt_ms`.
     /// Always mixes so SoundChannel positions and completion events remain
     /// 100% deterministic even during headless fast-forward (`emit_pcm == false`).
-    pub fn mix_frame(&mut self, dt_ms: f64, emit_pcm: bool) -> &[f32] {
+    pub fn mix_frame(&mut self, dt_ms: f64, emit_pcm: bool) -> (&[f32], u64) {
         let exact_frames = (dt_ms / 1000.0) * f64::from(AUDIO_SAMPLE_RATE) + self.sample_frac;
         let frames = exact_frames.floor().max(0.0) as usize;
         self.sample_frac = exact_frames - (frames as f64);
@@ -859,9 +859,9 @@ impl SyncAudioHandle {
         self.last_audio_digest = xxhash64(&qbuf, self.last_audio_digest ^ 0x5246_4155);
 
         if emit_pcm {
-            &self.scratch
+            (&self.scratch, self.last_audio_digest)
         } else {
-            &[]
+            (&[], self.last_audio_digest)
         }
     }
 

@@ -94,7 +94,7 @@ impl DeterministicVm {
             .with_viewport_dimensions(stage_width, stage_height, 1.0)
             .with_renderer(renderer)
             .with_audio(audio)
-            .with_storage(storage)
+            .with_storage(Box::new(storage))
             .with_navigator(NullNavigatorBackend::new())
             .with_ui(NullUiBackend::new())
             .with_autoplay(true)
@@ -150,8 +150,7 @@ impl DeterministicVm {
             lock.step_frame(dt_ms, render);
         }
 
-        let pcm = self.audio_handle.mix_frame(dt_ms, render);
-        let audio_digest = self.audio_handle.last_audio_digest();
+        let (pcm, audio_digest) = self.audio_handle.mix_frame(dt_ms, render);
         self.frame_index = self.frame_index.saturating_add(1);
 
         if render {
