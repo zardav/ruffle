@@ -279,6 +279,7 @@ pub fn default_wasm_build_id() -> String {
 /// `ruffle_core`, `hashbrown`, and `indexmap` receive 100% deterministic seeds across
 /// every browser, OS, and WebAssembly instance — eliminating both non-deterministic
 /// map iteration AND raw WASM linear-memory divergence!
+#[allow(unexpected_cfgs)]
 #[cfg(getrandom_backend = "custom")]
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v04_custom(
