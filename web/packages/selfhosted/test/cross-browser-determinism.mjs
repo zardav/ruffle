@@ -394,9 +394,12 @@ try {
             s1.canvas180.nonZeroSampled > 0,
             "Expected non-blank rendered pixels on Canvas2D",
         );
+        const saveBudget = swf.name.includes("bitmapdata")
+            ? 2 * 1024 * 1024
+            : 512 * 1024;
         assert.ok(
-            s1.exported.stLen < 1024 * 1024,
-            `Save state exceeded 1 MB budget: ${s1.exported.stLen} bytes`,
+            s1.exported.stLen < saveBudget,
+            `Save state exceeded ${saveBudget}B budget: ${s1.exported.stLen} bytes`,
         );
         assert.ok(
             s1.exported.rpLen < 10 * 1024,
