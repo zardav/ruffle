@@ -124,7 +124,6 @@ const HARNESS_HTML = `<!doctype html>
       window.__p = p;
       return {
         stateHash: p.getStateHash(),
-        logicalHash: p.getLogicalStateHash(),
         frameIndex: p.getFrameIndex(),
       };
     };
