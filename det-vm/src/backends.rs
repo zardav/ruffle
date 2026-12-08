@@ -2364,6 +2364,7 @@ pub struct VirtualNavigatorBackend {
 }
 
 impl VirtualNavigatorBackend {
+    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new(
         swf_url: &str,
         assets: BTreeMap<String, Vec<u8>>,

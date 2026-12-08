@@ -483,7 +483,7 @@ impl ReplayEnvelope {
             let raw_tlvs = read_tlv_trailer(&mut cur)?;
             for (tag, val) in raw_tlvs {
                 if tag == TLV_PLAYER_IDS && val.len() == events.len() {
-                    for (ev, pid) in events.iter_mut().zip(val.into_iter()) {
+                    for (ev, pid) in events.iter_mut().zip(val) {
                         ev.player_id = pid;
                     }
                 } else {

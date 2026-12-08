@@ -202,7 +202,9 @@ export interface DetVmWasmBinding {
     memory: WebAssembly.Memory;
     WasmDeterministicVm: WasmDetVmConstructor;
     decode_replay_blob(bytes: Uint8Array): string;
-    extract_replay_checkpoint_delta?(bytes: Uint8Array, index: number): Uint8Array;
+    extract_replay_checkpoint_delta?:
+        | ((bytes: Uint8Array, index: number) => Uint8Array)
+        | undefined;
     decode_save_state_header(bytes: Uint8Array): string;
     extract_save_state_page_delta(bytes: Uint8Array): Uint8Array;
     extract_save_state_recipe(bytes: Uint8Array): Uint8Array;
