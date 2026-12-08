@@ -4872,16 +4872,20 @@ dependencies = [
 name = "ruffle_det_vm"
 version = "0.8.0"
 dependencies = [
+ "async-channel",
  "chrono",
  "console_error_panic_hook",
+ "encoding_rs",
  "flate2",
  "getrandom 0.4.3",
+ "indexmap",
  "ruffle_core",
  "ruffle_render",
  "serde",
  "serde_json",
  "sha2",
  "swf 0.4.0",
+ "url",
  "wasm-bindgen",
 ]
 [[package]]

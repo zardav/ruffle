@@ -12,8 +12,8 @@ use async_channel::{Receiver, Sender};
 use encoding_rs::Encoding;
 use indexmap::IndexMap;
 use ruffle_core::backend::audio::{
-    AudioBackend, AudioMixer, AudioMixerProxy, DecodeError, SoundHandle, SoundInstanceHandle,
-    SoundStreamInfo, SoundTransform,
+    AudioBackend, AudioMixer, AudioMixerProxy, DecodeError, RegisterError, SoundHandle,
+    SoundInstanceHandle, SoundStreamInfo, SoundTransform,
 };
 use ruffle_core::backend::navigator::{
     ErrorResponse, NavigationMethod, NavigatorBackend, OwnedFuture, Request, SuccessResponse,

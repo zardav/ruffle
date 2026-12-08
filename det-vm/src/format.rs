@@ -905,10 +905,6 @@ impl<'a> Cursor<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
-    fn read_u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_le_bytes(self.read_array::<2>()?))
-    }
-
     fn read_u8(&mut self) -> Result<u8, String> {
         if self.pos >= self.data.len() {
             return Err("Unexpected EOF reading u8".into());
