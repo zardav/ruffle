@@ -281,7 +281,7 @@ pub fn default_wasm_build_id() -> String {
 /// map iteration AND raw WASM linear-memory divergence!
 #[cfg(getrandom_backend = "custom")]
 #[unsafe(no_mangle)]
-unsafe extern "Rust" fn __getrandom_v04_custom(
+unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,
     len: usize,
 ) -> Result<(), getrandom::Error> {
