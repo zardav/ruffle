@@ -390,6 +390,10 @@ impl WasmDeterministicVm {
         env.encode().map_err(|e| JsValue::from_str(&e))
     }
 
+    pub fn sol_count(&self) -> u32 {
+        self.inner.sol_count() as u32
+    }
+
     pub fn export_sols_json(&mut self) -> Result<String, JsValue> {
         let sols = self.inner.export_sols();
         serde_json::to_string(&sols).map_err(|e| JsValue::from_str(&e.to_string()))

@@ -167,6 +167,7 @@ export interface WasmDetVmInstance {
         memHashLo: number,
         memHashHi: number,
     ): Uint8Array;
+    sol_count?(): number;
     export_sols_json(): string;
     import_sols_json(json: string): void;
     free(): void;

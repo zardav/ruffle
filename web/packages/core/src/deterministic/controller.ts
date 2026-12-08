@@ -12,12 +12,14 @@ import {
     applyPageDeltaToWasmMemory,
     encodeInputBatch,
     encodePageDeltaRaw,
+    encodeReplayEnvelope,
+    encodeSaveStateEnvelope,
     formatHex64,
     gzipCompress,
     gzipDecompress,
     hashDirtyPages,
     packAssetsBundle,
-    packCheckpointsBin,
+    parseReplayEnvelope,
     parseSaveStateEnvelope,
 } from "./codec.js";
 import type {
@@ -148,7 +150,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
     // Replay playback state
     #loadedReplay: ReplayHeader | null = null;
-    #loadedReplayBlob: Uint8Array | null = null;
+    #loadedReplayCheckpointDeltas: Uint8Array[] = [];
     #replayEventsMap: Map<number, ReplayInputEvent[]> = new Map();
     #replayPlaying = false;
     #replayTakenOver = false;
@@ -227,7 +229,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#swfUrl = swfUrl;
         this.#initialSols = initialSols.map(([k, v]) => [k, [...v]]);
         this.#loadedReplay = null;
-        this.#loadedReplayBlob = null;
+        this.#loadedReplayCheckpointDeltas = [];
         this.#replayEventsMap.clear();
         this.#replayPlaying = false;
         this.#replayTakenOver = false;
@@ -465,7 +467,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         return null;
     }
 
-    #serializeHostEvents(upToFrame?: number): string {
+    #collectHostEvents(upToFrame?: number): StampedReplayEvent[] {
         const frames = Array.from(this.#recordedInputsByFrame.keys()).sort(
             (a, b) => a - b,
         );
@@ -486,7 +488,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 });
             }
         }
-        return stamped.length > 0 ? JSON.stringify(stamped) : "[]";
+        return stamped;
     }
 
     #serializeMetadataJson(): string {
@@ -499,11 +501,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
     /**
      * Captures a portable compressed 4 KB page-delta save state (`RFSS` v1)
      * bundled with Layer 1 canonical replay recipe (built from host-owned event log)
-     * and Layer 3 `.sol` SharedObjects.
+     * and Layer 3 `.sol` SharedObjects. Encoded in pure JS so saving never allocates
+     * compression scratch buffers inside WASM linear memory.
      */
     async saveStateDelta(): Promise<Uint8Array> {
         const { vm, binding } = this.#requireReady();
-        if (!this.#baselineT0) {
+        if (!this.#baselineT0 || !this.#config) {
             throw new Error(
                 "Baseline T0 not captured. Call captureBaseline() first.",
             );
@@ -514,24 +517,46 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const { raw, stateHash } = encodePageDeltaRaw(this.#baselineT0, memView);
         const pageDeltaGz = await gzipCompress(raw);
 
-        const hashLo = Number(stateHash & 0xffff_ffffn);
-        const hashHi = Number((stateHash >> 32n) & 0xffff_ffffn);
-        if (typeof vm.export_save_state_with_log === "function") {
-            return vm.export_save_state_with_log(
-                pageDeltaGz,
-                memView.byteLength,
-                hashLo,
-                hashHi,
-                this.#serializeHostEvents(vm.frame_index()),
-                this.#serializeMetadataJson(),
-            );
-        }
-        return vm.export_save_state(
+        const frameIndex = vm.frame_index();
+        const effectiveFps = vm.effective_fps();
+        const ruffleCommit = this.#config.ruffleCommit ?? "unknown";
+        const canonicalRecipe = await encodeReplayEnvelope({
+            wasmBuildId: this.#wasmBuildId,
+            ruffleCommit,
+            swfSha256Hex: this.#swfSha256Hex,
+            seed: this.#config.seed,
+            startEpochMs: this.#config.startEpochMs,
+            fixedFps: effectiveFps,
+            totalFrames: frameIndex,
+            initialSols: this.#initialSols,
+            checkpoints: [],
+            events: this.#collectHostEvents(frameIndex),
+            assetManifestSha256Hex: this.#assetManifestSha256Hex,
+            metadataJson: this.#serializeMetadataJson(),
+        });
+        const solCount =
+            typeof vm.sol_count === "function" ? vm.sol_count() : -1;
+        const sols: Array<[string, number[]]> =
+            solCount === 0
+                ? []
+                : (JSON.parse(vm.export_sols_json()) as Array<
+                      [string, number[]]
+                  >);
+        return encodeSaveStateEnvelope({
+            wasmBuildId: this.#wasmBuildId,
+            ruffleCommit,
+            swfSha256Hex: this.#swfSha256Hex,
+            frameIndex,
+            seed: this.#config.seed,
+            startEpochMs: this.#config.startEpochMs,
+            fixedFps: effectiveFps,
+            rawMemLen: memView.byteLength,
+            stateHash,
+            canonicalRecipe,
             pageDeltaGz,
-            memView.byteLength,
-            hashLo,
-            hashHi,
-        );
+            sols,
+            assetManifestSha256Hex: this.#assetManifestSha256Hex,
+        });
     }
 
     /**
@@ -580,12 +605,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 4,
             ).getUint32(0, true);
 
-            // Decode Layer 1 recipe BEFORE patching WASM RAM so temporary WASM
-            // allocations from decode_replay_blob are completely overwritten.
+            // Parse Layer 1 recipe in pure JS (zero WASM heap allocations).
             const recipeHeader = canonicalRecipe
-                ? (JSON.parse(
-                      binding.decode_replay_blob(canonicalRecipe),
-                  ) as ReplayHeader)
+                ? (await parseReplayEnvelope(canonicalRecipe)).header
                 : null;
 
             // Shrinking-memory guard: WebAssembly.Memory can never shrink in place.
@@ -628,9 +650,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 `Save state wasm_build_id (${header.wasm_build_id}) differs from current (${currentBuildId}) and contains no Layer 1 canonical recipe`,
             );
         }
-        const replayHeader = JSON.parse(
-            binding.decode_replay_blob(canonicalRecipe),
-        ) as ReplayHeader;
+        const { header: replayHeader } =
+            await parseReplayEnvelope(canonicalRecipe);
         await this.#rebuildToFrame(replayHeader, header.frame_index);
         return {
             mode: "cross-version-recipe",
@@ -681,28 +702,37 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
     /**
      * Exports the host-recorded canonical input log, optional checkpoints, and metadata
-     * as a compressed `RFRP` v1 blob.
+     * as a compressed `RFRP` v1 blob in pure JS (allocates 0 bytes in WASM linear memory).
      */
     async exportReplay(): Promise<Uint8Array> {
         const { vm } = this.#requireReady();
-        if (typeof vm.export_replay_with_log === "function") {
-            const packedInputs = await Promise.all(
-                this.#recordedCheckpoints
-                    .filter((cp) => cp.frameIndex <= vm.frame_index())
-                    .map(async (cp) => ({
-                        frameIndex: cp.frameIndex,
-                        stateHash: cp.stateHash,
-                        pageDeltaGz: await gzipCompress(cp.deltaRaw),
-                    })),
-            );
-            const checkpointsBin = packCheckpointsBin(packedInputs);
-            return vm.export_replay_with_log(
-                this.#serializeHostEvents(vm.frame_index()),
-                checkpointsBin,
-                this.#serializeMetadataJson(),
-            );
+        if (!this.#config) {
+            throw new Error("Deterministic mode not configured.");
         }
-        return vm.export_replay();
+        const frameIndex = vm.frame_index();
+        const packedInputs = await Promise.all(
+            this.#recordedCheckpoints
+                .filter((cp) => cp.frameIndex <= frameIndex)
+                .map(async (cp) => ({
+                    frameIndex: cp.frameIndex,
+                    stateHash: cp.stateHash,
+                    pageDeltaGz: await gzipCompress(cp.deltaRaw),
+                })),
+        );
+        return encodeReplayEnvelope({
+            wasmBuildId: this.#wasmBuildId,
+            ruffleCommit: this.#config.ruffleCommit ?? "unknown",
+            swfSha256Hex: this.#swfSha256Hex,
+            seed: this.#config.seed,
+            startEpochMs: this.#config.startEpochMs,
+            fixedFps: vm.effective_fps(),
+            totalFrames: frameIndex,
+            initialSols: this.#initialSols,
+            checkpoints: packedInputs,
+            events: this.#collectHostEvents(frameIndex),
+            assetManifestSha256Hex: this.#assetManifestSha256Hex,
+            metadataJson: this.#serializeMetadataJson(),
+        });
     }
 
     /**
@@ -710,10 +740,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * with the replay's exact seed, startEpochMs, fixedFps, and initial `.sol`s.
      */
     async loadReplay(blob: Uint8Array): Promise<ReplayHeader> {
-        const { vm, binding } = this.#requireReady();
-        const header = JSON.parse(
-            binding.decode_replay_blob(blob),
-        ) as ReplayHeader;
+        const { vm } = this.#requireReady();
+        const { header, checkpointDeltasGz } = await parseReplayEnvelope(blob);
         const currentSha = vm.swf_sha256_hex();
         if (header.swf_sha256 !== currentSha) {
             throw new Error(
@@ -729,7 +757,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             );
         }
         this.#loadedReplay = header;
-        this.#loadedReplayBlob = new Uint8Array(blob);
+        this.#loadedReplayCheckpointDeltas = checkpointDeltasGz;
         this.#replayEventsMap = this.#buildEventMapFromHeader(header);
         this.#replayPlaying = false;
         this.#replayTakenOver = false;
@@ -771,12 +799,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
         );
 
         const checkpoints = this.#loadedReplay.checkpoints ?? [];
-        const { binding } = this.#requireReady();
         if (
-            this.#loadedReplayBlob &&
             this.#loadedReplay.wasm_build_id === this.#wasmBuildId &&
             checkpoints.length > 0 &&
-            typeof binding.extract_replay_checkpoint_delta === "function" &&
+            this.#loadedReplayCheckpointDeltas.length === checkpoints.length &&
             this.#baselineT0
         ) {
             let bestIdx = -1;
@@ -790,10 +816,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             }
 
             if (bestIdx >= 0) {
-                const deltaGz = binding.extract_replay_checkpoint_delta(
-                    this.#loadedReplayBlob,
-                    bestIdx,
-                );
+                const deltaGz = this.#loadedReplayCheckpointDeltas[bestIdx]!;
                 const deltaRaw = await gzipDecompress(deltaGz);
                 const targetLen = new DataView(
                     deltaRaw.buffer,

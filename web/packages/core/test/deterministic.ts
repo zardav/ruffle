@@ -565,4 +565,98 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         truth.destroy();
         live.destroy();
     });
+
+    it("pure-JS RFRP/RFSS export allocates zero WASM heap pages and matches Rust decoders", async function () {
+        this.timeout(30_000);
+        const loader = await createRealWasmLoader();
+        if (!loader) {
+            this.skip();
+            return;
+        }
+        const swfPath = path.resolve(
+            __dirname,
+            "../../../../tests/tests/swfs/avm1/mouse_events/test.swf",
+        );
+        if (!fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 424_242n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 60,
+            replayMetadata: { tag: "zero-wasm-alloc" },
+            wasmLoader: loader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///mouse_events.swf");
+        for (let f = 0; f < 120; f++) {
+            const evs: ReplayInputEvent[] =
+                f === 15
+                    ? [{ kind: "mouse_move", x: 75, y: 80, playerId: 2 }]
+                    : [];
+            ctrl.stepFrame(evs, { render: f === 119 });
+        }
+
+        const save1 = await ctrl.saveStateDelta();
+        const hashAfterSave1 = ctrl.getStateHash();
+
+        ctrl.captureReplayCheckpoint();
+        const rpWithCp = await ctrl.exportReplay();
+        assert.strictEqual(
+            ctrl.getStateHash(),
+            hashAfterSave1,
+            "exportReplay() with checkpoints must not dirty WASM linear memory",
+        );
+
+        const save2 = await ctrl.saveStateDelta();
+        assert.strictEqual(
+            ctrl.getStateHash(),
+            hashAfterSave1,
+            "Repeated saveStateDelta() must not dirty WASM linear memory",
+        );
+        assert.strictEqual(
+            save2.byteLength,
+            save1.byteLength,
+            "Save state size must not bloat after exportReplay() with checkpoints",
+        );
+        assert.ok(
+            save2.byteLength < 512 * 1024,
+            `Expected compact save state (<512 KB), got ${save2.byteLength} bytes`,
+        );
+
+        // Verify Rust RFRP/RFSS decoders accept pure-JS encoded blobs bit-for-bit
+        const verifierBinding = await loader();
+        const rustReplay = JSON.parse(
+            verifierBinding.decode_replay_blob(rpWithCp),
+        ) as {
+            checkpoint_count: number;
+            metadata_json?: string | null;
+            stamped_events?: Array<{ player_id: number }>;
+            total_frames: number;
+        };
+        assert.strictEqual(rustReplay.total_frames, 120);
+        assert.strictEqual(rustReplay.checkpoint_count, 1);
+        assert.strictEqual(
+            rustReplay.metadata_json,
+            JSON.stringify({ tag: "zero-wasm-alloc" }),
+        );
+        assert.strictEqual(rustReplay.stamped_events?.[0]?.player_id, 2);
+
+        const rustSaveHeader = JSON.parse(
+            verifierBinding.decode_save_state_header(save2),
+        ) as {
+            frame_index: number;
+            has_canonical_recipe: boolean;
+            has_page_delta: boolean;
+            state_hash: string;
+        };
+        assert.strictEqual(rustSaveHeader.frame_index, 120);
+        assert.strictEqual(rustSaveHeader.has_canonical_recipe, true);
+        assert.strictEqual(rustSaveHeader.has_page_delta, true);
+        assert.strictEqual(rustSaveHeader.state_hash, hashAfterSave1);
+
+        ctrl.destroy();
+    });
 });

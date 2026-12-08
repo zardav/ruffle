@@ -333,6 +333,10 @@ impl DeterministicVm {
         &self.event_log
     }
 
+    pub fn sol_count(&self) -> usize {
+        self.storage_handle.sol_count()
+    }
+
     pub fn export_sols(&mut self) -> Vec<(String, Vec<u8>)> {
         {
             let mut lock = self.player.lock().unwrap();

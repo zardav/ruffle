@@ -3,7 +3,14 @@
  * Matches `det-vm/src/format.rs` bit-for-bit.
  */
 
-import type { ReplayInputEvent, SaveStateHeader } from "./types.js";
+import type {
+    ReplayCheckpointMeta,
+    ReplayHeader,
+    ReplayInputEvent,
+    ReplayInputEventBase,
+    SaveStateHeader,
+    StampedReplayEvent,
+} from "./types.js";
 
 export const PAGE_SIZE = 4096;
 
@@ -754,4 +761,593 @@ export function packCheckpointsBin(
         pos += cp.pageDeltaGz.byteLength;
     }
     return out;
+}
+
+class ByteWriter {
+    #buf: Uint8Array;
+    #view: DataView;
+    #pos: number = 0;
+
+    constructor(initialCapacity: number = 256) {
+        this.#buf = new Uint8Array(Math.max(64, initialCapacity));
+        this.#view = new DataView(this.#buf.buffer);
+    }
+
+    #ensure(extra: number): void {
+        const needed = this.#pos + extra;
+        if (needed <= this.#buf.byteLength) {
+            return;
+        }
+        let nextCap = this.#buf.byteLength * 2;
+        while (nextCap < needed) {
+            nextCap *= 2;
+        }
+        const next = new Uint8Array(nextCap);
+        next.set(this.#buf.subarray(0, this.#pos), 0);
+        this.#buf = next;
+        this.#view = new DataView(this.#buf.buffer);
+    }
+
+    writeU8(v: number): void {
+        this.#ensure(1);
+        this.#buf[this.#pos++] = v & 0xff;
+    }
+
+    writeU16LE(v: number): void {
+        this.#ensure(2);
+        this.#view.setUint16(this.#pos, v & 0xffff, true);
+        this.#pos += 2;
+    }
+
+    writeU32LE(v: number): void {
+        this.#ensure(4);
+        this.#view.setUint32(this.#pos, v >>> 0, true);
+        this.#pos += 4;
+    }
+
+    writeU64LE(v: bigint): void {
+        this.#ensure(8);
+        this.#view.setBigUint64(this.#pos, v & MASK64, true);
+        this.#pos += 8;
+    }
+
+    writeI64LE(v: bigint): void {
+        this.#ensure(8);
+        this.#view.setBigInt64(this.#pos, v, true);
+        this.#pos += 8;
+    }
+
+    writeF32LE(v: number): void {
+        this.#ensure(4);
+        this.#view.setFloat32(this.#pos, v, true);
+        this.#pos += 4;
+    }
+
+    writeF64LE(v: number): void {
+        this.#ensure(8);
+        this.#view.setFloat64(this.#pos, v, true);
+        this.#pos += 8;
+    }
+
+    writeRaw(bytes: Uint8Array): void {
+        this.#ensure(bytes.byteLength);
+        this.#buf.set(bytes, this.#pos);
+        this.#pos += bytes.byteLength;
+    }
+
+    writeVarUint(val: number): void {
+        let v = Math.max(0, Math.floor(val));
+        for (;;) {
+            let byte = v & 0x7f;
+            v = Math.floor(v / 128);
+            if (v !== 0) {
+                byte |= 0x80;
+            }
+            this.writeU8(byte);
+            if (v === 0) {
+                break;
+            }
+        }
+    }
+
+    writeBytes(bytes: Uint8Array): void {
+        this.writeVarUint(bytes.byteLength);
+        this.writeRaw(bytes);
+    }
+
+    writeStr(s: string): void {
+        this.writeBytes(textEncoder.encode(s));
+    }
+
+    writeInputEvent(ev: ReplayInputEventBase): void {
+        switch (ev.kind) {
+            case "mouse_move":
+                this.writeU8(0);
+                this.writeF32LE(ev.x);
+                this.writeF32LE(ev.y);
+                break;
+            case "mouse_down":
+                this.writeU8(1);
+                this.writeF32LE(ev.x);
+                this.writeF32LE(ev.y);
+                this.writeU8(ev.button);
+                break;
+            case "mouse_up":
+                this.writeU8(2);
+                this.writeF32LE(ev.x);
+                this.writeF32LE(ev.y);
+                this.writeU8(ev.button);
+                break;
+            case "mouse_leave":
+                this.writeU8(3);
+                break;
+            case "mouse_wheel":
+                this.writeU8(4);
+                this.writeF32LE(ev.delta_lines);
+                break;
+            case "key_down":
+                this.writeU8(5);
+                this.writeStr(ev.code);
+                this.writeStr(ev.key);
+                this.writeU8(ev.location);
+                break;
+            case "key_up":
+                this.writeU8(6);
+                this.writeStr(ev.code);
+                this.writeStr(ev.key);
+                this.writeU8(ev.location);
+                break;
+            case "text_input":
+                this.writeU8(7);
+                this.writeVarUint(ev.codepoint >>> 0);
+                break;
+            case "focus_gained":
+                this.writeU8(8);
+                break;
+            case "focus_lost":
+                this.writeU8(9);
+                break;
+        }
+    }
+
+    finish(): Uint8Array {
+        return this.#buf.subarray(0, this.#pos);
+    }
+}
+
+function hexToBytes32(hex: string): Uint8Array {
+    if (hex.length !== 64) {
+        throw new Error(`Expected 64-char hex SHA-256, got length ${hex.length}`);
+    }
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+        out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+    let hex = "";
+    for (let i = 0; i < bytes.byteLength; i++) {
+        hex += bytes[i]!.toString(16).padStart(2, "0");
+    }
+    return hex;
+}
+
+export interface EncodeReplayEnvelopeOptions {
+    wasmBuildId: string;
+    ruffleCommit: string;
+    swfSha256Hex: string;
+    seed: bigint;
+    startEpochMs: number;
+    fixedFps: number;
+    totalFrames: number;
+    initialSols: Array<[string, number[]]>;
+    checkpoints: PackedCheckpointInput[];
+    events: StampedReplayEvent[];
+    assetManifestSha256Hex?: string;
+    metadataJson?: string;
+}
+
+/**
+ * Pure-JS `RFRP` v1 replay encoder matching Rust `ReplayEnvelope::encode` bit-for-bit.
+ * Allocates ZERO bytes inside WASM linear memory so exporting a replay (even with
+ * checkpoints) never dirties WASM heap pages or alters `getStateHash()`.
+ */
+export async function encodeReplayEnvelope(
+    opts: EncodeReplayEnvelopeOptions,
+): Promise<Uint8Array> {
+    const w = new ByteWriter(512);
+    w.writeStr(opts.wasmBuildId);
+    w.writeStr(opts.ruffleCommit);
+    w.writeRaw(hexToBytes32(opts.swfSha256Hex));
+    w.writeU64LE(opts.seed);
+    w.writeI64LE(BigInt(Math.trunc(opts.startEpochMs)));
+    w.writeF64LE(opts.fixedFps);
+    w.writeU32LE(opts.totalFrames);
+
+    w.writeVarUint(opts.initialSols.length);
+    for (const [name, data] of opts.initialSols) {
+        w.writeStr(name);
+        w.writeBytes(Uint8Array.from(data));
+    }
+
+    w.writeVarUint(opts.checkpoints.length);
+    for (const cp of opts.checkpoints) {
+        w.writeVarUint(cp.frameIndex);
+        w.writeU64LE(cp.stateHash);
+        w.writeBytes(cp.pageDeltaGz);
+    }
+
+    w.writeVarUint(opts.events.length);
+    let lastFrame = 0;
+    let hasNonZeroPlayer = false;
+    for (const stamped of opts.events) {
+        const delta = Math.max(0, stamped.frame - lastFrame);
+        lastFrame = stamped.frame;
+        w.writeVarUint(delta);
+        w.writeInputEvent(stamped.event);
+        if ((stamped.player_id & 0xff) !== 0) {
+            hasNonZeroPlayer = true;
+        }
+    }
+
+    const tlvs: Array<[number, Uint8Array]> = [];
+    if (opts.assetManifestSha256Hex && opts.assetManifestSha256Hex.length === 64) {
+        tlvs.push([0x0001, hexToBytes32(opts.assetManifestSha256Hex)]);
+    }
+    if (opts.metadataJson && opts.metadataJson.length > 0) {
+        tlvs.push([0x0002, textEncoder.encode(opts.metadataJson)]);
+    }
+    if (hasNonZeroPlayer) {
+        const pids = new Uint8Array(opts.events.length);
+        for (let i = 0; i < opts.events.length; i++) {
+            pids[i] = opts.events[i]!.player_id & 0xff;
+        }
+        tlvs.push([0x0003, pids]);
+    }
+    if (tlvs.length > 0) {
+        w.writeVarUint(tlvs.length);
+        for (const [tag, val] of tlvs) {
+            w.writeU16LE(tag);
+            w.writeBytes(val);
+        }
+    }
+
+    const compressed = await gzipCompress(w.finish());
+    const out = new Uint8Array(6 + compressed.byteLength);
+    out[0] = 0x52; // R
+    out[1] = 0x46; // F
+    out[2] = 0x52; // R
+    out[3] = 0x50; // P
+    out[4] = 1; // version 1 LE
+    out[5] = 0;
+    out.set(compressed, 6);
+    return out;
+}
+
+export interface ParsedReplayEnvelope {
+    header: ReplayHeader;
+    checkpointDeltasGz: Uint8Array[];
+}
+
+/**
+ * Pure-JS `RFRP` v1 replay parser matching Rust `ReplayEnvelope::decode` bit-for-bit.
+ * Allocates ZERO bytes inside WASM linear memory during replay/checkpoint/save-state loading.
+ */
+export async function parseReplayEnvelope(
+    bytes: Uint8Array,
+): Promise<ParsedReplayEnvelope> {
+    if (bytes.byteLength < 6) {
+        throw new Error("Replay blob too short");
+    }
+    if (
+        bytes[0] !== 0x52 ||
+        bytes[1] !== 0x46 ||
+        bytes[2] !== 0x52 ||
+        bytes[3] !== 0x50
+    ) {
+        throw new Error("Invalid replay magic (expected RFRP)");
+    }
+    const headerView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const formatVersion = headerView.getUint16(4, true);
+    if (formatVersion !== 1) {
+        throw new Error(`Unsupported replay format version: ${formatVersion}`);
+    }
+    const payload = await gzipDecompress(bytes.subarray(6));
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const decoder = new TextDecoder();
+    let pos = 0;
+
+    const readU8 = (): number => {
+        if (pos >= payload.byteLength) {
+            throw new Error("Unexpected EOF reading u8");
+        }
+        return payload[pos++]!;
+    };
+    const readU16 = (): number => {
+        if (pos + 2 > payload.byteLength) {
+            throw new Error("Unexpected EOF reading u16");
+        }
+        const v = view.getUint16(pos, true);
+        pos += 2;
+        return v;
+    };
+    const readU32 = (): number => {
+        if (pos + 4 > payload.byteLength) {
+            throw new Error("Unexpected EOF reading u32");
+        }
+        const v = view.getUint32(pos, true);
+        pos += 4;
+        return v;
+    };
+    const readU64 = (): bigint => {
+        if (pos + 8 > payload.byteLength) {
+            throw new Error("Unexpected EOF reading u64");
+        }
+        const v = view.getBigUint64(pos, true);
+        pos += 8;
+        return v;
+    };
+    const readI64 = (): bigint => {
+        if (pos + 8 > payload.byteLength) {
+            throw new Error("Unexpected EOF reading i64");
+        }
+        const v = view.getBigInt64(pos, true);
+        pos += 8;
+        return v;
+    };
+    const readF32 = (): number => {
+        if (pos + 4 > payload.byteLength) {
+            throw new Error("Unexpected EOF reading f32");
+        }
+        const v = view.getFloat32(pos, true);
+        pos += 4;
+        return v;
+    };
+    const readF64 = (): number => {
+        if (pos + 8 > payload.byteLength) {
+            throw new Error("Unexpected EOF reading f64");
+        }
+        const v = view.getFloat64(pos, true);
+        pos += 8;
+        return v;
+    };
+    const readVarUint = (): number => {
+        let result = 0;
+        let shift = 0;
+        for (;;) {
+            const b = readU8();
+            result += (b & 0x7f) * 2 ** shift;
+            if ((b & 0x80) === 0) {
+                return result;
+            }
+            shift += 7;
+            if (shift > 49) {
+                throw new Error("Varuint overflow");
+            }
+        }
+    };
+    const readBytes = (): Uint8Array => {
+        const len = readVarUint();
+        if (pos + len > payload.byteLength) {
+            throw new Error("Unexpected EOF reading byte slice");
+        }
+        const slice = payload.subarray(pos, pos + len);
+        pos += len;
+        return slice;
+    };
+    const readStr = (): string => decoder.decode(readBytes());
+
+    const wasmBuildId = readStr();
+    const ruffleCommit = readStr();
+    if (pos + 32 > payload.byteLength) {
+        throw new Error("Unexpected EOF reading swf_sha256");
+    }
+    const swfSha256 = bytesToHex(payload.subarray(pos, pos + 32));
+    pos += 32;
+    const seed = readU64();
+    const startEpochMs = Number(readI64());
+    const fixedFps = readF64();
+    const totalFrames = readU32();
+
+    const solCount = readVarUint();
+    const initialSols: Array<[string, number[]]> = [];
+    for (let i = 0; i < solCount; i++) {
+        const name = readStr();
+        const data = readBytes();
+        initialSols.push([name, Array.from(data)]);
+    }
+
+    const cpCount = readVarUint();
+    const checkpoints: ReplayCheckpointMeta[] = [];
+    const checkpointDeltasGz: Uint8Array[] = [];
+    for (let i = 0; i < cpCount; i++) {
+        const frameIndex = readVarUint();
+        const stateHash = readU64();
+        const deltaGz = new Uint8Array(readBytes());
+        checkpoints.push({
+            frame_index: frameIndex,
+            state_hash: formatHex64(stateHash),
+            byte_len: deltaGz.byteLength,
+        });
+        checkpointDeltasGz.push(deltaGz);
+    }
+
+    const evCount = readVarUint();
+    const stampedEvents: StampedReplayEvent[] = [];
+    let curFrame = 0;
+    for (let i = 0; i < evCount; i++) {
+        curFrame += readVarUint();
+        const kind = readU8();
+        let ev: ReplayInputEventBase;
+        switch (kind) {
+            case 0:
+                ev = { kind: "mouse_move", x: readF32(), y: readF32() };
+                break;
+            case 1:
+                ev = { kind: "mouse_down", x: readF32(), y: readF32(), button: readU8() };
+                break;
+            case 2:
+                ev = { kind: "mouse_up", x: readF32(), y: readF32(), button: readU8() };
+                break;
+            case 3:
+                ev = { kind: "mouse_leave" };
+                break;
+            case 4:
+                ev = { kind: "mouse_wheel", delta_lines: readF32() };
+                break;
+            case 5:
+                ev = { kind: "key_down", code: readStr(), key: readStr(), location: readU8() };
+                break;
+            case 6:
+                ev = { kind: "key_up", code: readStr(), key: readStr(), location: readU8() };
+                break;
+            case 7:
+                ev = { kind: "text_input", codepoint: readVarUint() };
+                break;
+            case 8:
+                ev = { kind: "focus_gained" };
+                break;
+            case 9:
+                ev = { kind: "focus_lost" };
+                break;
+            default:
+                throw new Error(`Unknown replay input event kind: ${kind}`);
+        }
+        stampedEvents.push({ frame: curFrame, player_id: 0, event: ev });
+    }
+
+    let assetManifestSha256: string | null = null;
+    let metadataJson: string | null = null;
+    if (pos < payload.byteLength) {
+        const tlvCount = readVarUint();
+        for (let i = 0; i < tlvCount; i++) {
+            const tag = readU16();
+            const val = readBytes();
+            if (tag === 0x0001 && val.byteLength === 32) {
+                assetManifestSha256 = bytesToHex(val);
+            } else if (tag === 0x0002) {
+                metadataJson = decoder.decode(val);
+            } else if (tag === 0x0003 && val.byteLength === stampedEvents.length) {
+                for (let j = 0; j < stampedEvents.length; j++) {
+                    stampedEvents[j]!.player_id = val[j]!;
+                }
+            }
+        }
+    }
+
+    const byFrame = new Map<number, ReplayInputEvent[]>();
+    for (const se of stampedEvents) {
+        const list = byFrame.get(se.frame) ?? [];
+        list.push(
+            se.player_id !== 0
+                ? { ...se.event, playerId: se.player_id }
+                : { ...se.event },
+        );
+        byFrame.set(se.frame, list);
+    }
+    const eventsByFrame = Array.from(byFrame.entries()).sort((a, b) => a[0] - b[0]);
+
+    return {
+        header: {
+            format_version: formatVersion,
+            wasm_build_id: wasmBuildId,
+            ruffle_commit: ruffleCommit,
+            swf_sha256: swfSha256,
+            asset_manifest_sha256: assetManifestSha256,
+            metadata_json: metadataJson,
+            seed_lo: Number(seed & 0xffff_ffffn),
+            seed_hi: Number((seed >> 32n) & 0xffff_ffffn),
+            start_epoch_ms: startEpochMs,
+            fixed_fps: fixedFps,
+            total_frames: totalFrames,
+            event_count: stampedEvents.length,
+            checkpoint_count: checkpoints.length,
+            checkpoints,
+            events_by_frame: eventsByFrame,
+            stamped_events: stampedEvents,
+            initial_sols: initialSols,
+        },
+        checkpointDeltasGz,
+    };
+}
+
+export interface EncodeSaveStateEnvelopeOptions {
+    wasmBuildId: string;
+    ruffleCommit: string;
+    swfSha256Hex: string;
+    frameIndex: number;
+    seed: bigint;
+    startEpochMs: number;
+    fixedFps: number;
+    rawMemLen: number;
+    stateHash: bigint;
+    canonicalRecipe: Uint8Array;
+    pageDeltaGz: Uint8Array | null;
+    sols: Array<[string, number[]]>;
+    assetManifestSha256Hex?: string;
+}
+
+/**
+ * Pure-JS `RFSS` v1 save-state encoder matching Rust `SaveStateEnvelope::encode` bit-for-bit.
+ * Allocates ZERO bytes inside WASM linear memory so repeated `saveStateDelta()` calls
+ * never pollute WASM heap pages or alter `getStateHash()`.
+ */
+export async function encodeSaveStateEnvelope(
+    opts: EncodeSaveStateEnvelopeOptions,
+): Promise<Uint8Array> {
+    const w = new ByteWriter(
+        256 + opts.canonicalRecipe.byteLength + (opts.pageDeltaGz?.byteLength ?? 0),
+    );
+    w.writeU8(0x52); // R
+    w.writeU8(0x46); // F
+    w.writeU8(0x53); // S
+    w.writeU8(0x53); // S
+    w.writeU16LE(1); // version 1
+    w.writeStr(opts.wasmBuildId);
+    w.writeStr(opts.ruffleCommit);
+    w.writeRaw(hexToBytes32(opts.swfSha256Hex));
+    w.writeU32LE(opts.frameIndex);
+    w.writeU64LE(opts.seed);
+    w.writeI64LE(BigInt(Math.trunc(opts.startEpochMs)));
+    w.writeF64LE(opts.fixedFps);
+    w.writeU32LE(opts.rawMemLen);
+    w.writeU64LE(opts.stateHash);
+
+    let flags = 0;
+    if (opts.canonicalRecipe.byteLength > 0) {
+        flags |= 1 << 0;
+    }
+    if (opts.pageDeltaGz !== null) {
+        flags |= 1 << 1;
+    }
+    if (opts.sols.length > 0) {
+        flags |= 1 << 2;
+    }
+    w.writeU8(flags);
+
+    if ((flags & 1) !== 0) {
+        w.writeBytes(opts.canonicalRecipe);
+    }
+    if (opts.pageDeltaGz !== null) {
+        w.writeBytes(opts.pageDeltaGz);
+    }
+    if ((flags & 4) !== 0) {
+        const sw = new ByteWriter(128);
+        sw.writeVarUint(opts.sols.length);
+        for (const [name, data] of opts.sols) {
+            sw.writeStr(name);
+            sw.writeBytes(Uint8Array.from(data));
+        }
+        const solGz = await gzipCompress(sw.finish());
+        w.writeBytes(solGz);
+    }
+    if (opts.assetManifestSha256Hex && opts.assetManifestSha256Hex.length === 64) {
+        w.writeVarUint(1);
+        w.writeU16LE(0x0001);
+        w.writeBytes(hexToBytes32(opts.assetManifestSha256Hex));
+    }
+
+    return new Uint8Array(w.finish());
 }

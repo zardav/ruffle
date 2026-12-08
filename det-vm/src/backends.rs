@@ -2163,6 +2163,10 @@ pub struct TrackedStorageHandle {
 }
 
 impl TrackedStorageHandle {
+    pub fn sol_count(&self) -> usize {
+        self.map.lock().unwrap().len()
+    }
+
     pub fn export_sols(&self) -> Vec<(String, Vec<u8>)> {
         self.map
             .lock()
