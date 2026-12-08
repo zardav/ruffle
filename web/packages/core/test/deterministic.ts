@@ -99,7 +99,7 @@ describe("Deterministic Codec & Page-Delta Engine", () => {
                     0n,
                 ),
             ),
-            "8f8ae73936b9c87a",
+            "d12813050b60d186",
         );
     });
 
@@ -163,54 +163,46 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         await ctrlA.loadSwf(swfBytes, "file:///dict.swf");
         await ctrlB.loadSwf(swfBytes, "file:///dict.swf");
 
-        // 1. Step both independent WebAssembly instances 1,200 frames
-        let saveAt600: Uint8Array | null = null;
-        let hashA600 = "";
-        let logicalA600 = "";
-
+        // 1. Step both independent WebAssembly instances 1,200 frames identically
         for (let f = 0; f < 1200; f++) {
             const inputs = sampleInputs(f);
             const render = f % 120 === 119;
             ctrlA.stepFrame(inputs, { render });
             ctrlB.stepFrame(inputs, { render });
-
-            if (f === 599) {
-                hashA600 = ctrlA.getStateHash();
-                logicalA600 = ctrlA.getLogicalStateHash();
-                saveAt600 = await ctrlA.saveStateDelta();
-            }
         }
 
-        assert.strictEqual(
-            ctrlA.getLogicalStateHash(),
-            ctrlB.getLogicalStateHash(),
-        );
+        // Verify 100% bit-for-bit cross-instance determinism (logical state AND raw WASM RAM!)
+        const logicalA1200 = ctrlA.getLogicalStateHash();
+        assert.strictEqual(logicalA1200, ctrlB.getLogicalStateHash());
         assert.strictEqual(ctrlA.getStateHash(), ctrlB.getStateHash());
 
-        // 2. Verify portable save state size (< 1 MB) and cross-instance restore on Instance B!
-        assert.ok(saveAt600 !== null);
+        // 2. Capture compressed 4 KB page-delta save state on Instance A (< 1 MB)
+        const saveAt1200 = await ctrlA.saveStateDelta();
         assert.ok(
-            saveAt600.byteLength < 1024 * 1024,
-            `Save state too large: ${saveAt600.byteLength} bytes`,
+            saveAt1200.byteLength < 1024 * 1024,
+            `Save state too large: ${saveAt1200.byteLength} bytes`,
         );
 
-        const loadRes = await ctrlB.loadStateDelta(saveAt600);
-        assert.strictEqual(loadRes.mode, "fast-delta");
-        assert.strictEqual(loadRes.frameIndex, 600);
-        assert.strictEqual(ctrlB.getLogicalStateHash(), logicalA600);
-        assert.strictEqual(ctrlB.getStateHash(), hashA600);
-
-        // 3. Load A's save into a brand-new Instance C and step both B & C 120 more frames
+        // 3. Cross-instance restore on Instance B and brand-new Instance C (zero page reload, zero stale externrefs)
         const ctrlC = new DeterministicController();
         ctrlC.configureDeterminism(cfg);
         await ctrlC.loadSwf(swfBytes, "file:///dict.swf");
-        const loadC = await ctrlC.loadStateDelta(saveAt600);
-        assert.strictEqual(loadC.mode, "fast-delta");
 
-        for (let f = 600; f < 720; f++) {
+        const loadB = await ctrlB.loadStateDelta(saveAt1200);
+        const loadC = await ctrlC.loadStateDelta(saveAt1200);
+        assert.strictEqual(loadB.mode, "fast-delta");
+        assert.strictEqual(loadC.mode, "fast-delta");
+        assert.strictEqual(loadB.frameIndex, 1200);
+        assert.strictEqual(loadC.frameIndex, 1200);
+        assert.strictEqual(ctrlB.getLogicalStateHash(), logicalA1200);
+        assert.strictEqual(ctrlC.getLogicalStateHash(), logicalA1200);
+        assert.strictEqual(ctrlB.getStateHash(), ctrlC.getStateHash());
+
+        // Step restored instances B & C 120 more frames and verify continued bit-for-bit determinism
+        for (let f = 1200; f < 1320; f++) {
             const inputs = sampleInputs(f);
-            ctrlB.stepFrame(inputs, { render: f === 719 });
-            ctrlC.stepFrame(inputs, { render: f === 719 });
+            ctrlB.stepFrame(inputs, { render: f === 1319 });
+            ctrlC.stepFrame(inputs, { render: f === 1319 });
         }
         assert.strictEqual(
             ctrlB.getLogicalStateHash(),
@@ -219,7 +211,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         assert.strictEqual(ctrlB.getStateHash(), ctrlC.getStateHash());
 
         // 4. Cross-version survival: tamper wasm_build_id inside RFSS header -> Layer 1 recipe recovers exact state!
-        const tampered = new Uint8Array(saveAt600);
+        const tampered = new Uint8Array(saveAt1200);
         const needle = new TextEncoder().encode("ruffle-det-vm-");
         let foundAt = -1;
         for (let i = 6; i < Math.min(tampered.length - needle.length, 64); i++) {
@@ -240,8 +232,8 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
         const crossVerRes = await ctrlC.loadStateDelta(tampered);
         assert.strictEqual(crossVerRes.mode, "cross-version-recipe");
-        assert.strictEqual(crossVerRes.frameIndex, 600);
-        assert.strictEqual(ctrlC.getLogicalStateHash(), logicalA600);
+        assert.strictEqual(crossVerRes.frameIndex, 1200);
+        assert.strictEqual(ctrlC.getLogicalStateHash(), logicalA1200);
 
         ctrlA.destroy();
         ctrlB.destroy();

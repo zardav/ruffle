@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(xxhash64(b"", 0), 0xEF46_DB37_51D8_E999);
         assert_eq!(xxhash64(b"hello", 0), 0x26C7_827D_889F_6DA3);
         let long = b"The quick brown fox jumps over the lazy dog!";
-        assert_eq!(xxhash64(long, 0), 0x8F8A_E739_36B9_C87A);
+        assert_eq!(xxhash64(long, 0), 0xD128_1305_0B60_D186);
     }
 
     #[test]

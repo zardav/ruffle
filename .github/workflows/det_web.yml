@@ -36,7 +36,7 @@ jobs:
 
       - name: Run sample of upstream Ruffle SWF regression tests
         run: |
-          cargo test -p tests --test regression_tests -- \
+          cargo test -p tests --test tests -- \
             avm1/array_sort_random \
             avm1/date \
             avm1/mouse_events \
