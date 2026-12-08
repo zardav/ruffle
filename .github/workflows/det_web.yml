@@ -146,6 +146,7 @@ jobs:
           npm --prefix /tmp/pw-runner install --no-save playwright-core@1.65.2
       - name: Run cross-browser & cross-session Playwright E2E suite
         env:
+          HOME: /root
           PLAYWRIGHT_MODULE: /tmp/pw-runner/node_modules/playwright-core
         run: |
           node web/packages/selfhosted/test/cross-browser-determinism.mjs \
