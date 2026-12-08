@@ -143,6 +143,7 @@ jobs:
           path: downloaded-selfhosted-dist
       - name: Install Playwright & browsers (Chromium, Firefox, WebKit)
         run: |
+          sudo sed -i -E 's|https?://[a-z0-9.-]*ec2\.archive\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
           mkdir -p /tmp/pw-runner
           npm --prefix /tmp/pw-runner install --no-save playwright-core
           /tmp/pw-runner/node_modules/.bin/playwright-core install --with-deps chromium firefox webkit
