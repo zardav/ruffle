@@ -248,6 +248,12 @@ impl WasmDeterministicVm {
         self.inner.asset_manifest_sha256_hex()
     }
 
+    /// Zero-allocation 64-bit logical state digest (does not allocate in WASM
+    /// linear memory, so observing it never perturbs raw `getStateHash()` parity).
+    pub fn logical_state_hash_u64(&self) -> u64 {
+        self.inner.logical_state_hash()
+    }
+
     pub fn logical_state_hash_hex(&self) -> String {
         self.inner.logical_state_hash_hex()
     }

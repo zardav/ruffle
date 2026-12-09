@@ -139,6 +139,7 @@ export interface WasmDetVmInstance {
     frame_index(): number;
     swf_sha256_hex(): string;
     asset_manifest_sha256_hex?(): string;
+    logical_state_hash_u64?(): bigint;
     logical_state_hash_hex(): string;
     wasm_build_id(): string;
     step_frame_empty?(render: boolean): Uint8Array;

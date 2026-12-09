@@ -607,6 +607,14 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const save1 = await ctrl.saveStateDelta();
         const hashAfterSave1 = ctrl.getStateHash();
 
+        const logicalHex = ctrl.getLogicalStateHash();
+        assert.strictEqual(logicalHex.length, 16);
+        assert.strictEqual(
+            ctrl.getStateHash(),
+            hashAfterSave1,
+            "getLogicalStateHash() must not allocate in or dirty WASM linear memory",
+        );
+
         ctrl.captureReplayCheckpoint();
         const rpWithCp = await ctrl.exportReplay();
         assert.strictEqual(

@@ -277,23 +277,18 @@ impl DeterministicVm {
 
         let render_digest = self.render_handle.last_render_digest();
         let audio_digest = self.audio_handle.last_audio_digest();
-        let sols = self.storage_handle.export_sols();
+        let (sol_count, sols_digest) = self.storage_handle.hash_sols(self.config.seed);
 
-        let mut buf = Vec::with_capacity(96);
-        buf.extend_from_slice(&self.frame_index.to_le_bytes());
-        buf.extend_from_slice(&elapsed_ms.to_bits().to_le_bytes());
-        buf.extend_from_slice(&epoch_ms.to_le_bytes());
-        buf.extend_from_slice(&rng_u.to_le_bytes());
-        buf.extend_from_slice(&rng_crypto.to_le_bytes());
-        buf.extend_from_slice(&render_digest.to_le_bytes());
-        buf.extend_from_slice(&audio_digest.to_le_bytes());
-        buf.extend_from_slice(&(sols.len() as u32).to_le_bytes());
-        for (k, v) in &sols {
-            buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
-            buf.extend_from_slice(k.as_bytes());
-            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            buf.extend_from_slice(v);
-        }
+        let mut buf = [0u8; 64];
+        buf[0..4].copy_from_slice(&self.frame_index.to_le_bytes());
+        buf[4..8].copy_from_slice(&sol_count.to_le_bytes());
+        buf[8..16].copy_from_slice(&elapsed_ms.to_bits().to_le_bytes());
+        buf[16..24].copy_from_slice(&epoch_ms.to_le_bytes());
+        buf[24..32].copy_from_slice(&rng_u.to_le_bytes());
+        buf[32..40].copy_from_slice(&rng_crypto.to_le_bytes());
+        buf[40..48].copy_from_slice(&render_digest.to_le_bytes());
+        buf[48..56].copy_from_slice(&audio_digest.to_le_bytes());
+        buf[56..64].copy_from_slice(&sols_digest.to_le_bytes());
         xxhash64(&buf, self.config.seed ^ 0x5246_4C53)
     }
 

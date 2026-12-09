@@ -2278,6 +2278,22 @@ impl TrackedStorageHandle {
         self.map.lock().unwrap().len()
     }
 
+    /// Zero-allocation deterministic digest over all stored `.sol` entries in sorted key order.
+    pub fn hash_sols(&self, seed: u64) -> (u32, u64) {
+        let map = self.map.lock().unwrap();
+        let count = map.len() as u32;
+        let mut h = seed ^ 0x5246_534F;
+        for (k, v) in map.iter() {
+            let mut lens = [0u8; 8];
+            lens[0..4].copy_from_slice(&(k.len() as u32).to_le_bytes());
+            lens[4..8].copy_from_slice(&(v.len() as u32).to_le_bytes());
+            h = xxhash64(&lens, h);
+            h = xxhash64(k.as_bytes(), h);
+            h = xxhash64(v, h);
+        }
+        (count, h)
+    }
+
     pub fn export_sols(&self) -> Vec<(String, Vec<u8>)> {
         self.map
             .lock()

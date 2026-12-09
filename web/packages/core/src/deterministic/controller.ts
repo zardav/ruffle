@@ -834,7 +834,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     getStateHash(): string {
         const { binding } = this.#requireReady();
         if (!this.#baselineT0) {
-            return this.#vm?.logical_state_hash_hex() ?? "0000000000000000";
+            return this.#vm ? this.getLogicalStateHash() : "0000000000000000";
         }
         const memView = new Uint8Array(binding.memory.buffer);
         return formatHex64(hashDirtyPages(this.#baselineT0, memView));
@@ -842,9 +842,15 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
     /**
      * Deterministic cross-build logical state hash (RNG + virtual clock + render/audio/sols).
+     * Uses zero-allocation `logical_state_hash_u64()` when available so observing it never
+     * mutates WASM linear memory or perturbs `getStateHash()`.
      */
     getLogicalStateHash(): string {
-        return this.#requireReady().vm.logical_state_hash_hex();
+        const { vm } = this.#requireReady();
+        if (typeof vm.logical_state_hash_u64 === "function") {
+            return formatHex64(vm.logical_state_hash_u64());
+        }
+        return vm.logical_state_hash_hex();
     }
 
     get frameIndex(): number {
