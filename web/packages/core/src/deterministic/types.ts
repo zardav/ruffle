@@ -73,7 +73,7 @@ export interface RollbackOptions {
      * Defaults to false for fastest headless rollback (which still preserves
      * 100% bit-for-bit `getLogicalStateHash()` parity).
      */
-    renderIntermediate?: boolean;
+    renderIntermediate?: boolean | undefined;
 }
 
 export interface SaveStateHeader {
@@ -223,7 +223,7 @@ export interface DetVmWasmBinding {
     extract_save_state_recipe(bytes: Uint8Array): Uint8Array;
     default_wasm_build_id(): string;
     /** Content-hashed build ID derived from the loaded `.wasm` binary bytes. */
-    wasmBuildId?: string;
+    wasmBuildId?: string | undefined;
 }
 
 /**

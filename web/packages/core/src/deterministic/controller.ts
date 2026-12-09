@@ -52,7 +52,7 @@ interface DetVmJsModule {
             | { module_or_path: WebAssembly.Module },
     ) => Promise<{ memory: WebAssembly.Memory }>;
     __ruffle_det_reset_instance?: () => void;
-    __ruffle_det_wasm_build_id?: string;
+    __ruffle_det_wasm_build_id?: string | undefined;
     WasmDeterministicVm: DetVmWasmBinding["WasmDeterministicVm"];
     decode_replay_blob: DetVmWasmBinding["decode_replay_blob"];
     extract_replay_checkpoint_delta?: DetVmWasmBinding["extract_replay_checkpoint_delta"];
@@ -79,7 +79,7 @@ const detVmJsModulePool = new Map<string, DetVmJsModule[]>();
  */
 interface CompiledWasmEntry {
     module: WebAssembly.Module;
-    wasmBuildId?: string;
+    wasmBuildId?: string | undefined;
 }
 
 const compiledWasmModuleCache = new Map<string, Promise<CompiledWasmEntry>>();

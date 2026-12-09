@@ -2071,7 +2071,7 @@ impl RenderBackend for ProxyRenderBackend {
                     let pg = ((u16::from(entry.clear.g) * a + 127) / 255) as u8;
                     let pb = ((u16::from(entry.clear.b) * a + 127) / 255) as u8;
                     let px = [pr, pg, pb, entry.clear.a];
-                    for chunk in dst_rgba.chunks_exact_mut(4) {
+                    for chunk in dst_rgba.as_chunks_mut::<4>().0 {
                         chunk.copy_from_slice(&px);
                     }
                 }
@@ -2912,7 +2912,7 @@ mod tests {
                 id: 1,
                 width: 2,
                 height: 2,
-                rgba: vec![128, 0, 0, 128].repeat(4),
+                rgba: [128, 0, 0, 128].repeat(4),
             },
         );
         let mut shapes = BTreeMap::new();

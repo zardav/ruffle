@@ -1411,7 +1411,7 @@ export interface EncodeSaveStateEnvelopeOptions {
     pageDeltaGz: Uint8Array | null;
     sols: Array<[string, number[]]>;
     assetManifestSha256Hex?: string;
-    baselineT0Hash?: bigint;
+    baselineT0Hash?: bigint | undefined;
 }
 
 /**

@@ -375,8 +375,6 @@ fn rollback_and_resimulate_matches_clean_reference_run() {
         "file:///rb2.swf".into(),
         cfg,
         vec![],
-        DEFAULT_WASM_BUILD_ID.into(),
-        "test".into(),
     )
     .unwrap();
     let mut reference2 = DeterministicVm::new(
