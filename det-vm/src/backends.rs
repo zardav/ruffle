@@ -2053,8 +2053,10 @@ impl RenderBackend for ProxyRenderBackend {
     ) {
         let has_cache_entries = !cache_entries.is_empty();
         if has_cache_entries {
+            // Borrow `&cache_entries` while holding `st` so dropping `BitmapHandle` / `ShapeHandle`
+            // inside `cache_entries` happens AFTER releasing `self.state` (avoiding re-entrant deadlock).
             let mut st = self.state.lock().unwrap();
-            for entry in cache_entries {
+            for entry in &cache_entries {
                 let Some(id) = extract_bitmap_id(&entry.handle) else {
                     continue;
                 };
@@ -2855,7 +2857,7 @@ mod tests {
             Color::WHITE,
             CommandList::new(),
             vec![BitmapCacheEntry {
-                handle: cache_bmp,
+                handle: cache_bmp.clone(),
                 commands: cache_cmds,
                 clear: Color::from_rgba(0),
                 filters: Vec::new(),
@@ -2869,15 +2871,33 @@ mod tests {
             "cache-only render_no_draw pass must preserve last_render_digest"
         );
 
-        let st = backend.state.lock().unwrap();
-        assert!(
-            st.dirty_bitmaps.contains(&cache_id),
-            "cache bitmap must be marked dirty after submit_frame"
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                st.dirty_bitmaps.contains(&cache_id),
+                "cache bitmap must be marked dirty after submit_frame"
+            );
+            let stored = st.bitmaps.get(&cache_id).unwrap();
+            // Pixel (2, 2) should be opaque green (r=0, g=255, b=0, a=255)
+            let off = (2 * 8 + 2) * 4;
+            assert_eq!(&stored.rgba[off..off + 4], &[0, 255, 0, 255]);
+        }
+
+        // Also ensure moving the sole remaining handle into `cache_entries` does not deadlock on Drop
+        let transient_bmp = backend
+            .create_empty_texture(NonZeroU32::new(4).unwrap(), NonZeroU32::new(4).unwrap())
+            .unwrap();
+        backend.submit_frame(
+            Color::WHITE,
+            CommandList::new(),
+            vec![BitmapCacheEntry {
+                handle: transient_bmp,
+                commands: CommandList::new(),
+                clear: Color::from_rgba(0),
+                filters: Vec::new(),
+            }],
         );
-        let stored = st.bitmaps.get(&cache_id).unwrap();
-        // Pixel (2, 2) should be opaque green (r=0, g=255, b=0, a=255)
-        let off = (2 * 8 + 2) * 4;
-        assert_eq!(&stored.rgba[off..off + 4], &[0, 255, 0, 255]);
+        assert_eq!(handle.last_render_digest(), real_digest);
     }
 
     #[test]

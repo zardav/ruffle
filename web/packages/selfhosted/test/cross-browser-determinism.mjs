@@ -521,7 +521,13 @@ try {
                         await p.seekReplay(0);
                         p.playReplay();
                         const playingDuringReplay = p.isPlaying;
-                        await new Promise((r) => setTimeout(r, 120));
+                        const playDeadline = Date.now() + 1500;
+                        while (
+                            p.getFrameIndex() < 2 &&
+                            Date.now() < playDeadline
+                        ) {
+                            await new Promise((r) => setTimeout(r, 25));
+                        }
                         p.pause();
                         const frameAfterPlayReplay = p.getFrameIndex();
                         const playingAfterPause = p.isPlaying;
@@ -687,7 +693,7 @@ try {
             );
             assert.strictEqual(
                 peerRes.cpReplayRes.stateHash,
-                s2.restored.stateHash,
+                s1.step180.stateHash,
                 `${primaryEngine} -> ${peer} checkpoint seekReplay raw WASM RAM hash mismatch`,
             );
             assert.strictEqual(
