@@ -1671,7 +1671,7 @@ fn rasterize_commands(
                     let m = parent_matrix.mul(*matrix);
                     let (x0, y0) = m.apply(0.0, 0.0);
                     let (x1, y1) = m.apply(1.0, 0.0);
-                    canvas.draw_segment(x0, y0, x1, y1, 0.5, *color, blend_mode);
+                    canvas.draw_segment(x0, y0, x1, y1, 0.5, *color, false, blend_mode);
                 }
             }
             ProxyCommand::DrawLineRect { color, matrix } => {
@@ -1681,10 +1681,10 @@ fn rasterize_commands(
                     let p1 = m.apply(1.0, 0.0);
                     let p2 = m.apply(1.0, 1.0);
                     let p3 = m.apply(0.0, 1.0);
-                    canvas.draw_segment(p0.0, p0.1, p1.0, p1.1, 0.5, *color, blend_mode);
-                    canvas.draw_segment(p1.0, p1.1, p2.0, p2.1, 0.5, *color, blend_mode);
-                    canvas.draw_segment(p2.0, p2.1, p3.0, p3.1, 0.5, *color, blend_mode);
-                    canvas.draw_segment(p3.0, p3.1, p0.0, p0.1, 0.5, *color, blend_mode);
+                    canvas.draw_segment(p0.0, p0.1, p1.0, p1.1, 0.5, *color, false, blend_mode);
+                    canvas.draw_segment(p1.0, p1.1, p2.0, p2.1, 0.5, *color, false, blend_mode);
+                    canvas.draw_segment(p2.0, p2.1, p3.0, p3.1, 0.5, *color, false, blend_mode);
+                    canvas.draw_segment(p3.0, p3.1, p0.0, p0.1, 0.5, *color, false, blend_mode);
                 }
             }
             ProxyCommand::RenderBitmap {
@@ -2844,7 +2844,7 @@ mod tests {
             .unwrap();
         let cache_id = extract_bitmap_id(&cache_bmp).unwrap();
         // Drain initial dirty bitmaps so we verify submit_frame marks it dirty again
-        let _ = handle.encode_frame_packet();
+        let _ = handle.encode_frame_packet(0, &[], 0);
 
         let mut cache_cmds = CommandList::new();
         cache_cmds.commands.push(Command::DrawRect {
@@ -2922,15 +2922,14 @@ mod tests {
                 id: 1,
                 paths: vec![ProxyDrawPath::Stroke {
                     width: 4.0,
-                    cap_start: 0,
-                    cap_end: 0,
+                    cap: 0,
                     join: 0,
                     miter_limit: 3.0,
                     style: ProxyFillStyle::Bitmap {
                         bitmap_id: 1,
                         matrix: ProxyMatrix::identity(),
-                        repeating: true,
-                        smoothed: false,
+                        is_repeating: true,
+                        is_smoothed: false,
                     },
                     is_closed: false,
                     ops: vec![
