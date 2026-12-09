@@ -264,6 +264,62 @@ impl ProxyColorTransform {
         ProxyColor { r, g, b, a }
     }
 
+    /// Applies this ColorTransform to a **premultiplied** RGBA pixel (`BitmapFormat::Rgba`),
+    /// returning a valid premultiplied RGBA pixel (`rgb <= a`).
+    #[inline]
+    fn apply_premul_rgba(self, c: ProxyColor) -> ProxyColor {
+        if (self.r_mul - 1.0).abs() < 1e-6
+            && (self.g_mul - 1.0).abs() < 1e-6
+            && (self.b_mul - 1.0).abs() < 1e-6
+            && (self.a_mul - 1.0).abs() < 1e-6
+            && self.r_add == 0
+            && self.g_add == 0
+            && self.b_add == 0
+            && self.a_add == 0
+        {
+            return c;
+        }
+        if c.a == 0 {
+            let a = f32::from(self.a_add).clamp(0.0, 255.0);
+            if a <= 0.0 {
+                return ProxyColor {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                };
+            }
+            let a_f = a / 255.0;
+            return ProxyColor {
+                r: (f32::from(self.r_add).clamp(0.0, 255.0) * a_f).round() as u8,
+                g: (f32::from(self.g_add).clamp(0.0, 255.0) * a_f).round() as u8,
+                b: (f32::from(self.b_add).clamp(0.0, 255.0) * a_f).round() as u8,
+                a: a.round() as u8,
+            };
+        }
+        let inv_a = if c.a == 255 {
+            1.0
+        } else {
+            255.0 / f32::from(c.a)
+        };
+        let sr = (f32::from(c.r) * inv_a).min(255.0);
+        let sg = (f32::from(c.g) * inv_a).min(255.0);
+        let sb = (f32::from(c.b) * inv_a).min(255.0);
+
+        let nr = (sr * self.r_mul + f32::from(self.r_add)).clamp(0.0, 255.0);
+        let ng = (sg * self.g_mul + f32::from(self.g_add)).clamp(0.0, 255.0);
+        let nb = (sb * self.b_mul + f32::from(self.b_add)).clamp(0.0, 255.0);
+        let na = (f32::from(c.a) * self.a_mul + f32::from(self.a_add)).clamp(0.0, 255.0);
+        let na_f = na / 255.0;
+
+        ProxyColor {
+            r: (nr * na_f).round() as u8,
+            g: (ng * na_f).round() as u8,
+            b: (nb * na_f).round() as u8,
+            a: na.round() as u8,
+        }
+    }
+
     fn write_binary(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.r_mul.to_le_bytes());
         out.extend_from_slice(&self.g_mul.to_le_bytes());
@@ -1298,7 +1354,7 @@ fn sample_fill_style(
                         b: bmp.rgba[off + 2],
                         a: bmp.rgba[off + 3],
                     };
-                    return (ct.apply_rgba(c), true);
+                    return (ct.apply_premul_rgba(c), true);
                 }
             }
             (
@@ -1495,6 +1551,20 @@ fn rasterize_polygon_scanline(
     }
 }
 
+enum SoftMaskFrame {
+    Capturing {
+        prev_mask: Option<Vec<u8>>,
+        buf: Vec<u8>,
+    },
+    Active {
+        prev_mask: Option<Vec<u8>>,
+    },
+    Clearing {
+        prev_mask: Option<Vec<u8>>,
+    },
+    NestedSuppressed,
+}
+
 fn rasterize_commands(
     canvas: &mut SoftCanvas<'_>,
     commands: &[ProxyCommand],
@@ -1503,35 +1573,63 @@ fn rasterize_commands(
     parent_matrix: ProxyMatrix,
     blend_mode: u8,
 ) {
-    let mut mask_stack: Vec<Option<Vec<u8>>> = Vec::new();
-    let mut capturing_mask: Option<Vec<u8>> = None;
+    let mut mask_stack: Vec<SoftMaskFrame> = Vec::new();
 
     for cmd in commands {
+        let is_suppressed = matches!(
+            mask_stack.last(),
+            Some(SoftMaskFrame::Clearing { .. } | SoftMaskFrame::NestedSuppressed)
+        );
         match cmd {
             ProxyCommand::PushMask => {
-                mask_stack.push(canvas.mask.clone());
-                capturing_mask = Some(vec![0u8; (canvas.width * canvas.height) as usize]);
+                if is_suppressed
+                    || matches!(mask_stack.last(), Some(SoftMaskFrame::Capturing { .. }))
+                {
+                    mask_stack.push(SoftMaskFrame::NestedSuppressed);
+                } else {
+                    let prev_mask = canvas.mask.clone();
+                    let buf = vec![0u8; (canvas.width * canvas.height) as usize];
+                    mask_stack.push(SoftMaskFrame::Capturing { prev_mask, buf });
+                }
             }
             ProxyCommand::ActivateMask => {
-                if let Some(mut new_mask) = capturing_mask.take() {
-                    if let Some(existing) = &canvas.mask {
-                        for (m, &e) in new_mask.iter_mut().zip(existing.iter()) {
+                if matches!(mask_stack.last(), Some(SoftMaskFrame::Capturing { .. }))
+                    && let Some(SoftMaskFrame::Capturing { prev_mask, mut buf }) = mask_stack.pop()
+                {
+                    if let Some(existing) = &prev_mask {
+                        for (m, &e) in buf.iter_mut().zip(existing.iter()) {
                             *m &= e;
                         }
                     }
-                    canvas.mask = Some(new_mask);
+                    canvas.mask = Some(buf);
+                    mask_stack.push(SoftMaskFrame::Active { prev_mask });
                 }
             }
-            ProxyCommand::DeactivateMask => {}
-            ProxyCommand::PopMask => {
-                capturing_mask = None;
-                if let Some(prev) = mask_stack.pop() {
-                    canvas.mask = prev;
+            ProxyCommand::DeactivateMask => {
+                if matches!(mask_stack.last(), Some(SoftMaskFrame::Active { .. }))
+                    && let Some(SoftMaskFrame::Active { prev_mask }) = mask_stack.pop()
+                {
+                    mask_stack.push(SoftMaskFrame::Clearing { prev_mask });
                 }
+            }
+            ProxyCommand::PopMask => {
+                if let Some(frame) = mask_stack.pop() {
+                    match frame {
+                        SoftMaskFrame::Capturing { prev_mask, .. }
+                        | SoftMaskFrame::Active { prev_mask }
+                        | SoftMaskFrame::Clearing { prev_mask } => {
+                            canvas.mask = prev_mask;
+                        }
+                        SoftMaskFrame::NestedSuppressed => {}
+                    }
+                }
+            }
+            _ if is_suppressed => {
+                // Skip stencil-decrement mask teardown geometry between DeactivateMask and PopMask.
             }
             ProxyCommand::DrawRect { color, matrix } => {
                 let m = parent_matrix.mul(*matrix);
-                if let Some(mask_buf) = capturing_mask.as_mut() {
+                if let Some(SoftMaskFrame::Capturing { buf: mask_buf, .. }) = mask_stack.last_mut() {
                     let quad = vec![vec![
                         m.apply(0.0, 0.0),
                         m.apply(1.0, 0.0),
@@ -1555,7 +1653,7 @@ fn rasterize_commands(
                 }
             }
             ProxyCommand::DrawLine { color, matrix } => {
-                if capturing_mask.is_none() {
+                if !matches!(mask_stack.last(), Some(SoftMaskFrame::Capturing { .. })) {
                     let m = parent_matrix.mul(*matrix);
                     let (x0, y0) = m.apply(0.0, 0.0);
                     let (x1, y1) = m.apply(1.0, 0.0);
@@ -1563,7 +1661,7 @@ fn rasterize_commands(
                 }
             }
             ProxyCommand::DrawLineRect { color, matrix } => {
-                if capturing_mask.is_none() {
+                if !matches!(mask_stack.last(), Some(SoftMaskFrame::Capturing { .. })) {
                     let m = parent_matrix.mul(*matrix);
                     let p0 = m.apply(0.0, 0.0);
                     let p1 = m.apply(1.0, 0.0);
@@ -1638,7 +1736,9 @@ fn rasterize_commands(
                         if u < 0.0 || v < 0.0 || u >= rw as f32 || v >= rh as f32 {
                             continue;
                         }
-                        if let Some(mask_buf) = capturing_mask.as_mut() {
+                        if let Some(SoftMaskFrame::Capturing { buf: mask_buf, .. }) =
+                            mask_stack.last_mut()
+                        {
                             mask_buf[(y * canvas.width + x) as usize] = 1;
                             continue;
                         }
@@ -1682,7 +1782,7 @@ fn rasterize_commands(
                                 src.rgba[off + 3],
                             )
                         };
-                        let c = ct.apply_rgba(ProxyColor { r, g, b, a });
+                        let c = ct.apply_premul_rgba(ProxyColor { r, g, b, a });
                         canvas.blend_premul(x, y, c.r, c.g, c.b, c.a, blend_mode);
                     }
                 }
@@ -1707,6 +1807,10 @@ fn rasterize_commands(
                             ops,
                         } => {
                             let subpaths = flatten_ops(ops, m, true);
+                            let mask_buf = match mask_stack.last_mut() {
+                                Some(SoftMaskFrame::Capturing { buf, .. }) => Some(buf.as_mut_slice()),
+                                _ => None,
+                            };
                             rasterize_polygon_scanline(
                                 canvas,
                                 &subpaths,
@@ -1716,7 +1820,7 @@ fn rasterize_commands(
                                 *color_transform,
                                 bitmaps,
                                 blend_mode,
-                                capturing_mask.as_deref_mut(),
+                                mask_buf,
                             );
                         }
                         ProxyDrawPath::Stroke {
@@ -1726,7 +1830,7 @@ fn rasterize_commands(
                             ops,
                             ..
                         } => {
-                            if capturing_mask.is_some() {
+                            if matches!(mask_stack.last(), Some(SoftMaskFrame::Capturing { .. })) {
                                 continue;
                             }
                             let subpaths = flatten_ops(ops, m, *is_closed);
@@ -2091,6 +2195,7 @@ pub struct SyncAudioHandle {
     proxy: AudioMixerProxy,
     sample_frac: f64,
     scratch: Vec<f32>,
+    qbuf: Vec<u8>,
     last_audio_digest: u64,
 }
 
@@ -2102,6 +2207,7 @@ impl SyncAudioBackend {
             proxy,
             sample_frac: 0.0,
             scratch: Vec::new(),
+            qbuf: Vec::new(),
             last_audio_digest: 0,
         };
         (Self { mixer }, handle)
@@ -2132,13 +2238,18 @@ impl SyncAudioHandle {
         }
 
         // Hash PCM output deterministically (quantized to i16 to avoid subnormal float noise)
-        let mut qbuf = Vec::with_capacity(self.scratch.len() * 2);
+        // Reuses `self.qbuf` to avoid per-frame allocator churn during headless fast-forward.
+        self.qbuf.clear();
+        let needed = self.scratch.len() * 2;
+        if self.qbuf.capacity() < needed {
+            self.qbuf.reserve(needed - self.qbuf.len());
+        }
         for &s in &self.scratch {
             let clamped = s.clamp(-1.0, 1.0);
             let q = (clamped * 32767.0).round() as i16;
-            qbuf.extend_from_slice(&q.to_le_bytes());
+            self.qbuf.extend_from_slice(&q.to_le_bytes());
         }
-        self.last_audio_digest = xxhash64(&qbuf, self.last_audio_digest ^ 0x5246_4155);
+        self.last_audio_digest = xxhash64(&self.qbuf, self.last_audio_digest ^ 0x5246_4155);
 
         if emit_pcm {
             (&self.scratch, self.last_audio_digest)
@@ -2413,9 +2524,25 @@ impl VirtualNavigatorBackend {
                 return Some((full.to_string(), bytes.clone()));
             }
             if let Some(file_name) = rel_path.rsplit('/').next()
-                && let Some(bytes) = self.assets.get(file_name)
+                && !file_name.is_empty()
             {
-                return Some((full.to_string(), bytes.clone()));
+                let suffix = format!("/{file_name}");
+                let mut matched: Option<&Vec<u8>> = None;
+                let mut match_count = 0usize;
+                for (k, v) in self.assets.iter() {
+                    if k == file_name || k.ends_with(&suffix) {
+                        matched = Some(v);
+                        match_count += 1;
+                        if match_count > 1 {
+                            break;
+                        }
+                    }
+                }
+                if match_count == 1
+                    && let Some(bytes) = matched
+                {
+                    return Some((full.to_string(), bytes.clone()));
+                }
             }
         }
         None
@@ -2474,5 +2601,141 @@ impl NavigatorBackend for VirtualNavigatorBackend {
         sender: Sender<SocketAction>,
     ) {
         let _ = sender.try_send(SocketAction::Connect(handle, ConnectionState::Failed));
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_canvas_mask_teardown_does_not_paint_mask_geometry() {
+        let mut rgba = vec![0u8; 8 * 8 * 4];
+        let bounds = PixelRegion::for_whole_size(8, 8);
+        let shapes = BTreeMap::new();
+        let bitmaps = BTreeMap::new();
+
+        let mask_rect = ProxyMatrix {
+            a: 4.0,
+            b: 0.0,
+            c: 0.0,
+            d: 8.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        let full_rect = ProxyMatrix {
+            a: 8.0,
+            b: 0.0,
+            c: 0.0,
+            d: 8.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        let blue = ProxyColor {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 255,
+        };
+        let red = ProxyColor {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+
+        let commands = vec![
+            ProxyCommand::PushMask,
+            ProxyCommand::DrawRect {
+                color: blue,
+                matrix: mask_rect,
+            },
+            ProxyCommand::ActivateMask,
+            ProxyCommand::DrawRect {
+                color: red,
+                matrix: full_rect,
+            },
+            ProxyCommand::DeactivateMask,
+            ProxyCommand::DrawRect {
+                color: blue,
+                matrix: mask_rect,
+            },
+            ProxyCommand::PopMask,
+        ];
+
+        {
+            let mut canvas = SoftCanvas::new(8, 8, bounds, &mut rgba);
+            rasterize_commands(
+                &mut canvas,
+                &commands,
+                &shapes,
+                &bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+            );
+        }
+
+        let inside = (4 * 8 + 1) * 4;
+        assert_eq!(&rgba[inside..inside + 4], &[255, 0, 0, 255]);
+
+        let outside = (4 * 8 + 6) * 4;
+        assert_eq!(&rgba[outside..outside + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn premul_color_transform_preserves_valid_premultiplied_invariants() {
+        let ct = ProxyColorTransform {
+            r_mul: 0.5,
+            g_mul: 1.0,
+            b_mul: 1.0,
+            a_mul: 0.5,
+            r_add: 40,
+            g_add: 0,
+            b_add: 0,
+            a_add: 0,
+        };
+
+        let zero = ct.apply_premul_rgba(ProxyColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        });
+        assert_eq!((zero.r, zero.g, zero.b, zero.a), (0, 0, 0, 0));
+
+        let semi = ct.apply_premul_rgba(ProxyColor {
+            r: 100,
+            g: 50,
+            b: 0,
+            a: 128,
+        });
+        assert!(semi.r <= semi.a && semi.g <= semi.a && semi.b <= semi.a);
+        assert_eq!(semi.a, 64);
+        assert!((i32::from(semi.r) - 35).abs() <= 1, "got {semi:?}");
+    }
+
+    #[test]
+    fn virtual_navigator_rejects_ambiguous_basename_fallback() {
+        let mut assets = BTreeMap::new();
+        assets.insert("level1/data.xml".to_string(), b"L1".to_vec());
+        assets.insert("level2/data.xml".to_string(), b"L2".to_vec());
+        assets.insert("shared/unique.xml".to_string(), b"UNIQ".to_vec());
+
+        let (nav, _handle) =
+            VirtualNavigatorBackend::new("https://game.local/main.swf", assets);
+
+        assert_eq!(
+            nav.lookup_asset("level1/data.xml").map(|(_, d)| d),
+            Some(b"L1".to_vec())
+        );
+        assert_eq!(
+            nav.lookup_asset("level2/data.xml").map(|(_, d)| d),
+            Some(b"L2".to_vec())
+        );
+        assert_eq!(nav.lookup_asset("level3/data.xml"), None);
+        let (url, data) = nav.lookup_asset("other/unique.xml").unwrap();
+        assert_eq!(url, "https://game.local/other/unique.xml");
+        assert_eq!(data, b"UNIQ".to_vec());
     }
 }

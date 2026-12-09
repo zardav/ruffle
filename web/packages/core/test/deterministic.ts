@@ -3,9 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+    CanvasAudioBridge,
     DeterministicController,
+    applyPageDeltaToWasmMemory,
     clearDetVmModuleCache,
     decodeFramePacket,
+    decodeSaveStateSols,
     encodeInputBatch,
     encodePageDeltaRaw,
     formatHex64,
@@ -13,7 +16,9 @@ import {
     gzipCompress,
     gzipDecompress,
     hashDirtyPages,
+    parseReplayEnvelope,
     parseSaveStateEnvelope,
+    unpremultiplyRgba,
     xxHash64,
 } from "../src/deterministic/index.js";
 import type {
@@ -659,4 +664,327 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
         ctrl.destroy();
     });
+
+    it("unpremultiplyRgba converts premultiplied Ruffle pixels cleanly to straight RGBA", () => {
+        const premul = new Uint8Array([
+            255, 128, 64, 255,
+            0, 0, 0, 0,
+            64, 32, 0, 128,
+        ]);
+        const straight = unpremultiplyRgba(premul);
+        assert.deepStrictEqual(Array.from(straight.slice(0, 4)), [255, 128, 64, 255]);
+        assert.deepStrictEqual(Array.from(straight.slice(4, 8)), [0, 0, 0, 0]);
+        assert.ok(Math.abs(straight[8]! - 128) <= 1);
+        assert.ok(Math.abs(straight[9]! - 64) <= 1);
+        assert.strictEqual(straight[10], 0);
+        assert.strictEqual(straight[11], 128);
+    });
+
+    it("CanvasAudioBridge suppresses stencil mask teardown commands between deactivate_mask and pop_mask", () => {
+        const writeU32 = (arr: number[], v: number) => {
+            const b = new ArrayBuffer(4);
+            new DataView(b).setUint32(0, v, true);
+            arr.push(...new Uint8Array(b));
+        };
+        const writeF32 = (arr: number[], v: number) => {
+            const b = new ArrayBuffer(4);
+            new DataView(b).setFloat32(0, v, true);
+            arr.push(...new Uint8Array(b));
+        };
+        const writeDrawRect = (
+            arr: number[],
+            r: number,
+            g: number,
+            b: number,
+            a: number,
+        ) => {
+            arr.push(2);
+            arr.push(r, g, b, a);
+            writeF32(arr, 10);
+            writeF32(arr, 0);
+            writeF32(arr, 0);
+            writeF32(arr, 10);
+            writeF32(arr, 0);
+            writeF32(arr, 0);
+        };
+
+        const cmdBytes: number[] = [];
+        writeU32(cmdBytes, 7);
+        cmdBytes.push(5); // push_mask
+        writeDrawRect(cmdBytes, 0, 0, 255, 255); // mask geometry
+        cmdBytes.push(6); // activate_mask
+        writeDrawRect(cmdBytes, 255, 0, 0, 255); // masked content
+        cmdBytes.push(7); // deactivate_mask
+        writeDrawRect(cmdBytes, 0, 0, 255, 255); // stencil clear (must be suppressed!)
+        cmdBytes.push(8); // pop_mask
+
+        const pkt: number[] = [0x52, 0x46, 0x44, 0x32];
+        writeU32(pkt, 100);
+        writeU32(pkt, 100);
+        pkt.push(255, 255, 255, 255);
+        writeU32(pkt, 1);
+        writeU32(pkt, 0);
+        writeU32(pkt, 0);
+        writeU32(pkt, 0);
+        writeU32(pkt, 0);
+        writeU32(pkt, 0);
+        writeU32(pkt, 0);
+        writeU32(pkt, 0);
+        writeU32(pkt, 0);
+        writeU32(pkt, cmdBytes.length);
+        pkt.push(...cmdBytes);
+        writeU32(pkt, 0);
+
+        const calls: string[] = [];
+        const fillColors: string[] = [];
+        const fakeCtx = {
+            fillStyle: "",
+            strokeStyle: "",
+            globalAlpha: 1,
+            globalCompositeOperation: "source-over",
+            save: () => calls.push("save"),
+            restore: () => calls.push("restore"),
+            setTransform: () => {},
+            transform: () => {},
+            beginPath: () => calls.push("beginPath"),
+            rect: () => calls.push("rect"),
+            clip: (rule?: string) => calls.push(`clip:${rule ?? ""}`),
+            fillRect: () => {
+                calls.push("fillRect");
+                fillColors.push(fakeCtx.fillStyle);
+            },
+        };
+        const fakeCanvas = {
+            width: 100,
+            height: 100,
+            getContext: () => fakeCtx,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+        } as unknown as HTMLCanvasElement;
+
+        const bridge = new CanvasAudioBridge();
+        bridge.attachCanvas(fakeCanvas, () => {});
+        bridge.presentPacket(new Uint8Array(pkt));
+
+        assert.deepStrictEqual(fillColors, [
+            "rgba(255,255,255,1)",
+            "rgba(255,0,0,1)",
+        ]);
+        assert.ok(calls.includes("rect"));
+        assert.ok(calls.includes("clip:nonzero"));
+        bridge.destroy();
+    });
+
+    it("hardens gzipDecompress, decodeFramePacket, parseReplayEnvelope, and applyPageDeltaToWasmMemory against malformed inputs", async () => {
+        const zeros = new Uint8Array(32 * 1024);
+        const gz = await gzipCompress(zeros);
+        await assert.rejects(
+            () => gzipDecompress(gz, 1024),
+            /exceeds limit/i,
+        );
+
+        const badCount = new Uint8Array(44);
+        badCount.set([0x52, 0x46, 0x44, 0x32], 0);
+        new DataView(badCount.buffer).setUint32(36, 0x7fff_ffff, true);
+        assert.throws(() => decodeFramePacket(badCount), /out of bounds/i);
+
+        const mem = new WebAssembly.Memory({ initial: 1 });
+        const badDelta = new Uint8Array(16);
+        const dv = new DataView(badDelta.buffer);
+        dv.setUint32(0, 512 * 1024 * 1024, true);
+        dv.setUint32(4, 0, true);
+        assert.throws(
+            () => applyPageDeltaToWasmMemory(new Uint8Array(65536), badDelta, mem),
+            /exceeds limit/i,
+        );
+
+        assert.throws(
+            () => parseSaveStateEnvelope(new Uint8Array([0x52, 0x46, 0x53, 0x53, 1, 0, 5])),
+            /EOF|Truncated/i,
+        );
+        await assert.rejects(
+            () => parseReplayEnvelope(new Uint8Array([0x52, 0x46, 0x52, 0x50, 1, 0, 0x00])),
+            /.+/,
+        );
+    });
+
+    it("loadStateDelta reconciles differing T0 seed/epoch/fps and rejects asymmetric asset manifests", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/mouse_events/test.swf",
+        );
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const ctrlA = new DeterministicController();
+        ctrlA.configureDeterminism({
+            seed: 111n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: loader,
+        });
+        await ctrlA.loadSwf(swfBytes, "file:///mouse.swf");
+        for (let f = 0; f < 40; f++) {
+            const evs: ReplayInputEvent[] =
+                f === 10 ? [{ kind: "mouse_move", x: 55, y: 66 }] : [];
+            ctrlA.stepFrame(evs, { render: f === 39 });
+        }
+        const saveA = await ctrlA.saveStateDelta();
+        const hashA40 = ctrlA.getStateHash();
+        const logA40 = ctrlA.getLogicalStateHash();
+        for (let f = 40; f < 70; f++) {
+            ctrlA.stepFrame([], { render: f === 69 });
+        }
+        const hashA70 = ctrlA.getStateHash();
+        const logA70 = ctrlA.getLogicalStateHash();
+
+        const ctrlB = new DeterministicController();
+        ctrlB.configureDeterminism({
+            seed: 999_999n,
+            startEpochMs: 1_850_000_000_000,
+            fixedFps: 30,
+            wasmLoader: loader,
+        });
+        await ctrlB.loadSwf(swfBytes, "file:///mouse.swf");
+        const res = await ctrlB.loadStateDelta(saveA);
+        assert.strictEqual(res.mode, "fast-delta");
+        assert.strictEqual(res.frameIndex, 40);
+        assert.strictEqual(ctrlB.getStateHash(), hashA40);
+        assert.strictEqual(ctrlB.getLogicalStateHash(), logA40);
+
+        const reSaveB = await ctrlB.saveStateDelta();
+        const reParsed = parseSaveStateEnvelope(reSaveB).header;
+        assert.strictEqual(reParsed.seed_lo, 111);
+        assert.strictEqual(reParsed.start_epoch_ms, 1_700_000_000_000);
+        assert.strictEqual(reParsed.fixed_fps, 60);
+
+        for (let f = 40; f < 70; f++) {
+            ctrlB.stepFrame([], { render: f === 69 });
+        }
+        assert.strictEqual(ctrlB.getStateHash(), hashA70);
+        assert.strictEqual(ctrlB.getLogicalStateHash(), logA70);
+
+        const ctrlAssets = new DeterministicController();
+        ctrlAssets.configureDeterminism({
+            seed: 111n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            virtualAssets: { "level1.bin": new Uint8Array([1, 2, 3]) },
+            wasmLoader: loader,
+        });
+        await ctrlAssets.loadSwf(swfBytes, "file:///mouse.swf");
+        await assert.rejects(
+            () => ctrlAssets.loadStateDelta(saveA),
+            /asset manifest mismatch/i,
+        );
+
+        ctrlA.destroy();
+        ctrlB.destroy();
+        ctrlAssets.destroy();
+    });
+
+    it("rollbackAndResimulate re-syncs host resources cleanly (including targetFrame === currentFrame)", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm2/bitmapdata_draw/test.swf",
+        );
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 31_337n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 30,
+            wasmLoader: loader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///bmp.swf");
+        ctrl.enableRollbackBuffer(20, 1);
+
+        for (let f = 0; f < 25; f++) {
+            ctrl.stepFrame([], { render: f === 24 });
+        }
+        const hashBefore = ctrl.getStateHash();
+        const logBefore = ctrl.getLogicalStateHash();
+
+        await ctrl.rollbackAndResimulate(25, {});
+        assert.strictEqual(ctrl.getStateHash(), hashBefore);
+        assert.strictEqual(ctrl.getLogicalStateHash(), logBefore);
+
+        await ctrl.rollbackAndResimulate(15, {});
+        assert.strictEqual(ctrl.getStateHash(), hashBefore);
+        assert.strictEqual(ctrl.getLogicalStateHash(), logBefore);
+        const counts = ctrl.canvasBridge.resourceCounts;
+        assert.ok(
+            counts.shapes > 0 || counts.bitmaps > 0,
+            `Expected re-synced canvas resources after rollback, got ${JSON.stringify(counts)}`,
+        );
+
+        ctrl.destroy();
+    });
+
+    it("persists non-empty .sol SharedObjects across fast-delta restore and decodeSaveStateSols", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/shared_object/test.swf",
+        );
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const initialSols: Array<[string, number[]]> = [
+            ["game/slot1", [0x00, 0xbf, 0x01, 0x02, 0x03, 0x04]],
+        ];
+
+        const ctrlA = new DeterministicController();
+        ctrlA.configureDeterminism({
+            seed: 7_777n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 30,
+            wasmLoader: loader,
+        });
+        await ctrlA.loadSwf(swfBytes, "file:///sol.swf", initialSols);
+        for (let f = 0; f < 20; f++) {
+            ctrlA.stepFrame([], { render: f === 19 });
+        }
+        const save = await ctrlA.saveStateDelta();
+        const hashA = ctrlA.getStateHash();
+        const logA = ctrlA.getLogicalStateHash();
+
+        const parsed = parseSaveStateEnvelope(save);
+        assert.ok(parsed.solsGz !== null, "Expected Layer 3 solsGz in RFSS");
+        const sols = await decodeSaveStateSols(parsed.solsGz!);
+        assert.ok(sols.length >= 1, `Expected >= 1 SOL entry, got ${sols.length}`);
+
+        const ctrlB = new DeterministicController();
+        ctrlB.configureDeterminism({
+            seed: 7_777n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 30,
+            wasmLoader: loader,
+        });
+        await ctrlB.loadSwf(swfBytes, "file:///sol.swf", []);
+        const fastRes = await ctrlB.loadStateDelta(save);
+        assert.strictEqual(fastRes.mode, "fast-delta");
+        assert.strictEqual(ctrlB.getStateHash(), hashA);
+        assert.strictEqual(ctrlB.getLogicalStateHash(), logA);
+
+        ctrlA.destroy();
+        ctrlB.destroy();
+    });
 });
+

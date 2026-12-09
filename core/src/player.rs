@@ -2136,6 +2136,11 @@ impl Player {
         self.deterministic
     }
 
+    /// Returns a clone of the player's [`VirtualClock`] when deterministic mode is enabled.
+    pub fn virtual_clock(&self) -> Option<VirtualClock> {
+        self.virtual_clock.clone()
+    }
+
     /// Returns elapsed virtual milliseconds in deterministic mode, if active.
     pub fn virtual_elapsed_ms(&self) -> Option<f64> {
         self.virtual_clock.as_ref().map(VirtualClock::elapsed_millis_f64)

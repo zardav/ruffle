@@ -337,6 +337,17 @@ export function applyPageDeltaToWasmMemory(
     );
     const targetLen = view.getUint32(0, true);
     const dirtyPages = view.getUint32(4, true);
+    const MAX_TARGET_MEM_BYTES = 256 * 1024 * 1024;
+    if (targetLen > MAX_TARGET_MEM_BYTES) {
+        throw new Error(
+            `Page delta target memory length ${targetLen} exceeds limit (${MAX_TARGET_MEM_BYTES})`,
+        );
+    }
+    if (dirtyPages * 6 > deltaRaw.length - 8) {
+        throw new Error(
+            `Corrupt page delta: dirtyPages=${dirtyPages} exceeds buffer length ${deltaRaw.length}`,
+        );
+    }
 
     const currentByteLen = targetMemory.buffer.byteLength;
     if (targetLen > currentByteLen) {
@@ -363,7 +374,12 @@ export function applyPageDeltaToWasmMemory(
         const pageLen = view.getUint16(offset + 4, true);
         offset += 6;
         const dstStart = pageIdx * PAGE_SIZE;
-        if (offset + pageLen > deltaRaw.length || dstStart + pageLen > mem.length) {
+        if (
+            pageLen > PAGE_SIZE ||
+            offset + pageLen > deltaRaw.length ||
+            dstStart + pageLen > targetLen ||
+            dstStart + pageLen > mem.length
+        ) {
             throw new Error(
                 `Page delta out of bounds at page ${pageIdx} (len=${pageLen})`,
             );
@@ -407,10 +423,16 @@ export async function gzipCompress(data: Uint8Array): Promise<Uint8Array> {
     return out;
 }
 
+export const DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
 /**
  * Decompresses gzip bytes using Web Streams (`DecompressionStream`), zero external deps.
+ * Enforces `maxBytes` (default 64 MB) to defend against malformed/gzip-bomb payloads.
  */
-export async function gzipDecompress(data: Uint8Array): Promise<Uint8Array> {
+export async function gzipDecompress(
+    data: Uint8Array,
+    maxBytes: number = DEFAULT_MAX_DECOMPRESSED_BYTES,
+): Promise<Uint8Array> {
     const ds = new DecompressionStream("gzip");
     const writer = ds.writable.getWriter();
     const copy = new Uint8Array(data.byteLength);
@@ -419,15 +441,27 @@ export async function gzipDecompress(data: Uint8Array): Promise<Uint8Array> {
     const reader = ds.readable.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-            break;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) {
+                break;
+            }
+            if (value) {
+                total += value.byteLength;
+                if (total > maxBytes) {
+                    await reader.cancel().catch(() => {});
+                    void writePromise.catch(() => {});
+                    throw new Error(
+                        `Gzip decompressed payload exceeds limit (${maxBytes} bytes)`,
+                    );
+                }
+                chunks.push(value);
+            }
         }
-        if (value) {
-            chunks.push(value);
-            total += value.byteLength;
-        }
+    } catch (err) {
+        void writePromise.catch(() => {});
+        throw err;
     }
     await writePromise;
     const out = new Uint8Array(total);
@@ -444,6 +478,7 @@ export interface ParsedSaveStateEnvelope {
     header: SaveStateHeader;
     canonicalRecipe: Uint8Array | null;
     pageDeltaGz: Uint8Array | null;
+    solsGz: Uint8Array | null;
 }
 
 /**
@@ -540,13 +575,14 @@ export function parseSaveStateEnvelope(
 
     const canonicalRecipe = hasCanonicalRecipe ? readBytes() : null;
     const pageDeltaGz = hasPageDelta ? readBytes() : null;
-    if (hasSols) {
-        readBytes();
-    }
+    const solsGz = hasSols ? readBytes() : null;
 
     let assetManifestSha256: string | null = null;
     if (pos < bytes.length) {
         const tlvCount = readVarUint();
+        if (tlvCount > 1024) {
+            throw new Error(`RFSS TLV count exceeds limit (${tlvCount})`);
+        }
         for (let i = 0; i < tlvCount; i++) {
             if (pos + 2 > bytes.length) {
                 throw new Error("Unexpected EOF reading RFSS TLV tag");
@@ -584,7 +620,59 @@ export function parseSaveStateEnvelope(
         },
         canonicalRecipe,
         pageDeltaGz,
+        solsGz,
     };
+}
+
+/**
+ * Decodes the gzip-compressed Layer 3 SharedObjects payload (`solsGz`) from an `RFSS` v1
+ * save state in pure JS (allocates 0 bytes in WASM linear memory).
+ */
+export async function decodeSaveStateSols(
+    solsGz: Uint8Array,
+    maxBytes: number = DEFAULT_MAX_DECOMPRESSED_BYTES,
+): Promise<Array<[string, number[]]>> {
+    const raw = await gzipDecompress(solsGz, maxBytes);
+    const decoder = new TextDecoder();
+    let pos = 0;
+    const readVarUint = (): number => {
+        let result = 0;
+        let shift = 0;
+        for (;;) {
+            if (pos >= raw.byteLength) {
+                throw new Error("Unexpected EOF reading RFSS sols varuint");
+            }
+            const b = raw[pos++]!;
+            result += (b & 0x7f) * 2 ** shift;
+            if ((b & 0x80) === 0) {
+                return result;
+            }
+            shift += 7;
+            if (shift > 49) {
+                throw new Error("Varuint overflow in RFSS sols");
+            }
+        }
+    };
+    const readBytes = (): Uint8Array => {
+        const len = readVarUint();
+        if (pos + len > raw.byteLength) {
+            throw new Error("Unexpected EOF reading RFSS sols slice");
+        }
+        const slice = raw.subarray(pos, pos + len);
+        pos += len;
+        return slice;
+    };
+    const count = readVarUint();
+    if (count > 10_000) {
+        throw new Error(`RFSS sol_count exceeds limit (${count})`);
+    }
+    const sols: Array<[string, number[]]> = [];
+    for (let i = 0; i < count; i++) {
+        const name = decoder.decode(readBytes());
+        const data = readBytes();
+        sols.push([name, Array.from(data)]);
+    }
+    return sols;
 }
 
 const textEncoder = new TextEncoder();
@@ -1152,6 +1240,9 @@ export async function parseReplayEnvelope(
     const totalFrames = readU32();
 
     const solCount = readVarUint();
+    if (solCount > 10_000) {
+        throw new Error(`Replay solCount exceeds limit (${solCount})`);
+    }
     const initialSols: Array<[string, number[]]> = [];
     for (let i = 0; i < solCount; i++) {
         const name = readStr();
@@ -1160,6 +1251,9 @@ export async function parseReplayEnvelope(
     }
 
     const cpCount = readVarUint();
+    if (cpCount > 100_000) {
+        throw new Error(`Replay checkpoint count exceeds limit (${cpCount})`);
+    }
     const checkpoints: ReplayCheckpointMeta[] = [];
     const checkpointDeltasGz: Uint8Array[] = [];
     for (let i = 0; i < cpCount; i++) {
@@ -1175,6 +1269,9 @@ export async function parseReplayEnvelope(
     }
 
     const evCount = readVarUint();
+    if (evCount > 5_000_000) {
+        throw new Error(`Replay event count exceeds limit (${evCount})`);
+    }
     const stampedEvents: StampedReplayEvent[] = [];
     let curFrame = 0;
     for (let i = 0; i < evCount; i++) {
@@ -1222,6 +1319,9 @@ export async function parseReplayEnvelope(
     let metadataJson: string | null = null;
     if (pos < payload.byteLength) {
         const tlvCount = readVarUint();
+        if (tlvCount > 1024) {
+            throw new Error(`Replay TLV count exceeds limit (${tlvCount})`);
+        }
         for (let i = 0; i < tlvCount; i++) {
             const tag = readU16();
             const val = readBytes();

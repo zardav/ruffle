@@ -77,6 +77,19 @@ run(
     repoRoot,
 );
 
+// Append a tiny reset hook so `DeterministicController` can reuse an imported
+// ES module slot across reboots/seeks (spawning a fresh WebAssembly.Instance +
+// clean linear memory each time) without leaking `?detInstance=N` module entries.
+const outJs = path.join(outDir, "ruffle_det_vm.js");
+const jsSource = readFileSync(outJs, "utf8");
+if (!jsSource.includes("__ruffle_det_reset_instance")) {
+    writeFileSync(
+        outJs,
+        jsSource +
+            "\nexport function __ruffle_det_reset_instance() {\n    wasm = undefined;\n}\n",
+    );
+}
+
 const outWasm = path.join(outDir, "ruffle_det_vm_bg.wasm");
 if (process.env["SKIP_WASM_OPT"] !== "1" && hasCommand("wasm-opt")) {
     run("wasm-opt", ["-Oz", "-o", outWasm, outWasm], repoRoot);

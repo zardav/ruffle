@@ -185,6 +185,7 @@ impl WasmDeterministicVm {
         console_error_panic_hook::set_once();
 
         let seed = (u64::from(seed_hi) << 32) | u64::from(seed_lo);
+        seed_det_entropy(seed);
         let mut cfg = DeterministicConfig::new(seed, start_epoch_ms.round() as i64);
         if fixed_fps.is_finite() && fixed_fps > 0.0 {
             cfg = cfg.with_fixed_fps(Some(fixed_fps));
@@ -509,14 +510,28 @@ pub fn default_wasm_build_id() -> String {
 /// NOTE: `getrandom` v0.4 expects the exported symbol `__getrandom_v03_custom`.
 /// If upgrading `getrandom` in `Cargo.toml`, verify its custom backend ABI symbol name.
 #[cfg(getrandom_backend = "custom")]
+static DET_ENTROPY_STATE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x5246_4445_5448_4153);
+
+fn seed_det_entropy(seed: u64) {
+    #[cfg(getrandom_backend = "custom")]
+    {
+        DET_ENTROPY_STATE.store(
+            seed ^ 0x5246_4445_5448_4153,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    #[cfg(not(getrandom_backend = "custom"))]
+    let _ = seed;
+}
+
+#[cfg(getrandom_backend = "custom")]
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,
     len: usize,
 ) -> Result<(), getrandom::Error> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static DET_ENTROPY_STATE: AtomicU64 = AtomicU64::new(0x5246_4445_5448_4153);
+    use std::sync::atomic::Ordering;
 
     // SAFETY: Caller (`getrandom`) guarantees `dest` is valid for writes of `len` bytes.
     let mut offset = 0usize;

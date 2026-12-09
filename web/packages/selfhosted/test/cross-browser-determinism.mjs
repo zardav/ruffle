@@ -693,6 +693,38 @@ try {
                 s1.rbRef.logicalHash,
             );
 
+            // Cross-config saveStateDelta test: peer booted with DIFFERENT seed/epoch/fps loads primary's save!
+            const crossCfg = await runInBrowser(peer, "/", async (page) => {
+                await page.evaluate(
+                    (c) =>
+                        window.__bootDet({
+                            ...c,
+                            seed: "99999999",
+                            startEpochMs: 1850000000000,
+                            fixedFps: 30,
+                        }),
+                    cfg,
+                );
+                return await page.evaluate(async (b64) => {
+                    const r = await window.__p.loadStateDelta(
+                        window.__fromB64(b64),
+                    );
+                    const step240 = window.__stepRange(180, 60, true);
+                    return { r, step240 };
+                }, s1.save180.stB64);
+            });
+            assert.strictEqual(crossCfg.r.mode, "fast-delta");
+            assert.strictEqual(crossCfg.r.frameIndex, 180);
+            assert.strictEqual(
+                crossCfg.step240.stateHash,
+                s1.step240.stateHash,
+                `${peer} cross-config loadStateDelta diverged at 240`,
+            );
+            assert.strictEqual(
+                crossCfg.step240.logicalHash,
+                s1.step240.logicalHash,
+            );
+
             // Reverse direction: peer's saveStateDelta -> fresh primary session +40 frames!
             const rev = await runInBrowser(primaryEngine, "/", async (page) => {
                 await page.evaluate((c) => window.__bootDet(c), cfg);

@@ -11,6 +11,7 @@ use crate::format::{
 };
 use ruffle_core::backend::ui::NullUiBackend;
 use ruffle_core::tag_utils::SwfMovieData;
+use ruffle_core::determinism::{DeterministicScopeGuard, VirtualClock};
 use ruffle_core::{DeterministicConfig, Player, PlayerBuilder};
 use ruffle_render::backend::ViewportDimensions;
 use sha2::{Digest, Sha256};
@@ -31,6 +32,7 @@ pub struct DeterministicVm {
     audio_handle: SyncAudioHandle,
     storage_handle: TrackedStorageHandle,
     navigator_handle: VirtualNavigatorHandle,
+    virtual_clock: Option<VirtualClock>,
     config: DeterministicConfig,
     effective_fps: f64,
     stage_width: u32,
@@ -124,12 +126,17 @@ impl DeterministicVm {
             .with_autoplay(true)
             .build();
 
+        let virtual_clock = player.lock().unwrap().virtual_clock();
+
         // Reach deterministic post-preload baseline T0 and sweep dead preload garbage.
         {
             let mut lock = player.lock().unwrap();
             lock.preload_blocking();
         }
-        navigator_handle.poll_tasks();
+        {
+            let _det_guard = virtual_clock.as_ref().map(DeterministicScopeGuard::enter);
+            navigator_handle.poll_tasks();
+        }
         {
             let mut lock = player.lock().unwrap();
             lock.collect_all_gc();
@@ -141,6 +148,7 @@ impl DeterministicVm {
             audio_handle,
             storage_handle,
             navigator_handle,
+            virtual_clock,
             config: config.with_fixed_fps(Some(effective_fps)),
             effective_fps,
             stage_width,
@@ -202,8 +210,15 @@ impl DeterministicVm {
             lock.step_frame(dt_ms, render);
         }
 
-        // Poll any virtual Loader/URLLoader futures synchronously in deterministic FIFO order.
-        self.navigator_handle.poll_tasks();
+        // Poll any virtual Loader/URLLoader futures synchronously in deterministic FIFO order
+        // inside the active deterministic scope so async tasks see the virtual clock/object IDs.
+        {
+            let _det_guard = self
+                .virtual_clock
+                .as_ref()
+                .map(DeterministicScopeGuard::enter);
+            self.navigator_handle.poll_tasks();
+        }
 
         let (pcm, audio_digest) = self.audio_handle.mix_frame(dt_ms, render);
         self.frame_index = self.frame_index.saturating_add(1);

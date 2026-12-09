@@ -151,13 +151,13 @@ thread_local! {
 /// clock and isolated per-player object ID counter on the current thread while
 /// that `Player` executes. Multiple deterministic `Player` instances can safely
 /// interleave on the same OS thread without interfering with each other's IDs.
-pub(crate) struct DeterministicScopeGuard {
+pub struct DeterministicScopeGuard {
     prev_utc_ms: Option<i64>,
     prev_object_id_counter: Option<Arc<AtomicU64>>,
 }
 
 impl DeterministicScopeGuard {
-    pub(crate) fn enter(clock: &VirtualClock) -> Self {
+    pub fn enter(clock: &VirtualClock) -> Self {
         let prev_utc_ms = ACTIVE_VIRTUAL_UTC_MS.with(|c| c.replace(Some(clock.current_epoch_ms())));
         let prev_object_id_counter = ACTIVE_OBJECT_ID_COUNTER
             .with(|c| c.borrow_mut().replace(Arc::clone(&clock.next_object_id)));

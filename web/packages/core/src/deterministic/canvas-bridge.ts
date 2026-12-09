@@ -172,25 +172,46 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
         packet.byteOffset,
         packet.byteLength,
     );
+    const len = packet.byteLength;
     let pos = 4;
 
-    const readU8 = (): number => packet[pos++]!;
+    const ensure = (n: number): void => {
+        if (n < 0 || pos + n > len) {
+            throw new Error(
+                `Truncated RFD2 frame packet (need ${n} bytes at offset ${pos}/${len})`,
+            );
+        }
+    };
+    const readU8 = (): number => {
+        ensure(1);
+        return packet[pos++]!;
+    };
     const readU16 = (): number => {
+        ensure(2);
         const v = view.getUint16(pos, true);
         pos += 2;
         return v;
     };
     const readI16 = (): number => {
+        ensure(2);
         const v = view.getInt16(pos, true);
         pos += 2;
         return v;
     };
     const readU32 = (): number => {
+        ensure(4);
         const v = view.getUint32(pos, true);
         pos += 4;
         return v;
     };
+    const readU64 = (): bigint => {
+        ensure(8);
+        const v = view.getBigUint64(pos, true);
+        pos += 8;
+        return v;
+    };
     const readF32 = (): number => {
+        ensure(4);
         const v = view.getFloat32(pos, true);
         pos += 4;
         return v;
@@ -264,6 +285,9 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
     };
     const readOps = (): ProxyDrawOp[] => {
         const count = readU32();
+        if (count > len - pos) {
+            throw new Error(`RFD2 op count ${count} exceeds remaining bytes`);
+        }
         const ops: ProxyDrawOp[] = new Array(count);
         for (let i = 0; i < count; i++) {
             const opKind = readU8();
@@ -293,8 +317,15 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
         }
         return ops;
     };
-    const readCommands = (): ProxyCommand[] => {
+    const MAX_CMD_DEPTH = 64;
+    const readCommands = (depth: number = 0): ProxyCommand[] => {
+        if (depth > MAX_CMD_DEPTH) {
+            throw new Error(`RFD2 command nesting exceeds max depth (${MAX_CMD_DEPTH})`);
+        }
         const count = readU32();
+        if (count > len - pos) {
+            throw new Error(`RFD2 command count ${count} exceeds remaining bytes`);
+        }
         const cmds: ProxyCommand[] = new Array(count);
         for (let i = 0; i < count; i++) {
             const opcode = readU8();
@@ -354,14 +385,14 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
                     cmds[i] = {
                         cmd: "blend",
                         mode: readU8(),
-                        commands: readCommands(),
+                        commands: readCommands(depth + 1),
                     };
                     break;
                 case 10:
                     cmds[i] = {
                         cmd: "render_alpha_mask",
-                        maskee: readCommands(),
-                        mask: readCommands(),
+                        maskee: readCommands(depth + 1),
+                        mask: readCommands(depth + 1),
                     };
                     break;
                 default:
@@ -375,27 +406,37 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
     const height = readU32();
     const clear = readColor();
     const frameIndex = readU32();
-    const renderDigest = view.getBigUint64(pos, true);
-    pos += 8;
-    const audioDigest = view.getBigUint64(pos, true);
-    pos += 8;
+    const renderDigest = readU64();
+    const audioDigest = readU64();
 
     const freedShapeCount = readU32();
+    if (freedShapeCount * 4 > len - pos) {
+        throw new Error(`RFD2 freedShapeCount ${freedShapeCount} out of bounds`);
+    }
     const freedShapeIds: number[] = new Array(freedShapeCount);
     for (let i = 0; i < freedShapeCount; i++) {
         freedShapeIds[i] = readU32();
     }
     const freedBitmapCount = readU32();
+    if (freedBitmapCount * 4 > len - pos) {
+        throw new Error(`RFD2 freedBitmapCount ${freedBitmapCount} out of bounds`);
+    }
     const freedBitmapIds: number[] = new Array(freedBitmapCount);
     for (let i = 0; i < freedBitmapCount; i++) {
         freedBitmapIds[i] = readU32();
     }
 
     const dirtyShapeCount = readU32();
+    if (dirtyShapeCount * 8 > len - pos) {
+        throw new Error(`RFD2 dirtyShapeCount ${dirtyShapeCount} out of bounds`);
+    }
     const dirtyShapes: StoredShape[] = new Array(dirtyShapeCount);
     for (let i = 0; i < dirtyShapeCount; i++) {
         const id = readU32();
         const pathCount = readU32();
+        if (pathCount > len - pos) {
+            throw new Error(`RFD2 pathCount ${pathCount} out of bounds`);
+        }
         const paths: ProxyDrawPath[] = new Array(pathCount);
         for (let p = 0; p < pathCount; p++) {
             const kind = readU8();
@@ -428,6 +469,9 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
     }
 
     const dirtyBitmapCount = readU32();
+    if (dirtyBitmapCount * 16 > len - pos) {
+        throw new Error(`RFD2 dirtyBitmapCount ${dirtyBitmapCount} out of bounds`);
+    }
     const dirtyBitmaps: DecodedFramePacket["dirtyBitmaps"] = new Array(
         dirtyBitmapCount,
     );
@@ -436,21 +480,23 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
         const bw = readU32();
         const bh = readU32();
         const rgbaLen = readU32();
+        ensure(rgbaLen);
         const rgba = packet.subarray(pos, pos + rgbaLen);
         pos += rgbaLen;
         dirtyBitmaps[i] = { id, width: bw, height: bh, rgba };
     }
 
     const cmdBytesLen = readU32();
+    ensure(cmdBytesLen);
     const cmdEnd = pos + cmdBytesLen;
-    const commands = cmdBytesLen >= 4 ? readCommands() : [];
+    const commands = cmdBytesLen >= 4 ? readCommands(0) : [];
     pos = cmdEnd;
 
     const pcmCount = readU32();
+    ensure(pcmCount * 4);
     const pcmInterleaved = new Float32Array(pcmCount);
     for (let i = 0; i < pcmCount; i++) {
-        pcmInterleaved[i] = view.getFloat32(pos, true);
-        pos += 4;
+        pcmInterleaved[i] = readF32();
     }
 
     return {
@@ -471,6 +517,35 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
 
 function clampByte(n: number): number {
     return Math.max(0, Math.min(255, Math.round(n)));
+}
+
+/**
+ * Converts Ruffle's premultiplied `BitmapFormat::Rgba` pixels into straight
+ * (unpremultiplied) RGBA required by HTML Canvas2D `ImageData` / `putImageData`.
+ */
+export function unpremultiplyRgba(src: Uint8Array): Uint8ClampedArray<ArrayBuffer> {
+    const out = new Uint8ClampedArray(new ArrayBuffer(src.length));
+    for (let i = 0; i + 3 < src.length; i += 4) {
+        const a = src[i + 3]!;
+        if (a === 255) {
+            out[i] = src[i]!;
+            out[i + 1] = src[i + 1]!;
+            out[i + 2] = src[i + 2]!;
+            out[i + 3] = 255;
+        } else if (a === 0) {
+            out[i] = 0;
+            out[i + 1] = 0;
+            out[i + 2] = 0;
+            out[i + 3] = 0;
+        } else {
+            const inv = 255 / a;
+            out[i] = Math.min(255, Math.round(src[i]! * inv));
+            out[i + 1] = Math.min(255, Math.round(src[i + 1]! * inv));
+            out[i + 2] = Math.min(255, Math.round(src[i + 2]! * inv));
+            out[i + 3] = a;
+        }
+    }
+    return out;
 }
 
 function rgbaCss(c: ProxyColor, ct?: ProxyColorTransform): string {
@@ -598,8 +673,22 @@ export class CanvasAudioBridge {
             },
             { passive: true },
         );
+        const preventScrollKeys = new Set([
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "Space",
+            "PageUp",
+            "PageDown",
+            "Home",
+            "End",
+        ]);
         add(canvas, "keydown", (e) => {
             const ke = e as KeyboardEvent;
+            if (preventScrollKeys.has(ke.code)) {
+                ke.preventDefault();
+            }
             this.#unlockAudio();
             onInput({
                 kind: "key_down",
@@ -672,10 +761,9 @@ export class CanvasAudioBridge {
                     off.height = bmp.height;
                     const octx = off.getContext("2d");
                     if (octx && typeof ImageData !== "undefined") {
-                        const copy = new Uint8ClampedArray(bmp.rgba.length);
-                        copy.set(bmp.rgba);
+                        const straight = unpremultiplyRgba(bmp.rgba);
                         octx.putImageData(
-                            new ImageData(copy, bmp.width, bmp.height),
+                            new ImageData(straight, bmp.width, bmp.height),
                             0,
                             0,
                         );
@@ -758,33 +846,60 @@ export class CanvasAudioBridge {
     }
 
     #execCommands(ctx: CanvasRenderingContext2D, commands: ProxyCommand[]): void {
-        let capturingMask = false;
+        const maskStack: Array<"capturing" | "active" | "clearing" | "suppressed"> = [];
         for (const cmd of commands) {
+            const topMask = maskStack[maskStack.length - 1];
+            const isSuppressed =
+                topMask === "clearing" || topMask === "suppressed";
+            const capturingMask = topMask === "capturing";
             switch (cmd.cmd) {
                 case "push_mask":
-                    ctx.save();
-                    ctx.beginPath();
-                    capturingMask = true;
+                    if (isSuppressed || capturingMask) {
+                        maskStack.push("suppressed");
+                    } else {
+                        ctx.save();
+                        ctx.beginPath();
+                        maskStack.push("capturing");
+                    }
                     break;
                 case "activate_mask":
-                    capturingMask = false;
-                    ctx.clip();
+                    if (topMask === "capturing") {
+                        ctx.clip("nonzero");
+                        maskStack[maskStack.length - 1] = "active";
+                    }
                     break;
                 case "deactivate_mask":
+                    if (topMask === "active") {
+                        maskStack[maskStack.length - 1] = "clearing";
+                    }
                     break;
-                case "pop_mask":
-                    ctx.restore();
+                case "pop_mask": {
+                    const popped = maskStack.pop();
+                    if (popped && popped !== "suppressed") {
+                        ctx.restore();
+                    }
                     break;
+                }
                 case "draw_rect": {
+                    if (isSuppressed) {
+                        break;
+                    }
                     ctx.save();
                     const m = cmd.matrix;
                     ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
-                    ctx.fillStyle = rgbaCss(cmd.color);
-                    ctx.fillRect(0, 0, 1, 1);
+                    if (capturingMask) {
+                        ctx.rect(0, 0, 1, 1);
+                    } else {
+                        ctx.fillStyle = rgbaCss(cmd.color);
+                        ctx.fillRect(0, 0, 1, 1);
+                    }
                     ctx.restore();
                     break;
                 }
                 case "draw_line": {
+                    if (isSuppressed || capturingMask) {
+                        break;
+                    }
                     ctx.save();
                     const m = cmd.matrix;
                     ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
@@ -797,6 +912,9 @@ export class CanvasAudioBridge {
                     break;
                 }
                 case "draw_line_rect": {
+                    if (isSuppressed || capturingMask) {
+                        break;
+                    }
                     ctx.save();
                     const m = cmd.matrix;
                     ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
@@ -806,30 +924,40 @@ export class CanvasAudioBridge {
                     break;
                 }
                 case "render_bitmap": {
+                    if (isSuppressed) {
+                        break;
+                    }
                     const bmp = this.#bitmaps.get(cmd.bitmap_id);
                     if (!bmp) {
                         break;
                     }
-                    ctx.save();
-                    const m = cmd.matrix;
-                    ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
-                    ctx.imageSmoothingEnabled = cmd.smoothing;
                     const [xMin, yMin, xMax, yMax] = cmd.region;
                     const rw = xMax > xMin ? xMax - xMin : bmp.width;
                     const rh = yMax > yMin ? yMax - yMin : bmp.height;
-                    this.#drawTintedBitmap(
-                        ctx,
-                        bmp,
-                        xMin,
-                        yMin,
-                        rw,
-                        rh,
-                        cmd.color_transform,
-                    );
+                    ctx.save();
+                    const m = cmd.matrix;
+                    ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
+                    if (capturingMask) {
+                        ctx.rect(0, 0, rw, rh);
+                    } else {
+                        ctx.imageSmoothingEnabled = cmd.smoothing;
+                        this.#drawTintedBitmap(
+                            ctx,
+                            bmp,
+                            xMin,
+                            yMin,
+                            rw,
+                            rh,
+                            cmd.color_transform,
+                        );
+                    }
                     ctx.restore();
                     break;
                 }
                 case "render_shape": {
+                    if (isSuppressed) {
+                        break;
+                    }
                     const shape = this.#shapes.get(cmd.shape_id);
                     if (!shape) {
                         break;
@@ -905,6 +1033,9 @@ export class CanvasAudioBridge {
                     break;
                 }
                 case "blend": {
+                    if (isSuppressed) {
+                        break;
+                    }
                     ctx.save();
                     ctx.globalCompositeOperation = mapSwfBlendModeToCanvas(
                         cmd.mode,
@@ -914,6 +1045,9 @@ export class CanvasAudioBridge {
                     break;
                 }
                 case "render_alpha_mask": {
+                    if (isSuppressed) {
+                        break;
+                    }
                     if (
                         typeof document !== "undefined" &&
                         this.#stageWidth > 0 &&
@@ -946,6 +1080,10 @@ export class CanvasAudioBridge {
                         const mctx = cMaskee.getContext("2d");
                         const kctx = cMask.getContext("2d");
                         if (mctx && kctx) {
+                            const outerMatrix =
+                                typeof ctx.getTransform === "function"
+                                    ? ctx.getTransform()
+                                    : null;
                             mctx.save();
                             mctx.setTransform(1, 0, 0, 1, 0, 0);
                             mctx.clearRect(
@@ -954,6 +1092,9 @@ export class CanvasAudioBridge {
                                 this.#stageWidth,
                                 this.#stageHeight,
                             );
+                            if (outerMatrix) {
+                                mctx.setTransform(outerMatrix);
+                            }
                             this.#execCommands(mctx, cmd.maskee);
                             kctx.save();
                             kctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -963,6 +1104,9 @@ export class CanvasAudioBridge {
                                 this.#stageWidth,
                                 this.#stageHeight,
                             );
+                            if (outerMatrix) {
+                                kctx.setTransform(outerMatrix);
+                            }
                             this.#execCommands(kctx, cmd.mask);
                             kctx.restore();
                             mctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1027,8 +1171,60 @@ export class CanvasAudioBridge {
                 if (!bmp) {
                     return null;
                 }
+                let patSource: HTMLCanvasElement = bmp;
+                const needsTint =
+                    hasRgbOrAdditiveTransform(ct) ||
+                    Math.abs(ct.a_mul - 1) > 1e-4;
+                if (
+                    needsTint &&
+                    typeof document !== "undefined" &&
+                    bmp.width > 0 &&
+                    bmp.height > 0
+                ) {
+                    if (!this.#tintScratch) {
+                        this.#tintScratch = document.createElement("canvas");
+                    }
+                    const scratch = this.#tintScratch;
+                    if (
+                        scratch.width !== bmp.width ||
+                        scratch.height !== bmp.height
+                    ) {
+                        scratch.width = bmp.width;
+                        scratch.height = bmp.height;
+                    }
+                    const sctx = scratch.getContext("2d");
+                    if (sctx) {
+                        sctx.clearRect(0, 0, bmp.width, bmp.height);
+                        sctx.drawImage(bmp, 0, 0);
+                        const img = sctx.getImageData(
+                            0,
+                            0,
+                            bmp.width,
+                            bmp.height,
+                        );
+                        const d = img.data;
+                        const {
+                            r_mul,
+                            g_mul,
+                            b_mul,
+                            a_mul,
+                            r_add,
+                            g_add,
+                            b_add,
+                            a_add,
+                        } = ct;
+                        for (let i = 0; i < d.length; i += 4) {
+                            d[i] = clampByte(d[i]! * r_mul + r_add);
+                            d[i + 1] = clampByte(d[i + 1]! * g_mul + g_add);
+                            d[i + 2] = clampByte(d[i + 2]! * b_mul + b_add);
+                            d[i + 3] = clampByte(d[i + 3]! * a_mul + a_add);
+                        }
+                        sctx.putImageData(img, 0, 0);
+                        patSource = scratch;
+                    }
+                }
                 const pat = ctx.createPattern(
-                    bmp,
+                    patSource,
                     style.is_repeating ? "repeat" : "no-repeat",
                 );
                 if (pat && typeof DOMMatrix !== "undefined") {

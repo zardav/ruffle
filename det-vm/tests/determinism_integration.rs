@@ -687,3 +687,97 @@ fn binary_step_frame_bin_matches_step_frame_bit_for_bit() {
     }
     assert_eq!(vm_slice.logical_state_hash(), vm_bin.logical_state_hash());
 }
+
+
+#[test]
+fn virtual_navigator_real_url_loader_determinism() {
+    let swf_bytes = repo_swf("avm2/url_loader/test.swf");
+    let data_txt = repo_swf("avm2/url_loader/data.txt");
+    let data_bin = repo_swf("avm2/url_loader/data.bin");
+
+    let mut assets_a = BTreeMap::new();
+    assets_a.insert("data.txt".to_string(), data_txt.clone());
+    assets_a.insert("data.bin".to_string(), data_bin.clone());
+
+    let mut assets_b = assets_a.clone();
+    assets_b.insert("data.txt".to_string(), b"Different payload!".to_vec());
+
+    let cfg = DeterministicConfig::new(12_345, 1_710_000_000_000).with_fixed_fps(Some(60.0));
+    let mut vm1 = DeterministicVm::new_with_assets(
+        &swf_bytes,
+        "https://game.local/test.swf",
+        cfg,
+        vec![],
+        assets_a.clone(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut vm2 = DeterministicVm::new_with_assets(
+        &swf_bytes,
+        "https://game.local/test.swf",
+        cfg,
+        vec![],
+        assets_a,
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut vm_alt = DeterministicVm::new_with_assets(
+        &swf_bytes,
+        "https://game.local/test.swf",
+        cfg,
+        vec![],
+        assets_b,
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+
+    for f in 0..10u32 {
+        let p1 = vm1.step_frame(&[], f == 9);
+        let p2 = vm2.step_frame(&[], f == 9);
+        let _ = vm_alt.step_frame(&[], f == 9);
+        assert_eq!(p1, p2);
+    }
+
+    assert_eq!(vm1.logical_state_hash(), vm2.logical_state_hash());
+    assert_ne!(
+        vm1.asset_manifest_sha256_hex(),
+        vm_alt.asset_manifest_sha256_hex()
+    );
+}
+
+#[test]
+fn bitmapdata_draw_masks_real_swf_determinism() {
+    let bytes = repo_swf("avm2/bitmapdata_draw_masks/test.swf");
+    let cfg = DeterministicConfig::new(88_888, 1_710_000_000_000).with_fixed_fps(Some(30.0));
+    let mut vm1 = DeterministicVm::new(
+        &bytes,
+        "file:///bitmapdata_draw_masks.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut vm2 = DeterministicVm::new(
+        &bytes,
+        "file:///bitmapdata_draw_masks.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+
+    let mut last1 = Vec::new();
+    let mut last2 = Vec::new();
+    for f in 0..15u32 {
+        last1 = vm1.step_frame(&[], f == 14);
+        last2 = vm2.step_frame(&[], f == 14);
+    }
+    assert!(!last1.is_empty());
+    assert_eq!(last1, last2);
+    assert_eq!(vm1.logical_state_hash(), vm2.logical_state_hash());
+}
