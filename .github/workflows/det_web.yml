@@ -80,6 +80,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
 
       - name: Cache Cargo output
         uses: Swatinem/rust-cache@v2
@@ -99,6 +100,11 @@ jobs:
       - name: Install web npm dependencies
         working-directory: web
         run: npm ci
+
+      - name: Clippy check (ruffle_det_vm wasm32 target)
+        env:
+          RUSTFLAGS: '--cfg getrandom_backend="custom"'
+        run: cargo clippy --target wasm32-unknown-unknown -p ruffle_det_vm -- -D warnings
 
       - name: Build ruffle-core & ruffle-selfhosted drop-in bundle
         env:
