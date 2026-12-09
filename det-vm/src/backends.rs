@@ -2882,6 +2882,7 @@ mod tests {
             let off = (2 * 8 + 2) * 4;
             assert_eq!(&stored.rgba[off..off + 4], &[0, 255, 0, 255]);
         }
+        assert_eq!(extract_bitmap_id(&cache_bmp), Some(cache_id));
 
         // Also ensure moving the sole remaining handle into `cache_entries` does not deadlock on Drop
         let transient_bmp = backend
