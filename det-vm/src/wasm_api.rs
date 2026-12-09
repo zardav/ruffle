@@ -8,7 +8,7 @@
 //! rendering, and WebAudio.
 
 use crate::format::{
-    ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent, SaveStateEnvelope, StampedEvent,
+    ReplayEnvelope, ReplayInputEvent, SaveStateEnvelope, StampedEvent,
     format_hex_bytes, format_hex_u64, parse_assets_bin, parse_checkpoints_bin,
 };
 use crate::vm::{DEFAULT_WASM_BUILD_ID, DeterministicVm};

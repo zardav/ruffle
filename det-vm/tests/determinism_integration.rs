@@ -335,7 +335,7 @@ fn rollback_and_resimulate_matches_clean_reference_run() {
 
     // Live rollback session: mispredicts frame 114 (no click), advances to frame 120,
     // then rolls back 6 frames and resimulates with the corrected click at frame 114!
-    let mut session = NativeRollbackSession::new(bytes, "file:///mouse.swf".into(), cfg, vec![])
+    let mut session = NativeRollbackSession::new(bytes.clone(), "file:///mouse.swf".into(), cfg, vec![])
         .expect("rollback session");
 
     let real_click = vec![ReplayInputEvent::MouseDown {
