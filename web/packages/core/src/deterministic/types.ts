@@ -66,12 +66,23 @@ export interface StepFrameOptions {
     render?: boolean;
 }
 
+export interface RollbackOptions {
+    /**
+     * When true, renders intermediate resimulated frames (`render: true`) to match
+     * live frame-by-frame allocator cadence bit-for-bit on raw `getStateHash()`.
+     * Defaults to false for fastest headless rollback (which still preserves
+     * 100% bit-for-bit `getLogicalStateHash()` parity).
+     */
+    renderIntermediate?: boolean;
+}
+
 export interface SaveStateHeader {
     format_version: number;
     wasm_build_id: string;
     ruffle_commit: string;
     swf_sha256: string;
     asset_manifest_sha256?: string | null;
+    baseline_t0_hash?: string | null;
     frame_index: number;
     seed_lo: number;
     seed_hi: number;
@@ -211,6 +222,8 @@ export interface DetVmWasmBinding {
     extract_save_state_page_delta(bytes: Uint8Array): Uint8Array;
     extract_save_state_recipe(bytes: Uint8Array): Uint8Array;
     default_wasm_build_id(): string;
+    /** Content-hashed build ID derived from the loaded `.wasm` binary bytes. */
+    wasmBuildId?: string;
 }
 
 /**
@@ -238,11 +251,14 @@ export interface DeterministicPlayerAPI {
     seekReplay(targetFrame: number): Promise<void>;
     takeOverReplay(): void;
     getReplayState(): ReplayPlaybackState;
+    startLiveLoop(): void;
+    stopLiveLoop(): void;
     enableRollbackBuffer(capacityFrames?: number, snapshotInterval?: number): void;
     rollbackAndResimulate(
         targetFrame: number,
         correctedInputs:
             | Map<number, ReplayInputEvent[]>
             | Record<number, ReplayInputEvent[]>,
+        options?: RollbackOptions,
     ): Promise<void>;
 }

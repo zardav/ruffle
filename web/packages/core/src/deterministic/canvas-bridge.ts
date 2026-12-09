@@ -657,13 +657,19 @@ export class CanvasAudioBridge {
             const pe = e as PointerEvent;
             this.#unlockAudio();
             const [x, y] = toLogical(pe.clientX, pe.clientY);
-            const button = pe.button === 2 ? 1 : pe.button === 1 ? 2 : 0;
+            const button =
+                pe.button === 0 || pe.button === 1 || pe.button === 2
+                    ? pe.button
+                    : 255;
             onInput({ kind: "mouse_down", x, y, button });
         });
         add(canvas, "pointerup", (e) => {
             const pe = e as PointerEvent;
             const [x, y] = toLogical(pe.clientX, pe.clientY);
-            const button = pe.button === 2 ? 1 : pe.button === 1 ? 2 : 0;
+            const button =
+                pe.button === 0 || pe.button === 1 || pe.button === 2
+                    ? pe.button
+                    : 255;
             onInput({ kind: "mouse_up", x, y, button });
         });
         add(canvas, "pointerleave", () => {
@@ -730,6 +736,10 @@ export class CanvasAudioBridge {
         this.#cleanupListeners = [];
         this.#canvas = null;
         this.#ctx = null;
+    }
+
+    getVolume(): number {
+        return this.#volume;
     }
 
     setVolume(volume: number): void {

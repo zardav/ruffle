@@ -7,14 +7,18 @@ import {
     DeterministicController,
     applyPageDeltaToWasmMemory,
     clearDetVmModuleCache,
+    computeWasmBuildIdFromBytes,
     decodeFramePacket,
     decodeSaveStateSols,
     encodeInputBatch,
     encodePageDeltaRaw,
+    encodeReplayEnvelope,
+    encodeSaveStateEnvelope,
     formatHex64,
     getDetVmModuleCompileCount,
     gzipCompress,
     gzipDecompress,
+    hashBaselineT0,
     hashDirtyPages,
     parseReplayEnvelope,
     parseSaveStateEnvelope,
@@ -46,11 +50,18 @@ function makeNodeWasmLoader(
     const wasmBytes = new Uint8Array(new ArrayBuffer(rawBuf.byteLength));
     wasmBytes.set(rawBuf);
     let compiledPromise: Promise<WebAssembly.Module> | null = null;
+    let buildIdPromise: Promise<string> | null = null;
     return async () => {
         if (!compiledPromise) {
             compiledPromise = WebAssembly.compile(wasmBytes);
         }
-        const compiled = await compiledPromise;
+        if (!buildIdPromise) {
+            buildIdPromise = computeWasmBuildIdFromBytes(wasmBytes);
+        }
+        const [compiled, wasmBuildId] = await Promise.all([
+            compiledPromise,
+            buildIdPromise,
+        ]);
         const modUrl = `${pathToFileURL(detVmJsPath).href}?testInst=${++instanceCounter}`;
         const mod = (await import(modUrl)) as {
             default: (
@@ -74,6 +85,7 @@ function makeNodeWasmLoader(
             extract_save_state_page_delta: mod.extract_save_state_page_delta,
             extract_save_state_recipe: mod.extract_save_state_recipe,
             default_wasm_build_id: mod.default_wasm_build_id,
+            wasmBuildId,
         };
         onBinding?.(binding);
         return binding;
@@ -993,6 +1005,504 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
         ctrlA.destroy();
         ctrlB.destroy();
+    });
+
+    it("derives content-hashed wasmBuildId and detects baseline_t0_hash mismatch via Layer 1 fallback", async function () {
+        this.timeout(60_000);
+        const id1 = await computeWasmBuildIdFromBytes(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+        const id2 = await computeWasmBuildIdFromBytes(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 1]));
+        assert.match(id1, /^ruffle-det-vm-[0-9a-f]{16}$/);
+        assert.match(id2, /^ruffle-det-vm-[0-9a-f]{16}$/);
+        assert.notStrictEqual(id1, id2);
+
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 4242n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: loader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///t0guard.swf");
+        assert.match(ctrl.wasmBuildId, /^ruffle-det-vm-[0-9a-f]{16}$/);
+
+        for (let f = 0; f < 25; f++) {
+            ctrl.stepFrame(sampleInputs(f), { render: f === 24 });
+        }
+        const save = await ctrl.saveStateDelta();
+        const expectedLog = ctrl.getLogicalStateHash();
+        const parsed = parseSaveStateEnvelope(save);
+        assert.ok(parsed.header.baseline_t0_hash, "Expected baseline_t0_hash TLV in RFSS");
+        assert.strictEqual(parsed.header.wasm_build_id, ctrl.wasmBuildId);
+
+        // Re-encode with the SAME wasm_build_id and state_hash, but a tampered baseline_t0_hash
+        // (simulates an unmodified-page T0 layout shift across builds).
+        const tampered = await encodeSaveStateEnvelope({
+            wasmBuildId: parsed.header.wasm_build_id,
+            ruffleCommit: parsed.header.ruffle_commit,
+            swfSha256Hex: parsed.header.swf_sha256,
+            frameIndex: parsed.header.frame_index,
+            seed: 4242n,
+            startEpochMs: parsed.header.start_epoch_ms,
+            fixedFps: parsed.header.fixed_fps,
+            rawMemLen: parsed.header.raw_mem_len,
+            stateHash: BigInt("0x" + parsed.header.state_hash),
+            canonicalRecipe: parsed.canonicalRecipe!,
+            pageDeltaGz: parsed.pageDeltaGz,
+            sols: [],
+            baselineT0Hash: hashBaselineT0(new Uint8Array([1, 2, 3, 4])),
+        });
+
+        const res = await ctrl.loadStateDelta(tampered);
+        assert.strictEqual(
+            res.mode,
+            "cross-version-recipe",
+            "baseline_t0_hash mismatch must trigger Layer 1 cross-version fallback",
+        );
+        assert.strictEqual(ctrl.getLogicalStateHash(), expectedLog);
+        ctrl.destroy();
+    });
+
+    it("maps browser PointerEvent mouse buttons 0=Left, 1=Middle, 2=Right without swapping", () => {
+        const listeners = new Map<string, EventListener>();
+        const fakeCanvas = {
+            width: 550,
+            height: 400,
+            getContext: () => null,
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 550, height: 400 }),
+            addEventListener: (type: string, fn: EventListener) => {
+                listeners.set(type, fn);
+            },
+            removeEventListener: (type: string) => {
+                listeners.delete(type);
+            },
+        } as unknown as HTMLCanvasElement;
+
+        const captured: ReplayInputEvent[] = [];
+        const bridge = new CanvasAudioBridge();
+        bridge.attachCanvas(fakeCanvas, (ev) => captured.push(ev));
+
+        const down = listeners.get("pointerdown");
+        const up = listeners.get("pointerup");
+        assert.ok(down && up, "Expected pointerdown and pointerup listeners");
+
+        for (const btn of [0, 1, 2, 4]) {
+            down!({ clientX: 50, clientY: 60, button: btn } as unknown as Event);
+            up!({ clientX: 50, clientY: 60, button: btn } as unknown as Event);
+        }
+
+        const buttons = captured.map((e) =>
+            e.kind === "mouse_down" || e.kind === "mouse_up" ? e.button : -1,
+        );
+        assert.deepStrictEqual(buttons, [0, 0, 1, 1, 2, 2, 255, 255]);
+        bridge.destroy();
+    });
+
+    it("wires play(), pause(), playReplay(), volume, and clears replay state on loadStateDelta()", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        // Mock rAF + performance.now to deterministically drive startLiveLoop() in Node
+        const origRaf = globalThis.requestAnimationFrame;
+        const origCancel = globalThis.cancelAnimationFrame;
+        const origPerfNow = performance.now.bind(performance);
+        let fakeNow = 1000;
+        let nextRafId = 1;
+        const rafQueue = new Map<number, FrameRequestCallback>();
+        globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+            const id = nextRafId++;
+            rafQueue.set(id, cb);
+            return id;
+        }) as typeof requestAnimationFrame;
+        globalThis.cancelAnimationFrame = ((id: number) => {
+            rafQueue.delete(id);
+        }) as typeof cancelAnimationFrame;
+        performance.now = () => fakeNow;
+
+        const pumpRaf = (deltaMs: number) => {
+            fakeNow += deltaMs;
+            const entries = Array.from(rafQueue.entries());
+            rafQueue.clear();
+            for (const [, cb] of entries) {
+                cb(fakeNow);
+            }
+        };
+
+        const ctrl = new DeterministicController();
+        try {
+            ctrl.configureDeterminism({
+                seed: 8888n,
+                startEpochMs: 1_700_000_000_000,
+                fixedFps: 60,
+                wasmLoader: loader,
+            });
+            await ctrl.loadSwf(swfBytes, "file:///live_loop.swf");
+
+            // Volume getter/setter
+            ctrl.volume = 0.35;
+            assert.strictEqual(ctrl.volume, 0.35);
+
+            // Live play() / pause()
+            assert.strictEqual(ctrl.isPlaying, false);
+            ctrl.play();
+            assert.strictEqual(ctrl.isPlaying, true);
+            pumpRaf(50); // ~3 frames at 60 fps
+            const afterLive = ctrl.getFrameIndex();
+            assert.ok(afterLive >= 2, `Expected live loop to advance frames, got ${afterLive}`);
+            ctrl.pause();
+            assert.strictEqual(ctrl.isPlaying, false);
+            pumpRaf(50);
+            assert.strictEqual(ctrl.getFrameIndex(), afterLive, "pause() must stop advancing frames");
+
+            // Save state at current frame, export replay, load replay, and playReplay()
+            const save = await ctrl.saveStateDelta();
+            const replay = await ctrl.exportReplay();
+            await ctrl.loadReplay(replay);
+            assert.strictEqual(ctrl.getReplayState().loaded, true);
+            assert.strictEqual(ctrl.getFrameIndex(), 0);
+
+            ctrl.playReplay();
+            assert.strictEqual(ctrl.getReplayState().playing, true);
+            assert.strictEqual(ctrl.isPlaying, true);
+            pumpRaf(40);
+            assert.ok(ctrl.getFrameIndex() >= 2, "playReplay() must auto-start the rAF loop");
+
+            // Loading a save state MUST clear stale replay state
+            await ctrl.loadStateDelta(save);
+            const rs = ctrl.getReplayState();
+            assert.strictEqual(rs.loaded, false);
+            assert.strictEqual(rs.playing, false);
+            await assert.rejects(() => ctrl.seekReplay(1), /No replay loaded/);
+            ctrl.pause();
+        } finally {
+            ctrl.destroy();
+            globalThis.requestAnimationFrame = origRaf;
+            globalThis.cancelAnimationFrame = origCancel;
+            performance.now = origPerfNow;
+        }
+    });
+
+    it("keeps saveStateDelta() WASM RAM hash zero-dirty with multiple non-empty .sol files and encodes exact sol_count", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/shared_object/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const initialSols: Array<[string, number[]]> = [
+            ["game/slot1", [0x00, 0xbf, 0x01, 0x02]],
+            ["game/slot2", [0x00, 0xbf, 0x03, 0x04, 0x05]],
+        ];
+
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 5150n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 30,
+            wasmLoader: loader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///multi_sol.swf", initialSols);
+        for (let f = 0; f < 10; f++) {
+            ctrl.stepFrame([], { render: f === 9 });
+        }
+
+        const save1 = await ctrl.saveStateDelta();
+        const hashAfterSave1 = ctrl.getStateHash();
+        const parsed1 = parseSaveStateEnvelope(save1);
+        assert.strictEqual(
+            hashAfterSave1,
+            parsed1.header.state_hash,
+            "export_sols_json() must not leave dirty WASM pages after saveStateDelta()",
+        );
+        assert.ok(
+            parsed1.header.sol_count >= 2,
+            `Expected exact sol_count >= 2 via TLV 0x0005, got ${parsed1.header.sol_count}`,
+        );
+
+        const save2 = await ctrl.saveStateDelta();
+        assert.strictEqual(
+            ctrl.getStateHash(),
+            hashAfterSave1,
+            "Repeated saveStateDelta() with non-empty .sol must remain idempotent",
+        );
+        assert.strictEqual(parseSaveStateEnvelope(save2).header.state_hash, hashAfterSave1);
+        ctrl.destroy();
+    });
+
+    it("validates checkpoint integrity in seekReplay(), preserves RAM parity, and falls back on corrupt checkpoint", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 6060n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: loader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///cp_integrity.swf");
+        for (let f = 0; f < 40; f++) {
+            ctrl.stepFrame(sampleInputs(f), { render: f === 39 });
+            if (f === 19) {
+                ctrl.captureReplayCheckpoint();
+            }
+        }
+        const cpSaveAt20 = await (async () => {
+            const rp = await ctrl.exportReplay();
+            return rp;
+        })();
+        const expectedLog40 = ctrl.getLogicalStateHash();
+        const expectedState40 = ctrl.getStateHash();
+
+        // 1. Valid checkpoint seek to exact checkpoint frame (20) and past it (40) preserves RAM hash!
+        await ctrl.loadReplay(cpSaveAt20);
+        await ctrl.seekReplay(40);
+        assert.strictEqual(ctrl.getReplayState().lastSeekUsedCheckpoint, true);
+        assert.strictEqual(ctrl.getLogicalStateHash(), expectedLog40);
+        assert.strictEqual(
+            ctrl.getStateHash(),
+            expectedState40,
+            "Checkpoint-accelerated seekReplay() must preserve exact getStateHash() RAM parity",
+        );
+
+        // 2. Corrupt/truncated checkpoint delta (< 8 bytes) falls back cleanly to Layer 1 rebuild!
+        const parsedRp = await parseReplayEnvelope(cpSaveAt20);
+        const badTruncatedRp = await encodeReplayEnvelope({
+            wasmBuildId: parsedRp.header.wasm_build_id,
+            ruffleCommit: parsedRp.header.ruffle_commit,
+            swfSha256Hex: parsedRp.header.swf_sha256,
+            seed: 6060n,
+            startEpochMs: parsedRp.header.start_epoch_ms,
+            fixedFps: parsedRp.header.fixed_fps,
+            totalFrames: parsedRp.header.total_frames,
+            initialSols: parsedRp.header.initial_sols,
+            checkpoints: [
+                {
+                    frameIndex: 20,
+                    stateHash: BigInt("0x" + parsedRp.header.checkpoints![0]!.state_hash),
+                    pageDeltaGz: await gzipCompress(new Uint8Array([1, 2, 3])),
+                },
+            ],
+            events: parsedRp.header.stamped_events ?? [],
+        });
+        await ctrl.loadReplay(badTruncatedRp);
+        await ctrl.seekReplay(40);
+        assert.strictEqual(ctrl.getReplayState().lastSeekUsedCheckpoint, false);
+        assert.strictEqual(ctrl.getLogicalStateHash(), expectedLog40);
+
+        // 3. Tampered checkpoint state_hash falls back cleanly to Layer 1 rebuild!
+        const badHashRp = await encodeReplayEnvelope({
+            wasmBuildId: parsedRp.header.wasm_build_id,
+            ruffleCommit: parsedRp.header.ruffle_commit,
+            swfSha256Hex: parsedRp.header.swf_sha256,
+            seed: 6060n,
+            startEpochMs: parsedRp.header.start_epoch_ms,
+            fixedFps: parsedRp.header.fixed_fps,
+            totalFrames: parsedRp.header.total_frames,
+            initialSols: parsedRp.header.initial_sols,
+            checkpoints: [
+                {
+                    frameIndex: 20,
+                    stateHash: 0xdead_beef_cafe_baben,
+                    pageDeltaGz: parsedRp.checkpointDeltasGz[0]!,
+                },
+            ],
+            events: parsedRp.header.stamped_events ?? [],
+        });
+        await ctrl.loadReplay(badHashRp);
+        await ctrl.seekReplay(40);
+        assert.strictEqual(ctrl.getReplayState().lastSeekUsedCheckpoint, false);
+        assert.strictEqual(ctrl.getLogicalStateHash(), expectedLog40);
+        ctrl.destroy();
+    });
+
+    it("leaves live VM uncorrupted if recipe-less loadStateDelta() fails integrity check", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 9191n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: loader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///atomic_fail.swf");
+        for (let f = 0; f < 15; f++) {
+            ctrl.stepFrame(sampleInputs(f), { render: f === 14 });
+        }
+        const validSave = await ctrl.saveStateDelta();
+        const parsed = parseSaveStateEnvelope(validSave);
+
+        // Advance further to frame 25 before attempting a corrupt recipe-less restore
+        for (let f = 15; f < 25; f++) {
+            ctrl.stepFrame(sampleInputs(f), { render: f === 24 });
+        }
+        const frameBefore = ctrl.getFrameIndex();
+        const stateBefore = ctrl.getStateHash();
+        const logBefore = ctrl.getLogicalStateHash();
+
+        const corruptNoRecipe = await encodeSaveStateEnvelope({
+            wasmBuildId: parsed.header.wasm_build_id,
+            ruffleCommit: parsed.header.ruffle_commit,
+            swfSha256Hex: parsed.header.swf_sha256,
+            frameIndex: parsed.header.frame_index,
+            seed: 9191n,
+            startEpochMs: parsed.header.start_epoch_ms,
+            fixedFps: parsed.header.fixed_fps,
+            rawMemLen: parsed.header.raw_mem_len,
+            stateHash: 0x1111_2222_3333_4444n, // deliberately wrong hash!
+            canonicalRecipe: new Uint8Array(0),
+            pageDeltaGz: parsed.pageDeltaGz,
+            sols: [],
+        });
+
+        await assert.rejects(
+            () => ctrl.loadStateDelta(corruptNoRecipe),
+            /integrity mismatch/,
+        );
+        assert.strictEqual(ctrl.getFrameIndex(), frameBefore);
+        assert.strictEqual(ctrl.getStateHash(), stateBefore);
+        assert.strictEqual(ctrl.getLogicalStateHash(), logBefore);
+        // Stepping forward still works cleanly without traps
+        ctrl.stepFrame([], { render: true });
+        assert.strictEqual(ctrl.getFrameIndex(), frameBefore + 1);
+        ctrl.destroy();
+    });
+
+    it("handles repeated current-frame rollback, fractional targetFrame, and renderIntermediate parity", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const ref = new DeterministicController();
+        const peer = new DeterministicController();
+        for (const c of [ref, peer]) {
+            c.configureDeterminism({
+                seed: 31337n,
+                startEpochMs: 1_700_000_000_000,
+                fixedFps: 60,
+                wasmLoader: loader,
+            });
+            await c.loadSwf(swfBytes, "file:///rb_edge.swf");
+        }
+        peer.enableRollbackBuffer(20, 1);
+
+        // Step live with render: true on every frame
+        const realInput: ReplayInputEvent[] = [
+            { kind: "mouse_down", x: 64, y: 64, button: 0 },
+        ];
+        for (let f = 0; f < 20; f++) {
+            ref.stepFrame(f === 12 ? realInput : [], { render: true });
+            peer.stepFrame(
+                f === 12 ? [{ kind: "mouse_move", x: 200, y: 200 }] : [],
+                { render: true },
+            );
+        }
+
+        // Fractional targetFrame (12.7 -> 12) + renderIntermediate: true matches live render: true RAM hash!
+        await peer.rollbackAndResimulate(
+            12.7,
+            { 12: realInput },
+            { renderIntermediate: true },
+        );
+        assert.strictEqual(peer.getLogicalStateHash(), ref.getLogicalStateHash());
+        assert.strictEqual(peer.getStateHash(), ref.getStateHash());
+
+        // Repeated rollback to currentFrame keeps the slot and preserves state hash
+        const h = peer.getStateHash();
+        await peer.rollbackAndResimulate(20, {});
+        await peer.rollbackAndResimulate(20, {});
+        assert.strictEqual(peer.getStateHash(), h);
+
+        ref.destroy();
+        peer.destroy();
+    });
+
+    it("sorts non-monotonic replay events in encodeReplayEnvelope() while preserving player_ids", async () => {
+        const blob = await encodeReplayEnvelope({
+            wasmBuildId: "ruffle-det-vm-0123456789abcdef",
+            ruffleCommit: "test",
+            swfSha256Hex: "ab".repeat(32),
+            seed: 1n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            totalFrames: 20,
+            initialSols: [],
+            checkpoints: [],
+            events: [
+                { frame: 10, player_id: 2, event: { kind: "mouse_move", x: 10, y: 10 } },
+                { frame: 5, player_id: 1, event: { kind: "mouse_move", x: 5, y: 5 } },
+                { frame: 8, player_id: 3, event: { kind: "mouse_move", x: 8, y: 8 } },
+            ],
+        });
+        const parsed = await parseReplayEnvelope(blob);
+        assert.deepStrictEqual(
+            parsed.header.stamped_events?.map((e) => [e.frame, e.player_id]),
+            [
+                [5, 1],
+                [8, 3],
+                [10, 2],
+            ],
+        );
+    });
+
+    it("evicts rejected WebAssembly.compile promises from compiledBytesCache", async function () {
+        if (!fs.existsSync(detVmJsPath)) {
+            this.skip();
+            return;
+        }
+        clearDetVmModuleCache();
+        const corruptWasm = new Uint8Array([0, 0, 0, 0]);
+        const swf = new Uint8Array([0x46, 0x57, 0x53, 8, 0, 0, 0, 0]);
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 1n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            detVmModuleUrl: pathToFileURL(detVmJsPath).href,
+            detVmWasmSource: corruptWasm,
+        });
+        await assert.rejects(() => ctrl.loadSwf(swf, "file:///bad.swf"));
+        await Promise.resolve();
+        const firstCount = getDetVmModuleCompileCount();
+        // Second call with the same corrupt Uint8Array must NOT stick on the cached rejected promise
+        await assert.rejects(() => ctrl.loadSwf(swf, "file:///bad.swf"));
+        assert.strictEqual(
+            getDetVmModuleCompileCount(),
+            firstCount + 1,
+            "Rejected compiledBytesCache entry must be evicted so retries re-attempt compilation",
+        );
+        ctrl.destroy();
     });
 });
 

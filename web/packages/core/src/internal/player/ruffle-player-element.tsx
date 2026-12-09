@@ -17,6 +17,7 @@ import type {
     ReplayHeader,
     ReplayInputEvent,
     ReplayPlaybackState,
+    RollbackOptions,
     StepFrameOptions,
 } from "../../deterministic/types.js";
 
@@ -31,6 +32,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         null;
     #detController: DeterministicController | null = null;
     #detCanvas: HTMLCanvasElement | null = null;
+    #detLoadGeneration = 0;
 
     get onFSCommand(): ((command: string, args: string) => void) | null {
         return this.#legacyFSCommandHandler;
@@ -108,6 +110,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     disconnectedCallback(): void {
+        this.#detLoadGeneration++;
         this.#detController?.destroy();
         this.#detController = null;
         this.#detCanvas?.remove();
@@ -134,11 +137,19 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         options: string | URLLoadOptions | DataLoadOptions,
     ): Promise<void> {
         const controller = this.#requireDetController();
+        const loadGen = ++this.#detLoadGeneration;
+        const isStale = (): boolean =>
+            loadGen !== this.#detLoadGeneration ||
+            this.#detController !== controller;
+
         let swfBytes: Uint8Array;
         let swfUrl = "file:///movie.swf";
         if (typeof options === "string") {
             swfUrl = options;
             const resp = await fetch(options);
+            if (isStale()) {
+                return;
+            }
             if (!resp.ok) {
                 throw new Error(`Failed to fetch SWF (${resp.status}): ${options}`);
             }
@@ -160,12 +171,19 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         } else if ("url" in options && options.url) {
             swfUrl = options.url;
             const resp = await fetch(options.url);
+            if (isStale()) {
+                return;
+            }
             if (!resp.ok) {
                 throw new Error(`Failed to fetch SWF (${resp.status}): ${options.url}`);
             }
             swfBytes = new Uint8Array(await resp.arrayBuffer());
         } else {
             throw new Error("Deterministic load requires a SWF URL or data bytes");
+        }
+
+        if (isStale()) {
+            return;
         }
 
         if (typeof document !== "undefined") {
@@ -198,6 +216,9 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         }
 
         await controller.loadSwf(swfBytes, swfUrl);
+        if (isStale()) {
+            controller.destroy();
+        }
     }
 
     #requireDetController(): DeterministicController {
@@ -283,6 +304,14 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         this.#requireDetController().captureReplayCheckpoint();
     }
 
+    startLiveLoop(): void {
+        this.#requireDetController().startLiveLoop();
+    }
+
+    stopLiveLoop(): void {
+        this.#requireDetController().stopLiveLoop();
+    }
+
     enableRollbackBuffer(
         capacityFrames?: number,
         snapshotInterval?: number,
@@ -298,26 +327,42 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         correctedInputs:
             | Map<number, ReplayInputEvent[]>
             | Record<number, ReplayInputEvent[]>,
+        options?: RollbackOptions,
     ): Promise<void> {
         await this.#requireDetController().rollbackAndResimulate(
             targetFrame,
             correctedInputs,
+            options,
         );
     }
 
     play(): void {
+        if (this.#detController) {
+            this.#detController.play();
+            return;
+        }
         this.#inner.play();
     }
 
     get isPlaying(): boolean {
+        if (this.#detController) {
+            return this.#detController.isPlaying;
+        }
         return this.#inner.isPlaying;
     }
 
     get volume(): number {
+        if (this.#detController) {
+            return this.#detController.volume;
+        }
         return this.#inner.volume;
     }
 
     set volume(value: number) {
+        if (this.#detController) {
+            this.#detController.volume = value;
+            return;
+        }
         this.#inner.volume = value;
     }
 
@@ -346,6 +391,10 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     pause(): void {
+        if (this.#detController) {
+            this.#detController.pause();
+            return;
+        }
         this.#inner.pause();
     }
 

@@ -704,12 +704,15 @@ impl NativeRollbackSession {
             ));
         }
 
-        // Apply corrected inputs for frames >= target_frame
+        // Apply corrected inputs for frames >= target_frame (preserving omitted frames,
+        // matching the web `DeterministicPlayerController::rollbackAndResimulate` semantics).
         for frame in target_frame..current_frame {
             if let Some(corrected) = corrected_inputs.get(&frame) {
-                self.inputs_by_frame.insert(frame, corrected.clone());
-            } else {
-                self.inputs_by_frame.remove(&frame);
+                if corrected.is_empty() {
+                    self.inputs_by_frame.remove(&frame);
+                } else {
+                    self.inputs_by_frame.insert(frame, corrected.clone());
+                }
             }
         }
 

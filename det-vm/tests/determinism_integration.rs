@@ -368,6 +368,60 @@ fn rollback_and_resimulate_matches_clean_reference_run() {
         reference.logical_state_hash(),
         "Rollback + resimulation must converge bit-for-bit with the true timeline"
     );
+
+    // Also verify that omitted frames after target_frame preserve previously recorded inputs
+    let mut session2 = NativeRollbackSession::new(
+        bytes.clone(),
+        "file:///rb2.swf".into(),
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut reference2 = DeterministicVm::new(
+        &bytes,
+        "file:///rb2.swf",
+        cfg,
+        vec![],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let click_f10 = vec![ReplayInputEvent::MouseDown {
+        x: 20.0,
+        y: 20.0,
+        button: 0,
+    }];
+    let move_f15 = vec![ReplayInputEvent::MouseMove { x: 80.0, y: 90.0 }];
+    for frame in 0..20u32 {
+        let render = frame == 19;
+        let ref_ev = if frame == 10 {
+            &click_f10[..]
+        } else if frame == 15 {
+            &move_f15[..]
+        } else {
+            &[]
+        };
+        let ses_ev = if frame == 10 {
+            wrong_move.clone()
+        } else if frame == 15 {
+            move_f15.clone()
+        } else {
+            vec![]
+        };
+        reference2.step_frame(ref_ev, render);
+        session2.step_frame(ses_ev, render);
+    }
+    // Correct ONLY frame 10; frame 15 is omitted and MUST remain intact!
+    let mut only_f10 = BTreeMap::new();
+    only_f10.insert(10, click_f10);
+    session2.rollback_and_resimulate(10, only_f10).unwrap();
+    assert_eq!(
+        session2.vm().logical_state_hash(),
+        reference2.logical_state_hash(),
+        "Omitted frames in rollback_and_resimulate must preserve prior inputs"
+    );
 }
 
 #[test]

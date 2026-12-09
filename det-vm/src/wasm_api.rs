@@ -9,7 +9,7 @@
 
 use crate::format::{
     ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent, SaveStateEnvelope, StampedEvent,
-    format_hex_bytes, format_hex_u64,
+    format_hex_bytes, format_hex_u64, parse_assets_bin, parse_checkpoints_bin,
 };
 use crate::vm::{DEFAULT_WASM_BUILD_ID, DeterministicVm};
 use ruffle_core::DeterministicConfig;
@@ -62,76 +62,6 @@ struct JsSaveStateHeader {
     has_canonical_recipe: bool,
     has_page_delta: bool,
     sol_count: usize,
-}
-
-fn parse_assets_bin(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let mut map = BTreeMap::new();
-    if bytes.is_empty() {
-        return Ok(map);
-    }
-    let mut pos = 0usize;
-    let read_u32 = |p: &mut usize| -> Result<u32, String> {
-        if *p + 4 > bytes.len() {
-            return Err("Unexpected EOF reading assets bundle u32".into());
-        }
-        let v = u32::from_le_bytes([bytes[*p], bytes[*p + 1], bytes[*p + 2], bytes[*p + 3]]);
-        *p += 4;
-        Ok(v)
-    };
-    let count = read_u32(&mut pos)? as usize;
-    for _ in 0..count {
-        let url_len = read_u32(&mut pos)? as usize;
-        if pos + url_len > bytes.len() {
-            return Err("Unexpected EOF reading asset URL".into());
-        }
-        let url = std::str::from_utf8(&bytes[pos..pos + url_len])
-            .map_err(|e| format!("Invalid UTF-8 asset URL: {e}"))?
-            .to_string();
-        pos += url_len;
-        let data_len = read_u32(&mut pos)? as usize;
-        if pos + data_len > bytes.len() {
-            return Err("Unexpected EOF reading asset payload".into());
-        }
-        let data = bytes[pos..pos + data_len].to_vec();
-        pos += data_len;
-        map.insert(url, data);
-    }
-    Ok(map)
-}
-
-fn parse_checkpoints_bin(bytes: &[u8]) -> Result<Vec<ReplayCheckpoint>, String> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut pos = 0usize;
-    let read_u32 = |p: &mut usize| -> Result<u32, String> {
-        if *p + 4 > bytes.len() {
-            return Err("Unexpected EOF reading checkpoints u32".into());
-        }
-        let v = u32::from_le_bytes([bytes[*p], bytes[*p + 1], bytes[*p + 2], bytes[*p + 3]]);
-        *p += 4;
-        Ok(v)
-    };
-    let count = read_u32(&mut pos)? as usize;
-    let mut out = Vec::with_capacity(count.min(1024));
-    for _ in 0..count {
-        let frame_index = read_u32(&mut pos)?;
-        let hash_lo = read_u32(&mut pos)?;
-        let hash_hi = read_u32(&mut pos)?;
-        let state_hash = (u64::from(hash_hi) << 32) | u64::from(hash_lo);
-        let delta_len = read_u32(&mut pos)? as usize;
-        if pos + delta_len > bytes.len() {
-            return Err("Unexpected EOF reading checkpoint page delta".into());
-        }
-        let page_delta_gz = bytes[pos..pos + delta_len].to_vec();
-        pos += delta_len;
-        out.push(ReplayCheckpoint {
-            frame_index,
-            state_hash,
-            page_delta_gz,
-        });
-    }
-    Ok(out)
 }
 
 #[wasm_bindgen]

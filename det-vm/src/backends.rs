@@ -1228,7 +1228,17 @@ impl<'a> SoftCanvas<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32, color: ProxyColor, mode: u8) {
+    fn draw_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        half_w: f32,
+        color: ProxyColor,
+        is_premul: bool,
+        mode: u8,
+    ) {
         let hw = half_w.max(0.5);
         let min_x = (x0.min(x1) - hw).floor() as i32;
         let max_x = (x0.max(x1) + hw).ceil() as i32;
@@ -1252,7 +1262,11 @@ impl<'a> SoftCanvas<'a> {
                 let cy = y0 + t * dy;
                 let dsq = (px - cx) * (px - cx) + (py - cy) * (py - cy);
                 if dsq <= hw_sq {
-                    self.blend_straight(x, y, color.r, color.g, color.b, color.a, mode);
+                    if is_premul {
+                        self.blend_premul(x, y, color.r, color.g, color.b, color.a, mode);
+                    } else {
+                        self.blend_straight(x, y, color.r, color.g, color.b, color.a, mode);
+                    }
                 }
             }
         }
@@ -1835,7 +1849,7 @@ fn rasterize_commands(
                             }
                             let subpaths = flatten_ops(ops, m, *is_closed);
                             let half_w = (width.max(1.0) * scale.max(0.5)) * 0.5;
-                            let (stroke_color, _) = sample_fill_style(
+                            let (stroke_color, is_premul) = sample_fill_style(
                                 style,
                                 0.0,
                                 0.0,
@@ -1851,6 +1865,7 @@ fn rasterize_commands(
                                         seg[1].1,
                                         half_w,
                                         stroke_color,
+                                        is_premul,
                                         blend_mode,
                                     );
                                 }
@@ -2034,8 +2049,58 @@ impl RenderBackend for ProxyRenderBackend {
         &mut self,
         clear: Color,
         commands: CommandList,
-        _cache_entries: Vec<BitmapCacheEntry>,
+        cache_entries: Vec<BitmapCacheEntry>,
     ) {
+        let has_cache_entries = !cache_entries.is_empty();
+        if has_cache_entries {
+            let mut st = self.state.lock().unwrap();
+            for entry in cache_entries {
+                let Some(id) = extract_bitmap_id(&entry.handle) else {
+                    continue;
+                };
+                let (width, height) = match st.bitmaps.get(&id) {
+                    Some(bmp) if bmp.width > 0 && bmp.height > 0 => (bmp.width, bmp.height),
+                    _ => continue,
+                };
+                let converted_cache = convert_command_list(&entry.commands);
+                let pixel_count = (width as usize) * (height as usize);
+                let mut dst_rgba = vec![0u8; pixel_count * 4];
+                if entry.clear.a > 0 {
+                    let a = u16::from(entry.clear.a);
+                    let pr = ((u16::from(entry.clear.r) * a + 127) / 255) as u8;
+                    let pg = ((u16::from(entry.clear.g) * a + 127) / 255) as u8;
+                    let pb = ((u16::from(entry.clear.b) * a + 127) / 255) as u8;
+                    let px = [pr, pg, pb, entry.clear.a];
+                    for chunk in dst_rgba.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
+                    }
+                }
+                let bounds = PixelRegion::for_whole_size(width, height);
+                {
+                    let mut canvas = SoftCanvas::new(width, height, bounds, &mut dst_rgba);
+                    rasterize_commands(
+                        &mut canvas,
+                        &converted_cache,
+                        &st.shapes,
+                        &st.bitmaps,
+                        ProxyMatrix::identity(),
+                        BlendMode::Normal as u8,
+                    );
+                }
+                if let Some(bmp) = st.bitmaps.get_mut(&id) {
+                    bmp.rgba = dst_rgba;
+                    st.dirty_bitmaps.insert(id);
+                }
+            }
+        }
+
+        // `Player::render_no_draw` submits an empty `CommandList` with non-empty `cache_entries`
+        // solely to update `cacheAsBitmap` textures during headless frames; preserve the last
+        // rendered frame's command list and digest instead of clobbering them with blank.
+        if commands.commands.is_empty() && has_cache_entries {
+            return;
+        }
+
         let converted = convert_command_list(&commands);
         let clear_proxy: ProxyColor = clear.into();
         let mut cmd_bin = Vec::with_capacity(converted.len() * 48 + 4);
@@ -2129,7 +2194,7 @@ impl RenderBackend for ProxyRenderBackend {
                 if y >= rgba_bmp.height() as usize {
                     break;
                 }
-                let copy_px = (x_max - x_min).min(src_w.saturating_sub(x_min));
+                let copy_px = x_max.saturating_sub(x_min).min(src_w.saturating_sub(x_min));
                 let dst_off = (y * dst_w + x_min) * 4;
                 let src_off = (y * src_w + x_min) * 4;
                 let byte_len = copy_px * 4;
@@ -2753,5 +2818,152 @@ mod tests {
         let (url, data) = nav.lookup_asset("other/unique.xml").unwrap();
         assert_eq!(url, "https://game.local/other/unique.xml");
         assert_eq!(data, b"UNIQ".to_vec());
+    }
+
+    #[test]
+    fn submit_frame_rasterizes_cache_entries_and_guards_no_draw_digest() {
+        let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions {
+            width: 64,
+            height: 64,
+            scale_factor: 1.0,
+        });
+
+        // Submit a normal non-empty frame first
+        let mut real_cmds = CommandList::new();
+        real_cmds.commands.push(Command::DrawRect {
+            color: Color { r: 255, g: 0, b: 0, a: 255 },
+            matrix: Matrix::scale(10.0, 10.0),
+        });
+        backend.submit_frame(Color::WHITE, real_cmds, Vec::new());
+        let real_digest = handle.last_render_digest();
+        assert_ne!(real_digest, 0);
+
+        // Create an empty cache texture and submit a cache-only `render_no_draw` pass
+        let cache_bmp = backend
+            .create_empty_texture(NonZeroU32::new(8).unwrap(), NonZeroU32::new(8).unwrap())
+            .unwrap();
+        let cache_id = extract_bitmap_id(&cache_bmp).unwrap();
+        // Drain initial dirty bitmaps so we verify submit_frame marks it dirty again
+        let _ = handle.encode_frame_packet();
+
+        let mut cache_cmds = CommandList::new();
+        cache_cmds.commands.push(Command::DrawRect {
+            color: Color { r: 0, g: 255, b: 0, a: 255 },
+            matrix: Matrix::scale(8.0, 8.0),
+        });
+        backend.submit_frame(
+            Color::WHITE,
+            CommandList::new(),
+            vec![BitmapCacheEntry {
+                handle: cache_bmp,
+                commands: cache_cmds,
+                clear: Color::from_rgba(0),
+                filters: Vec::new(),
+            }],
+        );
+
+        // Digest must NOT have been clobbered by the empty CommandList
+        assert_eq!(
+            handle.last_render_digest(),
+            real_digest,
+            "cache-only render_no_draw pass must preserve last_render_digest"
+        );
+
+        let st = backend.state.lock().unwrap();
+        assert!(
+            st.dirty_bitmaps.contains(&cache_id),
+            "cache bitmap must be marked dirty after submit_frame"
+        );
+        let stored = st.bitmaps.get(&cache_id).unwrap();
+        // Pixel (2, 2) should be opaque green (r=0, g=255, b=0, a=255)
+        let off = (2 * 8 + 2) * 4;
+        assert_eq!(&stored.rgba[off..off + 4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn update_texture_inverted_region_does_not_panic() {
+        let (mut backend, _handle) = ProxyRenderBackend::new(ViewportDimensions {
+            width: 32,
+            height: 32,
+            scale_factor: 1.0,
+        });
+        let bmp = backend
+            .create_empty_texture(NonZeroU32::new(8).unwrap(), NonZeroU32::new(8).unwrap())
+            .unwrap();
+        let src = Bitmap::new(8, 8, ruffle_render::bitmap::BitmapFormat::Rgba, vec![255u8; 8 * 8 * 4]);
+        let inverted = PixelRegion {
+            x_min: 6,
+            x_max: 2,
+            y_min: 0,
+            y_max: 4,
+        };
+        backend
+            .update_texture(&bmp, src, inverted)
+            .expect("inverted PixelRegion must not panic");
+    }
+
+    #[test]
+    fn stroke_with_premultiplied_bitmap_fill_preserves_premul_invariant() {
+        let mut bitmaps = BTreeMap::new();
+        // Premultiplied 50% alpha red pixel: r=128, g=0, b=0, a=128
+        bitmaps.insert(
+            1,
+            StoredBitmap {
+                id: 1,
+                width: 2,
+                height: 2,
+                rgba: vec![128, 0, 0, 128].repeat(4),
+            },
+        );
+        let mut shapes = BTreeMap::new();
+        shapes.insert(
+            1,
+            StoredShape {
+                id: 1,
+                paths: vec![ProxyDrawPath::Stroke {
+                    width: 4.0,
+                    cap_start: 0,
+                    cap_end: 0,
+                    join: 0,
+                    miter_limit: 3.0,
+                    style: ProxyFillStyle::Bitmap {
+                        bitmap_id: 1,
+                        matrix: ProxyMatrix::identity(),
+                        repeating: true,
+                        smoothed: false,
+                    },
+                    is_closed: false,
+                    ops: vec![
+                        ProxyDrawOp::M { x: 2.0, y: 8.0 },
+                        ProxyDrawOp::L { x: 14.0, y: 8.0 },
+                    ],
+                }],
+            },
+        );
+        let mut dst = vec![0u8; 16 * 16 * 4];
+        let bounds = PixelRegion::for_whole_size(16, 16);
+        {
+            let mut canvas = SoftCanvas::new(16, 16, bounds, &mut dst);
+            rasterize_commands(
+                &mut canvas,
+                &[ProxyCommand::RenderShape {
+                    shape_id: 1,
+                    matrix: ProxyMatrix::identity(),
+                    color_transform: ProxyColorTransform::identity(),
+                }],
+                &shapes,
+                &bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+            );
+        }
+        // Center of the horizontal stroke at (8, 8): premul r should be ~128 (NOT ~64 from double-premul!)
+        let off = (8 * 16 + 8) * 4;
+        assert_eq!(dst[off + 3], 128, "alpha should be 128");
+        assert!(
+            (i32::from(dst[off]) - 128).abs() <= 1,
+            "premultiplied stroke bitmap must not be double-premultiplied, got {:?}",
+            &dst[off..off + 4]
+        );
     }
 }

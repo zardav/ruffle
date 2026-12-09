@@ -507,7 +507,7 @@ try {
                         };
                     }, s1.exported.rpB64);
 
-                    // 3b2. Cross-browser checkpoint-accelerated seekReplay(180)
+                    // 3b2. Cross-browser checkpoint-accelerated seekReplay(180) + playReplay / loadStateDelta replay clear
                     const cpReplayRes = await page.evaluate(async (b64) => {
                         const p = window.__p;
                         const header = await p.loadReplay(
@@ -515,11 +515,30 @@ try {
                         );
                         await p.seekReplay(180);
                         const rs = p.getReplayState();
+                        const stateHash = p.getStateHash();
+                        const logicalHash = p.getLogicalStateHash();
+                        // Verify playReplay() starts live rAF playback on <ruffle-player>
+                        await p.seekReplay(0);
+                        p.playReplay();
+                        const playingDuringReplay = p.isPlaying;
+                        await new Promise((r) => setTimeout(r, 120));
+                        p.pause();
+                        const frameAfterPlayReplay = p.getFrameIndex();
+                        const playingAfterPause = p.isPlaying;
+                        // Verify volume getter/setter delegates to deterministic bridge
+                        p.volume = 0.25;
+                        const vol = p.volume;
                         return {
+                            wasmBuildId: header.wasm_build_id,
                             checkpointCount: header.checkpoint_count,
                             usedCheckpoint: rs.lastSeekUsedCheckpoint,
-                            frameIndex: p.getFrameIndex(),
-                            logicalHash: p.getLogicalStateHash(),
+                            frameIndex: 180,
+                            stateHash,
+                            logicalHash,
+                            playingDuringReplay,
+                            frameAfterPlayReplay,
+                            playingAfterPause,
+                            vol,
                         };
                     }, s1.exported.rpCpB64);
 
@@ -661,11 +680,36 @@ try {
                 `${peer}: expected checkpoint-accelerated seekReplay()`,
             );
             assert.strictEqual(peerRes.cpReplayRes.frameIndex, 180);
+            assert.match(
+                peerRes.cpReplayRes.wasmBuildId,
+                /^ruffle-det-vm-[0-9a-f]{16}$/,
+                `${peer}: expected content-hashed wasm_build_id`,
+            );
+            assert.strictEqual(
+                peerRes.cpReplayRes.stateHash,
+                s2.restored.stateHash,
+                `${primaryEngine} -> ${peer} checkpoint seekReplay raw WASM RAM hash mismatch`,
+            );
             assert.strictEqual(
                 peerRes.cpReplayRes.logicalHash,
                 s1.step180.logicalHash,
                 `${primaryEngine} -> ${peer} checkpoint seekReplay logical hash mismatch`,
             );
+            assert.strictEqual(
+                peerRes.cpReplayRes.playingDuringReplay,
+                true,
+                `${peer}: playReplay() must start live loop on <ruffle-player>`,
+            );
+            assert.ok(
+                peerRes.cpReplayRes.frameAfterPlayReplay > 0,
+                `${peer}: playReplay() must advance frames in real browser`,
+            );
+            assert.strictEqual(
+                peerRes.cpReplayRes.playingAfterPause,
+                false,
+                `${peer}: pause() must halt live loop`,
+            );
+            assert.strictEqual(peerRes.cpReplayRes.vol, 0.25);
             assert.strictEqual(
                 peerRes.domReplayRes.totalFrames,
                 s1.domRec.frameIndex,

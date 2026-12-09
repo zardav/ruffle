@@ -82,14 +82,6 @@ run(
 // clean linear memory each time) without leaking `?detInstance=N` module entries.
 const outJs = path.join(outDir, "ruffle_det_vm.js");
 const jsSource = readFileSync(outJs, "utf8");
-if (!jsSource.includes("__ruffle_det_reset_instance")) {
-    writeFileSync(
-        outJs,
-        jsSource +
-            "\nexport function __ruffle_det_reset_instance() {\n    wasm = undefined;\n}\n",
-    );
-}
-
 const outWasm = path.join(outDir, "ruffle_det_vm_bg.wasm");
 if (process.env["SKIP_WASM_OPT"] !== "1" && hasCommand("wasm-opt")) {
     run("wasm-opt", ["-Oz", "-o", outWasm, outWasm], repoRoot);
@@ -97,6 +89,19 @@ if (process.env["SKIP_WASM_OPT"] !== "1" && hasCommand("wasm-opt")) {
 
 const wasmBytes = readFileSync(outWasm);
 const wasmSha256 = createHash("sha256").update(wasmBytes).digest("hex");
+const computedWasmBuildId = `ruffle-det-vm-${wasmSha256.slice(0, 16)}`;
+
+let patchedJs = jsSource;
+if (!patchedJs.includes("__ruffle_det_reset_instance")) {
+    patchedJs +=
+        "\nexport function __ruffle_det_reset_instance() {\n    wasm = undefined;\n}\n";
+}
+if (!patchedJs.includes("__ruffle_det_wasm_build_id")) {
+    patchedJs += `\nexport const __ruffle_det_wasm_build_id = ${JSON.stringify(computedWasmBuildId)};\n`;
+}
+if (patchedJs !== jsSource) {
+    writeFileSync(outJs, patchedJs);
+}
 let gitCommit = process.env["GITHUB_SHA"] ?? "unknown";
 if (gitCommit === "unknown") {
     try {

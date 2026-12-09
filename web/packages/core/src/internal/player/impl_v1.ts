@@ -12,27 +12,26 @@ import type {
     ReplayHeader,
     ReplayInputEvent,
     ReplayPlaybackState,
+    RollbackOptions,
     StepFrameOptions,
 } from "../../deterministic/types.js";
 
+type DetHostElement = DeterministicPlayerAPI & {
+    load(
+        options: string | URLLoadOptions | DataLoadOptions,
+        isPolyfillElement?: boolean,
+    ): Promise<void>;
+    play(): void;
+    pause(): void;
+    readonly isPlaying: boolean;
+    volume: number;
+};
+
 export class PlayerV1Impl implements PlayerV1 {
     #inner: InnerPlayer;
-    #detHost: DeterministicPlayerAPI & {
-        load(
-            options: string | URLLoadOptions | DataLoadOptions,
-            isPolyfillElement?: boolean,
-        ): Promise<void>;
-    };
+    #detHost: DetHostElement;
 
-    constructor(
-        inner: InnerPlayer,
-        detHost: DeterministicPlayerAPI & {
-            load(
-                options: string | URLLoadOptions | DataLoadOptions,
-                isPolyfillElement?: boolean,
-            ): Promise<void>;
-        },
-    ) {
+    constructor(inner: InnerPlayer, detHost: DetHostElement) {
         this.#inner = inner;
         this.#detHost = detHost;
     }
@@ -65,19 +64,19 @@ export class PlayerV1Impl implements PlayerV1 {
     }
 
     resume(): void {
-        this.#inner.play();
+        this.#detHost.play();
     }
 
     get isPlaying(): boolean {
-        return this.#inner.isPlaying;
+        return this.#detHost.isPlaying;
     }
 
     get volume(): number {
-        return this.#inner.volume;
+        return this.#detHost.volume;
     }
 
     set volume(value: number) {
-        this.#inner.volume = value;
+        this.#detHost.volume = value;
     }
 
     get fullscreenEnabled(): boolean {
@@ -109,11 +108,11 @@ export class PlayerV1Impl implements PlayerV1 {
     }
 
     suspend(): void {
-        this.#inner.pause();
+        this.#detHost.pause();
     }
 
     get suspended(): boolean {
-        return !this.#inner.isPlaying;
+        return !this.#detHost.isPlaying;
     }
 
     set traceObserver(observer: ((message: string) => void) | null) {
@@ -203,6 +202,14 @@ export class PlayerV1Impl implements PlayerV1 {
         this.#detHost.captureReplayCheckpoint();
     }
 
+    startLiveLoop(): void {
+        this.#detHost.startLiveLoop();
+    }
+
+    stopLiveLoop(): void {
+        this.#detHost.stopLiveLoop();
+    }
+
     enableRollbackBuffer(
         capacityFrames?: number,
         snapshotInterval?: number,
@@ -215,7 +222,12 @@ export class PlayerV1Impl implements PlayerV1 {
         correctedInputs:
             | Map<number, ReplayInputEvent[]>
             | Record<number, ReplayInputEvent[]>,
+        options?: RollbackOptions,
     ): Promise<void> {
-        await this.#detHost.rollbackAndResimulate(targetFrame, correctedInputs);
+        await this.#detHost.rollbackAndResimulate(
+            targetFrame,
+            correctedInputs,
+            options,
+        );
     }
 }

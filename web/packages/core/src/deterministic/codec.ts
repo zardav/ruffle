@@ -134,6 +134,14 @@ export function formatHex64(val: bigint): string {
     return (val & MASK64).toString(16).padStart(16, "0");
 }
 
+/**
+ * Computes a deterministic xxHash64 digest over the entire T0 baseline linear memory image.
+ * Stored in RFSS TLV tag `0x0004` to detect any T0 layout shift on unmodified pages.
+ */
+export function hashBaselineT0(baseline: Uint8Array): bigint {
+    return xxHash64(baseline, 0x5246_4254n);
+}
+
 function pagesEqual(
     baseline: Uint8Array,
     current: Uint8Array,
@@ -578,6 +586,8 @@ export function parseSaveStateEnvelope(
     const solsGz = hasSols ? readBytes() : null;
 
     let assetManifestSha256: string | null = null;
+    let baselineT0Hash: string | null = null;
+    let solCountTlv: number | null = null;
     if (pos < bytes.length) {
         const tlvCount = readVarUint();
         if (tlvCount > 1024) {
@@ -596,6 +606,12 @@ export function parseSaveStateEnvelope(
                     hex += val[j]!.toString(16).padStart(2, "0");
                 }
                 assetManifestSha256 = hex;
+            } else if (tag === 0x0004 && val.length === 8) {
+                const dv = new DataView(val.buffer, val.byteOffset, 8);
+                baselineT0Hash = formatHex64(dv.getBigUint64(0, true));
+            } else if (tag === 0x0005 && val.length === 4) {
+                const dv = new DataView(val.buffer, val.byteOffset, 4);
+                solCountTlv = dv.getUint32(0, true);
             }
         }
     }
@@ -607,6 +623,7 @@ export function parseSaveStateEnvelope(
             ruffle_commit: ruffleCommit,
             swf_sha256: swfSha256,
             asset_manifest_sha256: assetManifestSha256,
+            baseline_t0_hash: baselineT0Hash,
             frame_index: frameIndex,
             seed_lo: seedLo,
             seed_hi: seedHi,
@@ -616,7 +633,7 @@ export function parseSaveStateEnvelope(
             state_hash: stateHash,
             has_canonical_recipe: hasCanonicalRecipe,
             has_page_delta: hasPageDelta,
-            sol_count: hasSols ? 1 : 0,
+            sol_count: solCountTlv ?? (hasSols ? 1 : 0),
         },
         canonicalRecipe,
         pageDeltaGz,
@@ -1067,10 +1084,17 @@ export async function encodeReplayEnvelope(
         w.writeBytes(cp.pageDeltaGz);
     }
 
-    w.writeVarUint(opts.events.length);
+    // Stably sort events by frame so delta encoding never corrupts non-monotonic timestamps
+    // and `TLV_PLAYER_IDS` stays aligned with the encoded event stream.
+    const sortedEvents = opts.events
+        .map((ev, idx) => ({ ev, idx }))
+        .sort((a, b) => a.ev.frame - b.ev.frame || a.idx - b.idx)
+        .map((x) => x.ev);
+
+    w.writeVarUint(sortedEvents.length);
     let lastFrame = 0;
     let hasNonZeroPlayer = false;
-    for (const stamped of opts.events) {
+    for (const stamped of sortedEvents) {
         const delta = Math.max(0, stamped.frame - lastFrame);
         lastFrame = stamped.frame;
         w.writeVarUint(delta);
@@ -1088,9 +1112,9 @@ export async function encodeReplayEnvelope(
         tlvs.push([0x0002, textEncoder.encode(opts.metadataJson)]);
     }
     if (hasNonZeroPlayer) {
-        const pids = new Uint8Array(opts.events.length);
-        for (let i = 0; i < opts.events.length; i++) {
-            pids[i] = opts.events[i]!.player_id & 0xff;
+        const pids = new Uint8Array(sortedEvents.length);
+        for (let i = 0; i < sortedEvents.length; i++) {
+            pids[i] = sortedEvents[i]!.player_id & 0xff;
         }
         tlvs.push([0x0003, pids]);
     }
@@ -1387,6 +1411,7 @@ export interface EncodeSaveStateEnvelopeOptions {
     pageDeltaGz: Uint8Array | null;
     sols: Array<[string, number[]]>;
     assetManifestSha256Hex?: string;
+    baselineT0Hash?: bigint;
 }
 
 /**
@@ -1443,10 +1468,26 @@ export async function encodeSaveStateEnvelope(
         const solGz = await gzipCompress(sw.finish());
         w.writeBytes(solGz);
     }
+    const tlvs: Array<[number, Uint8Array]> = [];
     if (opts.assetManifestSha256Hex && opts.assetManifestSha256Hex.length === 64) {
-        w.writeVarUint(1);
-        w.writeU16LE(0x0001);
-        w.writeBytes(hexToBytes32(opts.assetManifestSha256Hex));
+        tlvs.push([0x0001, hexToBytes32(opts.assetManifestSha256Hex)]);
+    }
+    if (opts.baselineT0Hash !== undefined) {
+        const buf = new Uint8Array(8);
+        new DataView(buf.buffer).setBigUint64(0, opts.baselineT0Hash & MASK64, true);
+        tlvs.push([0x0004, buf]);
+    }
+    if (opts.sols.length > 0) {
+        const buf = new Uint8Array(4);
+        new DataView(buf.buffer).setUint32(0, opts.sols.length >>> 0, true);
+        tlvs.push([0x0005, buf]);
+    }
+    if (tlvs.length > 0) {
+        w.writeVarUint(tlvs.length);
+        for (const [tag, val] of tlvs) {
+            w.writeU16LE(tag);
+            w.writeBytes(val);
+        }
     }
 
     return new Uint8Array(w.finish());

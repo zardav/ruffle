@@ -24,6 +24,12 @@ pub const PAGE_SIZE: usize = 4096;
 pub const TLV_ASSET_MANIFEST_SHA256: u16 = 0x0001;
 pub const TLV_REPLAY_METADATA_JSON: u16 = 0x0002;
 pub const TLV_PLAYER_IDS: u16 = 0x0003;
+pub const TLV_BASELINE_T0_HASH: u16 = 0x0004;
+pub const TLV_SOL_COUNT: u16 = 0x0005;
+
+/// Safety bounds against crafted/corrupt payloads (gzip bombs or huge memory allocations).
+pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_TARGET_MEM_BYTES: usize = 256 * 1024 * 1024;
 
 /// Canonical xxHash64 implementation matching the JS `xxHash64` implementation bit-for-bit.
 pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
@@ -388,10 +394,16 @@ impl ReplayEnvelope {
             write_bytes(&mut payload, &cp.page_delta_gz);
         }
 
-        write_varuint(&mut payload, self.events.len() as u64);
+        // Stably sort events by frame so delta encoding never corrupts out-of-order timestamps,
+        // keeping `TLV_PLAYER_IDS` aligned with the encoded order.
+        let mut event_order: Vec<usize> = (0..self.events.len()).collect();
+        event_order.sort_by_key(|&i| self.events[i].frame);
+
+        write_varuint(&mut payload, event_order.len() as u64);
         let mut last_frame = 0u32;
-        for stamped in &self.events {
-            let delta = stamped.frame.saturating_sub(last_frame);
+        for &idx in &event_order {
+            let stamped = &self.events[idx];
+            let delta = stamped.frame - last_frame;
             last_frame = stamped.frame;
             write_varuint(&mut payload, u64::from(delta));
             stamped.event.write_binary(&mut payload);
@@ -406,7 +418,7 @@ impl ReplayEnvelope {
             .cloned()
             .collect();
         if has_nonzero_player {
-            let pids: Vec<u8> = self.events.iter().map(|e| e.player_id).collect();
+            let pids: Vec<u8> = event_order.iter().map(|&i| self.events[i].player_id).collect();
             tlvs.push((TLV_PLAYER_IDS, pids));
         }
         if !tlvs.is_empty() {
@@ -443,7 +455,7 @@ impl ReplayEnvelope {
         let fixed_fps = cur.read_f64()?;
         let total_frames = cur.read_u32()?;
 
-        let sol_count = cur.read_varuint()? as usize;
+        let sol_count = cur.read_varuint_usize()?;
         let mut initial_sols = Vec::with_capacity(sol_count.min(4096));
         for _ in 0..sol_count {
             let name = cur.read_str()?;
@@ -451,10 +463,10 @@ impl ReplayEnvelope {
             initial_sols.push((name, data));
         }
 
-        let cp_count = cur.read_varuint()? as usize;
+        let cp_count = cur.read_varuint_usize()?;
         let mut checkpoints = Vec::with_capacity(cp_count.min(1024));
         for _ in 0..cp_count {
-            let frame_index = cur.read_varuint()? as u32;
+            let frame_index = cur.read_varuint_u32()?;
             let state_hash = cur.read_u64()?;
             let page_delta_gz = cur.read_bytes()?;
             checkpoints.push(ReplayCheckpoint {
@@ -464,11 +476,11 @@ impl ReplayEnvelope {
             });
         }
 
-        let ev_count = cur.read_varuint()? as usize;
+        let ev_count = cur.read_varuint_usize()?;
         let mut events = Vec::with_capacity(ev_count.min(100_000));
         let mut current_frame = 0u32;
         for _ in 0..ev_count {
-            let delta = cur.read_varuint()? as u32;
+            let delta = cur.read_varuint_u32()?;
             current_frame = current_frame.saturating_add(delta);
             let event = ReplayInputEvent::read_binary(&mut cur)?;
             events.push(StampedEvent {
@@ -653,7 +665,7 @@ impl SaveStateEnvelope {
             let sol_gz = cur.read_bytes()?;
             let sol_raw = gzip_decompress(&sol_gz)?;
             let mut scur = Cursor::new(&sol_raw);
-            let count = scur.read_varuint()? as usize;
+            let count = scur.read_varuint_usize()?;
             let mut entries = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 let name = scur.read_str()?;
@@ -766,6 +778,11 @@ impl PageDeltaCodec {
     pub fn decode_raw(baseline: &[u8], delta_raw: &[u8]) -> Result<Vec<u8>, String> {
         let mut cur = Cursor::new(delta_raw);
         let target_len = cur.read_u32()? as usize;
+        if target_len > MAX_TARGET_MEM_BYTES {
+            return Err(format!(
+                "Page delta target memory length {target_len} exceeds maximum {MAX_TARGET_MEM_BYTES}"
+            ));
+        }
         let dirty_count = cur.read_u32()? as usize;
 
         let mut out = vec![0u8; target_len];
@@ -830,11 +847,106 @@ pub fn gzip_compress(input: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn gzip_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut decoder = GzDecoder::new(input);
+    let decoder = GzDecoder::new(input);
+    let mut limited = decoder.take(MAX_DECOMPRESSED_BYTES + 1);
     let mut out = Vec::new();
-    decoder
+    limited
         .read_to_end(&mut out)
         .map_err(|e| format!("gzip decompress failed: {e}"))?;
+    if (out.len() as u64) > MAX_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "Decompressed payload exceeds maximum size ({MAX_DECOMPRESSED_BYTES} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
+/// Decodes the binary virtual-asset bundle passed across the WASM FFI boundary,
+/// using checked arithmetic so crafted `u32::MAX` lengths cannot wrap on 32-bit targets.
+pub fn parse_assets_bin(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    if bytes.is_empty() {
+        return Ok(map);
+    }
+    let mut pos = 0usize;
+    let read_u32 = |p: &mut usize| -> Result<u32, String> {
+        let end = p
+            .checked_add(4)
+            .ok_or_else(|| "Length overflow reading assets bundle u32".to_string())?;
+        if end > bytes.len() {
+            return Err("Unexpected EOF reading assets bundle u32".into());
+        }
+        let v = u32::from_le_bytes([bytes[*p], bytes[*p + 1], bytes[*p + 2], bytes[*p + 3]]);
+        *p = end;
+        Ok(v)
+    };
+    let count = read_u32(&mut pos)? as usize;
+    for _ in 0..count {
+        let url_len = read_u32(&mut pos)? as usize;
+        let url_end = pos
+            .checked_add(url_len)
+            .ok_or_else(|| "Length overflow reading asset URL".to_string())?;
+        if url_end > bytes.len() {
+            return Err("Unexpected EOF reading asset URL".into());
+        }
+        let url = std::str::from_utf8(&bytes[pos..url_end])
+            .map_err(|e| format!("Invalid UTF-8 asset URL: {e}"))?
+            .to_string();
+        pos = url_end;
+        let data_len = read_u32(&mut pos)? as usize;
+        let data_end = pos
+            .checked_add(data_len)
+            .ok_or_else(|| "Length overflow reading asset payload".to_string())?;
+        if data_end > bytes.len() {
+            return Err("Unexpected EOF reading asset payload".into());
+        }
+        let data = bytes[pos..data_end].to_vec();
+        pos = data_end;
+        map.insert(url, data);
+    }
+    Ok(map)
+}
+
+/// Decodes the binary checkpoint list passed across the WASM FFI boundary,
+/// using checked arithmetic so crafted `u32::MAX` lengths cannot wrap on 32-bit targets.
+pub fn parse_checkpoints_bin(bytes: &[u8]) -> Result<Vec<ReplayCheckpoint>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pos = 0usize;
+    let read_u32 = |p: &mut usize| -> Result<u32, String> {
+        let end = p
+            .checked_add(4)
+            .ok_or_else(|| "Length overflow reading checkpoints u32".to_string())?;
+        if end > bytes.len() {
+            return Err("Unexpected EOF reading checkpoints u32".into());
+        }
+        let v = u32::from_le_bytes([bytes[*p], bytes[*p + 1], bytes[*p + 2], bytes[*p + 3]]);
+        *p = end;
+        Ok(v)
+    };
+    let count = read_u32(&mut pos)? as usize;
+    let mut out = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let frame_index = read_u32(&mut pos)?;
+        let hash_lo = read_u32(&mut pos)?;
+        let hash_hi = read_u32(&mut pos)?;
+        let state_hash = (u64::from(hash_hi) << 32) | u64::from(hash_lo);
+        let delta_len = read_u32(&mut pos)? as usize;
+        let delta_end = pos
+            .checked_add(delta_len)
+            .ok_or_else(|| "Length overflow reading checkpoint page delta".to_string())?;
+        if delta_end > bytes.len() {
+            return Err("Unexpected EOF reading checkpoint page delta".into());
+        }
+        let page_delta_gz = bytes[pos..delta_end].to_vec();
+        pos = delta_end;
+        out.push(ReplayCheckpoint {
+            frame_index,
+            state_hash,
+            page_delta_gz,
+        });
+    }
     Ok(out)
 }
 
@@ -886,7 +998,7 @@ fn write_tlv_trailer(out: &mut Vec<u8>, tlvs: &[(u16, Vec<u8>)]) {
 }
 
 fn read_tlv_trailer(cur: &mut Cursor<'_>) -> Result<Vec<(u16, Vec<u8>)>, String> {
-    let count = cur.read_varuint()? as usize;
+    let count = cur.read_varuint_usize()?;
     let mut out = Vec::with_capacity(count.min(256));
     for _ in 0..count {
         let tag = cur.read_u16()?;
@@ -970,8 +1082,18 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn read_varuint_usize(&mut self) -> Result<usize, String> {
+        let v = self.read_varuint()?;
+        usize::try_from(v).map_err(|_| format!("Varuint exceeds usize range: {v}"))
+    }
+
+    fn read_varuint_u32(&mut self) -> Result<u32, String> {
+        let v = self.read_varuint()?;
+        u32::try_from(v).map_err(|_| format!("Varuint exceeds u32 range: {v}"))
+    }
+
     fn read_bytes(&mut self) -> Result<Vec<u8>, String> {
-        let len = self.read_varuint()? as usize;
+        let len = self.read_varuint_usize()?;
         Ok(self.read_slice(len)?.to_vec())
     }
 
@@ -1273,5 +1395,80 @@ mod tests {
             decode_input_batch(&[]).unwrap(),
             Vec::<ReplayInputEvent>::new()
         );
+    }
+
+    #[test]
+    fn replay_envelope_unsorted_events_preserve_frames_and_player_ids() {
+        let replay = ReplayEnvelope {
+            format_version: REPLAY_FORMAT_VERSION,
+            wasm_build_id: "det-vm-sort-test".into(),
+            ruffle_commit: "deadbeef".into(),
+            swf_sha256: [0x55; 32],
+            seed: 7,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            total_frames: 20,
+            initial_sols: vec![],
+            checkpoints: vec![],
+            events: vec![
+                StampedEvent {
+                    frame: 10,
+                    player_id: 2,
+                    event: ReplayInputEvent::MouseMove { x: 10.0, y: 10.0 },
+                },
+                StampedEvent {
+                    frame: 5,
+                    player_id: 1,
+                    event: ReplayInputEvent::MouseMove { x: 5.0, y: 5.0 },
+                },
+                StampedEvent {
+                    frame: 8,
+                    player_id: 3,
+                    event: ReplayInputEvent::MouseMove { x: 8.0, y: 8.0 },
+                },
+            ],
+            extensions: vec![],
+        };
+        let encoded = replay.encode().unwrap();
+        let decoded = ReplayEnvelope::decode(&encoded).unwrap();
+        let summary: Vec<(u32, u8)> = decoded
+            .events
+            .iter()
+            .map(|e| (e.frame, e.player_id))
+            .collect();
+        assert_eq!(summary, vec![(5, 1), (8, 3), (10, 2)]);
+    }
+
+    #[test]
+    fn gzip_decompress_rejects_oversized_payload() {
+        let oversized = vec![0u8; (MAX_DECOMPRESSED_BYTES as usize) + 64 * 1024];
+        let gz = gzip_compress(&oversized).unwrap();
+        let err = gzip_decompress(&gz).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn page_delta_decode_rejects_oversized_target_len() {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&((MAX_TARGET_MEM_BYTES as u32) + 4096).to_le_bytes());
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        let err = PageDeltaCodec::decode_raw(&[], &bad).unwrap_err();
+        assert!(err.contains("exceeds maximum"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn parse_assets_and_checkpoints_reject_wrapping_lengths() {
+        let mut bad_assets = Vec::new();
+        bad_assets.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        bad_assets.extend_from_slice(&u32::MAX.to_le_bytes()); // url_len = u32::MAX
+        assert!(parse_assets_bin(&bad_assets).is_err());
+
+        let mut bad_cps = Vec::new();
+        bad_cps.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        bad_cps.extend_from_slice(&10u32.to_le_bytes()); // frame_index
+        bad_cps.extend_from_slice(&0u32.to_le_bytes()); // hash_lo
+        bad_cps.extend_from_slice(&0u32.to_le_bytes()); // hash_hi
+        bad_cps.extend_from_slice(&u32::MAX.to_le_bytes()); // delta_len = u32::MAX
+        assert!(parse_checkpoints_bin(&bad_cps).is_err());
     }
 }

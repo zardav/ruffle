@@ -7,13 +7,13 @@ This fork adds **strict deterministic Flash execution**, **portable cross-machin
 Instead of serializing Ruffle's ~440 `gc_arena::Collect` types by hand or storing browser `externref` handles inside snapshotted WASM RAM, deterministic mode runs an isolated, pure-Rust WASM module (`det-vm/` → `ruffle_det_vm.wasm`):
 
 - **Zero `externref` in WASM RAM**: `det-vm` has **no** `web-sys`, DOM canvas, WebGL texture, `AudioContext`, or JS `Closure` references inside its linear memory.
-  - `ProxyRenderBackend` assigns deterministic monotonic `u32` IDs to vector shapes and RGBA bitmaps stored in `BTreeMap`s and emits binary `RFDM` frame packets.
+  - `ProxyRenderBackend` assigns deterministic monotonic `u32` IDs to vector shapes and RGBA bitmaps stored in `BTreeMap`s and emits binary `RFD2` frame packets (and rasterizes `BitmapCacheEntry` caches via its deterministic CPU `SoftCanvas`).
   - `SyncAudioBackend` wraps `AudioMixer` synchronously (`mix_frame(dt_ms, emit_pcm)`) so sound positions stay deterministic even when `render: false`.
   - `TrackedStorageBackend` stores `.sol` SharedObjects in an ordered `BTreeMap`.
 - **Host-Side Snapshot Management (`web/packages/core/src/deterministic/`)**:
   - The post-preload `T0` RAM baseline and rollback ring buffer live in **JS heap** (outside WASM RAM), avoiding self-referential snapshot corruption.
-  - `saveStateDelta()` runs `flush_shared_objects()` + full `gc_arena` compaction (`finish_cycle()` × 2), diffs `WebAssembly.Memory` against `T0` in 4 KB pages, gzip-compresses dirty pages, and hashes them with canonical `xxHash64`.
-  - `loadStateDelta()` writes restored pages into `WebAssembly.Memory` and calls `post_restore_sync()`, marking all proxy shapes/bitmaps dirty so Browser B's fresh Canvas2D/WebAudio bridge immediately re-hydrates with zero stale handles.
+  - `saveStateDelta()` runs `flush_shared_objects()` + full `gc_arena` compaction (`finish_cycle()` × 2), diffs `WebAssembly.Memory` against `T0` in 4 KB pages before reading `.sol` exports (scrubbing any `.sol` JSON allocation afterward), gzip-compresses dirty pages, hashes them with canonical `xxHash64`, and embeds content-hashed `wasm_build_id` + `baseline_t0_hash` TLV (`0x0004`).
+  - `loadStateDelta()` writes restored pages into `WebAssembly.Memory` (atomically rolling back the live VM on integrity failure), calls `post_restore_sync()` + `render_current_frame()` to hydrate Canvas2D/WebAudio resources, and then re-applies the exact page delta so WASM linear memory stays bit-for-bit identical to the snapshot.
 
 ## 2. Upstream Merge Maintenance Strategy
 
@@ -81,7 +81,8 @@ await player.rollbackAndResimulate(114, { 114: [{ kind: "mouse_down", x: 64, y: 
    - `DeterministicController` fetches and compiles `ruffle_det_vm_bg.wasm` once per URL and reuses the compiled `WebAssembly.Module` across reboots, replay loads, and seeks.
    - `loadStateDelta()`, `seekReplay()`, and `rollbackAndResimulate()` detect if current linear memory grew past `targetLen` and spin up a fresh instance from the cached `WebAssembly.Module` before patching `T0 + delta`, guaranteeing identical future `memory.grow()` addresses.
 5. **Forward-Compatible TLV Trailers, Checkpoints, Host-Side `event_log`, & Virtual Assets**:
-   - Both `RFRP` v1 and `RFSS` v1 support optional trailing TLV extensions (`0x0001` `asset_manifest_sha256`, `0x0002` `replay_metadata_json`, `0x0003` `player_id` tags); unknown tags are skipped and preserved verbatim.
+   - Both `RFRP` v1 and `RFSS` v1 support optional trailing TLV extensions (`0x0001` `asset_manifest_sha256`, `0x0002` `replay_metadata_json`, `0x0003` `player_id` tags, `0x0004` `baseline_t0_hash`, `0x0005` `sol_count`); unknown tags are skipped and preserved verbatim.
+   - `logical_state_hash_u64()` reads a cached `u64` updated on every VM mutation (zero WASM heap or shadow-stack writes), and `wasm_build_id` is content-hashed from the loaded `.wasm` bytes (`ruffle-det-vm-<16 hex>`).
    - `WasmDeterministicVm` disables internal event recording (`set_record_events(false)`) so JS owns the event log & periodic checkpoints (`checkpointIntervalFrames`), keeping WASM linear memory pure Flash VM state.
    - `VirtualNavigatorBackend` serves immutable multi-SWF / data asset bundles via a pure-Rust synchronous FIFO task queue (zero `wasm_bindgen_futures` / JS Promise externrefs) validated by `asset_manifest_sha256`.
    - Note: `det-vm/src/wasm_api.rs` implements `__getrandom_v03_custom` for `getrandom` v0.4; if `getrandom` is upgraded in `Cargo.toml`, verify its custom backend ABI symbol name.
