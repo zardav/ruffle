@@ -711,18 +711,18 @@ try {
                     );
                     const step240 = window.__stepRange(180, 60, true);
                     return { r, step240 };
-                }, s1.save180.stB64);
+                }, s1.exported.stB64);
             });
             assert.strictEqual(crossCfg.r.mode, "fast-delta");
             assert.strictEqual(crossCfg.r.frameIndex, 180);
             assert.strictEqual(
                 crossCfg.step240.stateHash,
-                s1.step240.stateHash,
+                s2.step240.stateHash,
                 `${peer} cross-config loadStateDelta diverged at 240`,
             );
             assert.strictEqual(
                 crossCfg.step240.logicalHash,
-                s1.step240.logicalHash,
+                s2.step240.logicalHash,
             );
 
             // Reverse direction: peer's saveStateDelta -> fresh primary session +40 frames!
