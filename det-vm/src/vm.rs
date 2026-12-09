@@ -284,7 +284,7 @@ impl DeterministicVm {
         buf[4..8].copy_from_slice(&sol_count.to_le_bytes());
         buf[8..16].copy_from_slice(&elapsed_ms.to_bits().to_le_bytes());
         buf[16..24].copy_from_slice(&epoch_ms.to_le_bytes());
-        buf[24..32].copy_from_slice(&rng_u.to_le_bytes());
+        buf[24..32].copy_from_slice(&u64::from(rng_u).to_le_bytes());
         buf[32..40].copy_from_slice(&rng_crypto.to_le_bytes());
         buf[40..48].copy_from_slice(&render_digest.to_le_bytes());
         buf[48..56].copy_from_slice(&audio_digest.to_le_bytes());
