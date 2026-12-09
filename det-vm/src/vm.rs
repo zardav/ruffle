@@ -49,6 +49,7 @@ pub struct DeterministicVm {
     event_log: Vec<StampedEvent>,
     checkpoints: Vec<ReplayCheckpoint>,
     prepared_snapshot_frame: Option<u32>,
+    last_logical_state_hash: u64,
 }
 
 impl DeterministicVm {
@@ -142,7 +143,7 @@ impl DeterministicVm {
             lock.collect_all_gc();
         }
 
-        Ok(Self {
+        let mut vm = Self {
             player,
             render_handle,
             audio_handle,
@@ -163,7 +164,10 @@ impl DeterministicVm {
             event_log: Vec::new(),
             checkpoints: Vec::new(),
             prepared_snapshot_frame: Some(0),
-        })
+            last_logical_state_hash: 0,
+        };
+        vm.refresh_logical_state_hash();
+        Ok(vm)
     }
 
     /// Enables or disables internal `event_log` recording inside VM memory.
@@ -224,12 +228,14 @@ impl DeterministicVm {
         self.frame_index = self.frame_index.saturating_add(1);
         self.prepared_snapshot_frame = None;
 
-        if render {
+        let packet = if render {
             self.render_handle
                 .encode_frame_packet(self.frame_index, pcm, audio_digest)
         } else {
             Vec::new()
-        }
+        };
+        self.refresh_logical_state_hash();
+        packet
     }
 
     /// Flushes SharedObjects and runs a full `gc_arena` compaction cycle before taking
@@ -244,6 +250,7 @@ impl DeterministicVm {
             lock.collect_all_gc();
         }
         self.prepared_snapshot_frame = Some(self.frame_index);
+        self.refresh_logical_state_hash();
     }
 
     /// Called immediately after restoring WASM linear memory from a snapshot or rollback.
@@ -262,13 +269,14 @@ impl DeterministicVm {
             lock.render();
         }
         let audio_digest = self.audio_handle.last_audio_digest();
-        self.render_handle
-            .encode_frame_packet(self.frame_index, &[], audio_digest)
+        let pkt = self
+            .render_handle
+            .encode_frame_packet(self.frame_index, &[], audio_digest);
+        self.refresh_logical_state_hash();
+        pkt
     }
 
-    /// Computes a deterministic 64-bit logical state digest over frame index, virtual clock,
-    /// PRNG state, render command digest, audio digest, and `.sol` SharedObjects.
-    pub fn logical_state_hash(&self) -> u64 {
+    fn refresh_logical_state_hash(&mut self) {
         let lock = self.player.lock().unwrap();
         let (rng_u, rng_crypto) = lock.rng_state();
         let elapsed_ms = lock.virtual_elapsed_ms().unwrap_or(0.0);
@@ -289,7 +297,15 @@ impl DeterministicVm {
         buf[40..48].copy_from_slice(&render_digest.to_le_bytes());
         buf[48..56].copy_from_slice(&audio_digest.to_le_bytes());
         buf[56..64].copy_from_slice(&sols_digest.to_le_bytes());
-        xxhash64(&buf, self.config.seed ^ 0x5246_4C53)
+        self.last_logical_state_hash = xxhash64(&buf, self.config.seed ^ 0x5246_4C53);
+    }
+
+    /// Returns the cached deterministic 64-bit logical state digest over frame index,
+    /// virtual clock, PRNG state, render command digest, audio digest, and `.sol` SharedObjects.
+    /// Reading this field writes zero bytes to WASM linear memory (no heap or shadow-stack
+    /// mutation), so observing `getLogicalStateHash()` never perturbs raw `getStateHash()`.
+    pub fn logical_state_hash(&self) -> u64 {
+        self.last_logical_state_hash
     }
 
     pub fn logical_state_hash_hex(&self) -> String {
@@ -361,11 +377,13 @@ impl DeterministicVm {
             let mut lock = self.player.lock().unwrap();
             lock.flush_shared_objects();
         }
+        self.refresh_logical_state_hash();
         self.storage_handle.export_sols()
     }
 
     pub fn import_sols(&mut self, sols: &[(String, Vec<u8>)]) {
         self.storage_handle.import_sols(sols);
+        self.refresh_logical_state_hash();
     }
 
     pub fn add_checkpoint(&mut self, checkpoint: ReplayCheckpoint) {
