@@ -1504,5 +1504,324 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         );
         ctrl.destroy();
     });
+
+    it("serializes overlapping loadSwf() calls and gates startLiveLoop() rAF ticks during async ops", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfA = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        const swfB = path.join(repoRoot, "tests/tests/swfs/avm1/mouse_events/test.swf");
+        if (!baseLoader || !fs.existsSync(swfA) || !fs.existsSync(swfB)) {
+            this.skip();
+            return;
+        }
+        const bytesA = new Uint8Array(fs.readFileSync(swfA));
+        const bytesB = new Uint8Array(fs.readFileSync(swfB));
+
+        let loadSeq = 0;
+        const delayedLoader = async () => {
+            const seq = ++loadSeq;
+            // Delay the first load longer than the second to prove #opQueue serialization
+            await new Promise((r) => setTimeout(r, seq === 1 ? 40 : 5));
+            return baseLoader();
+        };
+
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 4242n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: delayedLoader,
+        });
+
+        // Fire two overlapping loadSwf() calls concurrently; neither may corrupt or destroy ctrl
+        await Promise.all([
+            ctrl.loadSwf(bytesA, "file:///a.swf"),
+            ctrl.loadSwf(bytesB, "file:///b.swf"),
+        ]);
+
+        // Controller must remain alive and hold SWF B (second call)
+        const refB = new DeterministicController();
+        refB.configureDeterminism({
+            seed: 4242n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        await refB.loadSwf(bytesB, "file:///b.swf");
+        assert.strictEqual(ctrl.swfSha256, refB.swfSha256);
+
+        // Verify startLiveLoop() rAF ticks do NOT step VM while an async op is in flight
+        const origRaf = globalThis.requestAnimationFrame;
+        const origCancel = globalThis.cancelAnimationFrame;
+        const rafCallbacks: Array<(now: number) => void> = [];
+        let nextRafId = 1;
+        globalThis.requestAnimationFrame = ((cb: (now: number) => void) => {
+            rafCallbacks.push(cb);
+            return nextRafId++;
+        }) as typeof globalThis.requestAnimationFrame;
+        globalThis.cancelAnimationFrame = (() => {
+            rafCallbacks.length = 0;
+        }) as typeof globalThis.cancelAnimationFrame;
+
+        try {
+            ctrl.stepFrame([], { render: true });
+            // Prime snapshot compaction once so subsequent saveStateDelta() preserves exact stateHash too
+            await ctrl.saveStateDelta();
+            const frameBefore = ctrl.frameIndex;
+            const hashBefore = ctrl.getStateHash();
+            const logicalBefore = ctrl.getLogicalStateHash();
+            ctrl.startLiveLoop();
+
+            // Kick off an async saveStateDelta() and pump rAF both synchronously and mid-flight
+            const savePromise = ctrl.saveStateDelta();
+            const tick1 = rafCallbacks.shift();
+            if (!tick1) {
+                throw new Error("Expected scheduled rAF callback");
+            }
+            tick1(performance.now() + 50);
+            assert.strictEqual(
+                ctrl.frameIndex,
+                frameBefore,
+                "rAF tick must not step VM while saveStateDelta() is queued",
+            );
+            await Promise.resolve();
+            const tick2 = rafCallbacks.shift();
+            if (tick2) {
+                tick2(performance.now() + 100);
+            }
+            assert.strictEqual(
+                ctrl.frameIndex,
+                frameBefore,
+                "rAF tick must not step VM while saveStateDelta() is in flight",
+            );
+            const saveBlob = await savePromise;
+            assert.ok(saveBlob.byteLength > 0);
+            assert.strictEqual(ctrl.frameIndex, frameBefore);
+            assert.strictEqual(ctrl.getStateHash(), hashBefore);
+            assert.strictEqual(ctrl.getLogicalStateHash(), logicalBefore);
+            ctrl.stopLiveLoop();
+        } finally {
+            globalThis.requestAnimationFrame = origRaf;
+            globalThis.cancelAnimationFrame = origCancel;
+        }
+
+        refB.destroy();
+        ctrl.destroy();
+    });
+
+    it("restorePriorLiveVm() recovers VM, host logs, and replay state when #bootFreshVm() throws mid-loadStateDelta()", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        // Create a valid save state with a DIFFERENT seed (forces #bootFreshVm() during loadStateDelta)
+        const other = new DeterministicController();
+        other.configureDeterminism({
+            seed: 9999n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        await other.loadSwf(swfBytes, "file:///recover.swf");
+        for (let f = 0; f < 8; f++) {
+            other.stepFrame([], { render: f === 7 });
+        }
+        const diffSeedSave = await other.saveStateDelta();
+        other.destroy();
+
+        // Boot live controller with a loader that fails ONCE on the next call (mid-restore reboot)
+        let failNextLoad = false;
+        const flakyLoader = async () => {
+            if (failNextLoad) {
+                failNextLoad = false;
+                throw new Error("Simulated transient WASM boot outage");
+            }
+            return baseLoader();
+        };
+
+        const live = new DeterministicController();
+        live.configureDeterminism({
+            seed: 1234n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: flakyLoader,
+        });
+        await live.loadSwf(swfBytes, "file:///recover.swf");
+        for (let f = 0; f < 12; f++) {
+            live.stepFrame(
+                f === 5 ? [{ kind: "mouse_move", x: 40, y: 50 }] : [],
+                { render: f === 11 },
+            );
+        }
+        live.captureReplayCheckpoint();
+        const replayBlob = await live.exportReplay();
+        await live.loadReplay(replayBlob);
+        await live.seekReplay(12);
+
+        const hashBefore = live.getStateHash();
+        const logicalBefore = live.getLogicalStateHash();
+        const frameBefore = live.frameIndex;
+        assert.strictEqual(live.getReplayState().loaded, true);
+
+        // Trigger transient failure during loadStateDelta()'s #bootFreshVm() reboot
+        failNextLoad = true;
+        await assert.rejects(
+            () => live.loadStateDelta(diffSeedSave),
+            /Simulated transient WASM boot outage/,
+            "Original restore error must not be masked by Deterministic VM not initialized",
+        );
+
+        // Prior live VM, RAM parity, and replay state must all be cleanly restored!
+        assert.strictEqual(live.frameIndex, frameBefore);
+        assert.strictEqual(live.getStateHash(), hashBefore);
+        assert.strictEqual(live.getLogicalStateHash(), logicalBefore);
+        assert.strictEqual(live.getReplayState().loaded, true);
+
+        // Live controller must remain operable after failed restore
+        live.takeOverReplay();
+        live.stepFrame([], { render: true });
+        assert.strictEqual(live.frameIndex, frameBefore + 1);
+        live.destroy();
+    });
+
+    it("prunes stale future checkpoints on backward seekReplay() and avoids flashing intermediate checkpoint frame", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 5555n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            checkpointIntervalFrames: 10,
+            wasmLoader: loader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///seek_prune.swf");
+        for (let f = 0; f < 30; f++) {
+            ctrl.stepFrame([], { render: f === 29 });
+        }
+        const replayBlob = await ctrl.exportReplay();
+        const parsedOrig = await parseReplayEnvelope(replayBlob);
+        assert.deepStrictEqual(
+            (parsedOrig.header.checkpoints ?? []).map((c) => c.frame_index),
+            [10, 20, 30],
+        );
+
+        // Load replay, seek to 25 (triggers checkpoint recording at 20), then seek BACK to 15
+        await ctrl.loadReplay(replayBlob);
+        await ctrl.seekReplay(25);
+        ctrl.captureReplayCheckpoint(); // manual checkpoint at frame 25 on old branch
+
+        const presentCalls: Array<{
+            drawCanvas?: boolean | undefined;
+            playAudio?: boolean | undefined;
+        }> = [];
+        const origPresent = ctrl.canvasBridge.presentPacket.bind(ctrl.canvasBridge);
+        ctrl.canvasBridge.presentPacket = (pkt, opts) => {
+            presentCalls.push(opts ?? {});
+            return origPresent(pkt, opts);
+        };
+
+        await ctrl.seekReplay(15);
+        assert.strictEqual(ctrl.frameIndex, 15);
+        assert.strictEqual(ctrl.getReplayState().lastSeekUsedCheckpoint, true);
+        // First presentPacket call is hydration at bestFrame=10 (< clamped=15): must NOT draw canvas or play audio
+        assert.ok(presentCalls.length >= 2);
+        assert.strictEqual(presentCalls[0]!.drawCanvas, false);
+        assert.strictEqual(presentCalls[0]!.playAudio, false);
+
+        // Diverge from frame 15 to frame 26 and exportReplay(): stale frame-25 checkpoint MUST be pruned
+        ctrl.takeOverReplay();
+        for (let f = 15; f < 26; f++) {
+            ctrl.stepFrame(
+                f === 16 ? [{ kind: "mouse_down", x: 20, y: 20, button: 0 }] : [],
+                { render: f === 25 },
+            );
+        }
+        const divergedBlob = await ctrl.exportReplay();
+        const parsedDiverged = await parseReplayEnvelope(divergedBlob);
+        assert.ok(
+            !(parsedDiverged.header.checkpoints ?? []).some((c) => c.frame_index === 25),
+            "Stale future checkpoint from abandoned timeline must be pruned after backward seekReplay()",
+        );
+
+        // Verify rePresentLastPacket() / no-op rollback does NOT replay PCM audio
+        presentCalls.length = 0;
+        ctrl.enableRollbackBuffer(5, 1);
+        ctrl.stepFrame([], { render: true });
+        await ctrl.rollbackAndResimulate(ctrl.frameIndex, {});
+        assert.ok(presentCalls.length >= 1);
+        assert.strictEqual(presentCalls[presentCalls.length - 1]!.playAudio, false);
+
+        ctrl.destroy();
+    });
+
+    it("syncs and clears replayMetadata inside #rebuildToFrame() across replay loads", async function () {
+        this.timeout(60_000);
+        const loader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!loader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const mkReplay = async (meta?: Record<string, unknown>) => {
+            const c = new DeterministicController();
+            c.configureDeterminism({
+                seed: 777n,
+                startEpochMs: 1_700_000_000_000,
+                fixedFps: 60,
+                ...(meta ? { replayMetadata: meta } : {}),
+                wasmLoader: loader,
+            });
+            await c.loadSwf(swfBytes, "file:///meta.swf");
+            c.stepFrame([], { render: true });
+            const blob = await c.exportReplay();
+            c.destroy();
+            return blob;
+        };
+
+        const replayWithMeta = await mkReplay({ stage: "A", mode: "ranked" });
+        const replayWithoutMeta = await mkReplay();
+
+        const host = new DeterministicController();
+        host.configureDeterminism({
+            seed: 777n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: loader,
+        });
+        await host.loadSwf(swfBytes, "file:///meta.swf");
+
+        await host.loadReplay(replayWithMeta);
+        await host.seekReplay(1);
+        const reExportA = await parseReplayEnvelope(await host.exportReplay());
+        assert.deepStrictEqual(
+            JSON.parse(reExportA.header.metadata_json ?? "{}"),
+            { stage: "A", mode: "ranked" },
+        );
+
+        await host.loadReplay(replayWithoutMeta);
+        await host.seekReplay(1);
+        const reExportB = await parseReplayEnvelope(await host.exportReplay());
+        assert.strictEqual(
+            reExportB.header.metadata_json ?? null,
+            null,
+            "Loading a replay without metadata must clear prior replayMetadata",
+        );
+        host.destroy();
+    });
 });
 

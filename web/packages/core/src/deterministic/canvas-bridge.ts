@@ -768,7 +768,7 @@ export class CanvasAudioBridge {
 
     rePresentLastPacket(): void {
         if (this.#lastPacket && this.#lastPacket.byteLength > 0) {
-            this.presentPacket(this.#lastPacket);
+            this.presentPacket(this.#lastPacket, { playAudio: false });
         }
     }
 
@@ -776,8 +776,15 @@ export class CanvasAudioBridge {
         return { shapes: this.#shapes.size, bitmaps: this.#bitmaps.size };
     }
 
-    presentPacket(packetBytes: Uint8Array): DecodedFramePacket {
-        this.#lastPacket = packetBytes;
+    presentPacket(
+        packetBytes: Uint8Array,
+        options?: { drawCanvas?: boolean | undefined; playAudio?: boolean | undefined },
+    ): DecodedFramePacket {
+        const drawCanvas = options?.drawCanvas ?? true;
+        const playAudio = options?.playAudio ?? true;
+        if (drawCanvas) {
+            this.#lastPacket = packetBytes;
+        }
         const packet = decodeFramePacket(packetBytes);
         this.#stageWidth = packet.width;
         this.#stageHeight = packet.height;
@@ -812,7 +819,7 @@ export class CanvasAudioBridge {
             }
         }
 
-        if (this.#canvas && this.#ctx) {
+        if (drawCanvas && this.#canvas && this.#ctx) {
             if (
                 this.#canvas.width !== packet.width ||
                 this.#canvas.height !== packet.height
@@ -829,7 +836,7 @@ export class CanvasAudioBridge {
             ctx.restore();
         }
 
-        if (packet.pcmInterleaved.length > 0 && this.#volume > 0) {
+        if (playAudio && packet.pcmInterleaved.length > 0 && this.#volume > 0) {
             this.#playPcm(packet.pcmInterleaved);
         }
 

@@ -301,7 +301,7 @@ impl ReplayInputEvent {
                 location: cur.read_u8()?,
             }),
             7 => Ok(Self::TextInput {
-                codepoint: cur.read_varuint()? as u32,
+                codepoint: cur.read_varuint_u32()?,
             }),
             8 => Ok(Self::FocusGained),
             9 => Ok(Self::FocusLost),
@@ -326,7 +326,7 @@ pub fn decode_input_batch(bytes: &[u8]) -> Result<Vec<ReplayInputEvent>, String>
         return Ok(Vec::new());
     }
     let mut cur = Cursor::new(bytes);
-    let count = cur.read_varuint()? as usize;
+    let count = cur.read_varuint_usize()?;
     let mut out = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         out.push(ReplayInputEvent::read_binary(&mut cur)?);
@@ -619,8 +619,14 @@ impl SaveStateEnvelope {
             let sol_gz = gzip_compress(&sol_buf)?;
             write_bytes(&mut out, &sol_gz);
         }
-        if !self.extensions.is_empty() {
-            write_tlv_trailer(&mut out, &self.extensions);
+        let mut tlvs = self.extensions.clone();
+        if !self.sols.is_empty() && !tlvs.iter().any(|(t, _)| *t == TLV_SOL_COUNT) {
+            let count = u32::try_from(self.sols.len())
+                .map_err(|_| "SharedObject count exceeds u32 range".to_string())?;
+            tlvs.push((TLV_SOL_COUNT, count.to_le_bytes().to_vec()));
+        }
+        if !tlvs.is_empty() {
+            write_tlv_trailer(&mut out, &tlvs);
         }
         Ok(out)
     }
@@ -720,6 +726,22 @@ impl SaveStateEnvelope {
         let bytes = self.get_extension(TLV_ASSET_MANIFEST_SHA256)?;
         bytes.try_into().ok()
     }
+
+    pub fn baseline_t0_hash(&self) -> Option<u64> {
+        let bytes = self.get_extension(TLV_BASELINE_T0_HASH)?;
+        let arr: [u8; 8] = bytes.try_into().ok()?;
+        Some(u64::from_le_bytes(arr))
+    }
+
+    pub fn set_baseline_t0_hash(&mut self, hash: u64) {
+        self.set_extension(TLV_BASELINE_T0_HASH, hash.to_le_bytes().to_vec());
+    }
+
+    pub fn sol_count_tlv(&self) -> Option<u32> {
+        let bytes = self.get_extension(TLV_SOL_COUNT)?;
+        let arr: [u8; 4] = bytes.try_into().ok()?;
+        Some(u32::from_le_bytes(arr))
+    }
 }
 
 /// 4 KB page-delta codec for linear memory snapshots.
@@ -784,6 +806,15 @@ impl PageDeltaCodec {
             ));
         }
         let dirty_count = cur.read_u32()? as usize;
+        let min_entry_bytes = dirty_count
+            .checked_mul(6)
+            .ok_or_else(|| "Dirty page count overflow".to_string())?;
+        if min_entry_bytes > cur.remaining() {
+            return Err(format!(
+                "Truncated page delta: {dirty_count} dirty entries require at least {min_entry_bytes} bytes, only {} remain",
+                cur.remaining()
+            ));
+        }
 
         let mut out = vec![0u8; target_len];
         let copy_len = baseline.len().min(target_len);
@@ -792,6 +823,11 @@ impl PageDeltaCodec {
         for _ in 0..dirty_count {
             let page_idx = cur.read_u32()? as usize;
             let page_len = cur.read_u16()? as usize;
+            if page_len > PAGE_SIZE {
+                return Err(format!(
+                    "Page delta entry length {page_len} exceeds PAGE_SIZE ({PAGE_SIZE})"
+                ));
+            }
             let start = page_idx
                 .checked_mul(PAGE_SIZE)
                 .ok_or_else(|| "Page index overflow".to_string())?;
@@ -1470,5 +1506,64 @@ mod tests {
         bad_cps.extend_from_slice(&0u32.to_le_bytes()); // hash_hi
         bad_cps.extend_from_slice(&u32::MAX.to_le_bytes()); // delta_len = u32::MAX
         assert!(parse_checkpoints_bin(&bad_cps).is_err());
+    }
+
+    #[test]
+    fn page_delta_decode_validates_dirty_count_before_alloc_and_page_len() {
+        // 8-byte crafted header claiming 256 MiB target + 100 dirty pages with 0 trailing bytes
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&(MAX_TARGET_MEM_BYTES as u32).to_le_bytes());
+        truncated.extend_from_slice(&100u32.to_le_bytes());
+        let err = PageDeltaCodec::decode_raw(&[], &truncated).unwrap_err();
+        assert!(err.contains("Truncated page delta"), "unexpected err: {err}");
+
+        // Valid target_len but page_len > PAGE_SIZE
+        let mut bad_page_len = Vec::new();
+        bad_page_len.extend_from_slice(&((PAGE_SIZE * 2) as u32).to_le_bytes());
+        bad_page_len.extend_from_slice(&1u32.to_le_bytes());
+        bad_page_len.extend_from_slice(&0u32.to_le_bytes()); // page_idx = 0
+        bad_page_len.extend_from_slice(&((PAGE_SIZE + 1) as u16).to_le_bytes());
+        bad_page_len.extend(std::iter::repeat_n(0u8, PAGE_SIZE + 1));
+        let err2 = PageDeltaCodec::decode_raw(&[], &bad_page_len).unwrap_err();
+        assert!(err2.contains("exceeds PAGE_SIZE"), "unexpected err: {err2}");
+    }
+
+    #[test]
+    fn decode_input_batch_rejects_varuint_codepoint_overflow() {
+        let mut raw = Vec::new();
+        write_varuint(&mut raw, 1); // count = 1
+        raw.push(7); // TextInput
+        write_varuint(&mut raw, (u32::MAX as u64) + 1);
+        let err = decode_input_batch(&raw).unwrap_err();
+        assert!(err.contains("exceeds u32"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn save_state_envelope_round_trips_baseline_t0_hash_and_sol_count_tlvs() {
+        let mut env = SaveStateEnvelope {
+            format_version: SAVESTATE_FORMAT_VERSION,
+            wasm_build_id: "ruffle-det-vm-0123456789abcdef".into(),
+            ruffle_commit: "abc".into(),
+            swf_sha256: [0x11; 32],
+            frame_index: 42,
+            seed: 99,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            raw_mem_len: 65536,
+            state_hash: 0xDEAD_BEEF_CAFE_BABE,
+            canonical_recipe: Vec::new(),
+            page_delta_gz: None,
+            sols: vec![
+                ("slot1".into(), vec![1, 2, 3]),
+                ("slot2".into(), vec![4, 5]),
+            ],
+            extensions: Vec::new(),
+        };
+        env.set_baseline_t0_hash(0x1122_3344_5566_7788);
+        let bytes = env.encode().unwrap();
+        let decoded = SaveStateEnvelope::decode(&bytes).unwrap();
+        assert_eq!(decoded.baseline_t0_hash(), Some(0x1122_3344_5566_7788));
+        assert_eq!(decoded.sol_count_tlv(), Some(2));
+        assert_eq!(decoded.sols.len(), 2);
     }
 }

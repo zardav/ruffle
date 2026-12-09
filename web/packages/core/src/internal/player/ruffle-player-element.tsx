@@ -33,6 +33,8 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     #detController: DeterministicController | null = null;
     #detCanvas: HTMLCanvasElement | null = null;
     #detLoadGeneration = 0;
+    #lastDetLoadOptions: string | URLLoadOptions | DataLoadOptions | null =
+        null;
 
     get onFSCommand(): ((command: string, args: string) => void) | null {
         return this.#legacyFSCommandHandler;
@@ -111,6 +113,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
 
     disconnectedCallback(): void {
         this.#detLoadGeneration++;
+        this.#lastDetLoadOptions = null;
         this.#detController?.destroy();
         this.#detController = null;
         this.#detCanvas?.remove();
@@ -119,6 +122,10 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     async reload(): Promise<void> {
+        if (this.#detController && this.#lastDetLoadOptions !== null) {
+            await this.#loadDeterministic(this.#lastDetLoadOptions);
+            return;
+        }
         await this.#inner.reload();
     }
 
@@ -137,6 +144,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         options: string | URLLoadOptions | DataLoadOptions,
     ): Promise<void> {
         const controller = this.#requireDetController();
+        this.#lastDetLoadOptions = options;
         const loadGen = ++this.#detLoadGeneration;
         const isStale = (): boolean =>
             loadGen !== this.#detLoadGeneration ||
@@ -215,8 +223,13 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
             controller.attachCanvas(this.#detCanvas);
         }
 
-        await controller.loadSwf(swfBytes, swfUrl);
         if (isStale()) {
+            return;
+        }
+        await controller.loadSwf(swfBytes, swfUrl);
+        // Only destroy if the element disconnected or replaced `#detController`;
+        // an overlapping newer `load()` shares the same active controller instance.
+        if (this.#detController !== controller) {
             controller.destroy();
         }
     }

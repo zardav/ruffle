@@ -282,6 +282,34 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #lastRafMs = 0;
     #accumulatorMs = 0;
 
+    // Async lifecycle serialization & rAF gating
+    #opQueue: Promise<void> = Promise.resolve();
+    #inFlightOps = 0;
+    #destroyed = false;
+
+    #runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+        if (this.#destroyed) {
+            return Promise.reject(
+                new Error("DeterministicController has been destroyed."),
+            );
+        }
+        this.#inFlightOps++;
+        const run = async (): Promise<T> => {
+            if (this.#destroyed) {
+                throw new Error("DeterministicController has been destroyed.");
+            }
+            return await fn();
+        };
+        const result = this.#opQueue.then(run, run).finally(() => {
+            this.#inFlightOps--;
+        });
+        this.#opQueue = result.then(
+            () => undefined,
+            () => undefined,
+        );
+        return result;
+    }
+
     configureDeterminism(config: DeterminismConfig): void {
         this.#config = { ...config };
         this.#checkpointIntervalFrames = Math.max(
@@ -335,29 +363,30 @@ export class DeterministicController implements DeterministicPlayerAPI {
         swfUrl: string = "movie.swf",
         initialSols: Array<[string, number[]]> = [],
     ): Promise<void> {
-        if (!this.#config) {
-            throw new Error(
-                "Deterministic mode not configured. Call configureDeterminism() before load().",
-            );
-        }
-        this.#swfBytes = new Uint8Array(swfBytes);
-        this.#swfUrl = swfUrl;
-        this.#initialSols = initialSols.map(([k, v]) => [k, [...v]]);
-        this.#loadedReplay = null;
-        this.#loadedReplayCheckpointDeltas = [];
-        this.#replayEventsMap.clear();
-        this.#replayPlaying = false;
-        this.#replayTakenOver = false;
-        this.#lastSeekUsedCheckpoint = false;
-        this.#recordedInputsByFrame.clear();
-        this.#recordedCheckpoints = [];
-        this.#rollbackRing = [];
-        this.#pendingLiveInputs = [];
-        this.#clearReplayState();
-        this.#bridge.clearResources();
+        const bytesCopy = new Uint8Array(swfBytes);
+        const solsCopy = initialSols.map(([k, v]): [string, number[]] => [
+            k,
+            [...v],
+        ]);
+        return this.#runExclusive(async () => {
+            if (!this.#config) {
+                throw new Error(
+                    "Deterministic mode not configured. Call configureDeterminism() before load().",
+                );
+            }
+            this.#swfBytes = bytesCopy;
+            this.#swfUrl = swfUrl;
+            this.#initialSols = solsCopy;
+            this.#recordedInputsByFrame.clear();
+            this.#recordedCheckpoints = [];
+            this.#rollbackRing = [];
+            this.#pendingLiveInputs = [];
+            this.#clearReplayState();
+            this.#bridge.clearResources();
 
-        await this.#bootFreshVm(this.#config, this.#initialSols);
-        this.captureBaseline();
+            await this.#bootFreshVm(this.#config, this.#initialSols);
+            this.captureBaseline();
+        });
     }
 
     async #bootFreshVm(
@@ -375,6 +404,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
         // Always instantiate a fresh WebAssembly.Instance (reusing the compiled
         // WebAssembly.Module!) so linear memory starts from an identical clean heap.
         this.#binding = await this.#loadBinding(cfg);
+        if (this.#destroyed) {
+            this.#binding = null;
+            this.#releaseJsModuleSlot();
+            throw new Error("DeterministicController has been destroyed.");
+        }
         const seedMask = 0xffff_ffffn;
         const seedLo = Number(cfg.seed & seedMask);
         const seedHi = Number((cfg.seed >> 32n) & seedMask);
@@ -489,10 +523,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
         const compiled = await compiledPromise;
         const initOut = await mod.default({ module_or_path: compiled.module });
+        // Prefer the build-embedded SHA-256 `wasm_build_id` for the default bundled
+        // WASM so plain HTTP (no `crypto.subtle`) and HTTPS contexts agree on identical IDs.
         const wasmBuildId =
-            compiled.wasmBuildId ??
-            mod.__ruffle_det_wasm_build_id ??
-            mod.default_wasm_build_id();
+            cfg.detVmWasmSource === undefined && mod.__ruffle_det_wasm_build_id
+                ? mod.__ruffle_det_wasm_build_id
+                : (compiled.wasmBuildId ??
+                  mod.__ruffle_det_wasm_build_id ??
+                  mod.default_wasm_build_id());
         return {
             memory: initOut.memory,
             WasmDeterministicVm: mod.WasmDeterministicVm,
@@ -661,6 +699,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * compression scratch buffers inside WASM linear memory.
      */
     async saveStateDelta(): Promise<Uint8Array> {
+        return this.#runExclusive(async () => {
         const { vm, binding } = this.#requireReady();
         if (!this.#baselineT0 || !this.#config) {
             throw new Error(
@@ -733,6 +772,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             assetManifestSha256Hex: this.#assetManifestSha256Hex,
             baselineT0Hash: this.#baselineT0Hash ?? undefined,
         });
+        });
     }
 
     /**
@@ -744,69 +784,58 @@ export class DeterministicController implements DeterministicPlayerAPI {
      *   to Layer 1 canonical input recipe replay!
      */
     async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
-        const ready = this.#requireReady();
-        let { vm, binding } = ready;
+        return this.#runExclusive(async () => {
+            const ready = this.#requireReady();
+            let { vm, binding } = ready;
 
-        // Parse the RFSS envelope in pure JS so we allocate 0 bytes in
-        // WASM linear memory prior to patching.
-        const { header, canonicalRecipe, pageDeltaGz } =
-            parseSaveStateEnvelope(blob);
-        const currentSha = this.#swfSha256Hex;
-        if (header.swf_sha256 !== currentSha) {
-            throw new Error(
-                `Save state SWF SHA-256 mismatch: expected ${currentSha}, got ${header.swf_sha256}`,
-            );
-        }
-        const saveManifest = header.asset_manifest_sha256 ?? "";
-        if (saveManifest !== this.#assetManifestSha256Hex) {
-            throw new Error(
-                `Save state virtual asset manifest mismatch: expected ${this.#assetManifestSha256Hex || "<none>"}, got ${saveManifest || "<none>"}`,
-            );
-        }
-
-        // Parse Layer 1 recipe in pure JS (zero WASM heap allocations) so we know
-        // the save state's exact `initial_sols` and metadata before patching RAM.
-        const recipeHeader = canonicalRecipe
-            ? (await parseReplayEnvelope(canonicalRecipe)).header
-            : null;
-
-        const saveSeed =
-            (BigInt(header.seed_hi >>> 0) << 32n) |
-            BigInt(header.seed_lo >>> 0);
-        const currentEffectiveFps = vm.effective_fps();
-        const desiredInitialSols = recipeHeader
-            ? recipeHeader.initial_sols.map(
-                  ([k, v]): [string, number[]] => [k, [...v]],
-              )
-            : this.#initialSols;
-        const t0ConfigMismatch =
-            !this.#config ||
-            this.#config.seed !== saveSeed ||
-            this.#config.startEpochMs !== header.start_epoch_ms ||
-            Math.abs(currentEffectiveFps - header.fixed_fps) > 1e-9 ||
-            !solsEqual(this.#initialSols, desiredInitialSols);
-
-        const currentBuildId = this.#wasmBuildId;
-        const canFastRestore =
-            header.wasm_build_id === currentBuildId &&
-            header.has_page_delta &&
-            pageDeltaGz !== null &&
-            this.#baselineT0 !== null;
-
-        if (canFastRestore && this.#baselineT0 && pageDeltaGz) {
-            const deltaRaw = await gzipDecompress(pageDeltaGz);
-            if (deltaRaw.byteLength < 8) {
-                throw new Error("Corrupt save state page delta payload");
+            // Parse the RFSS envelope in pure JS so we allocate 0 bytes in
+            // WASM linear memory prior to patching.
+            const { header, canonicalRecipe, pageDeltaGz } =
+                parseSaveStateEnvelope(blob);
+            const currentSha = this.#swfSha256Hex;
+            if (header.swf_sha256 !== currentSha) {
+                throw new Error(
+                    `Save state SWF SHA-256 mismatch: expected ${currentSha}, got ${header.swf_sha256}`,
+                );
             }
-            const targetLen = new DataView(
-                deltaRaw.buffer,
-                deltaRaw.byteOffset,
-                4,
-            ).getUint32(0, true);
+            const saveManifest = header.asset_manifest_sha256 ?? "";
+            if (saveManifest !== this.#assetManifestSha256Hex) {
+                throw new Error(
+                    `Save state virtual asset manifest mismatch: expected ${this.#assetManifestSha256Hex || "<none>"}, got ${saveManifest || "<none>"}`,
+                );
+            }
 
-            // Capture an atomic rollback snapshot of the current live VM BEFORE mutating
-            // `#config`, `#initialSols`, or WASM linear memory so any integrity failure leaves
-            // the live VM completely uncorrupted.
+            // Parse Layer 1 recipe in pure JS (zero WASM heap allocations) so we know
+            // the save state's exact `initial_sols` and metadata before patching RAM.
+            const recipeHeader = canonicalRecipe
+                ? (await parseReplayEnvelope(canonicalRecipe)).header
+                : null;
+
+            const saveSeed =
+                (BigInt(header.seed_hi >>> 0) << 32n) |
+                BigInt(header.seed_lo >>> 0);
+            const currentEffectiveFps = vm.effective_fps();
+            const desiredInitialSols = recipeHeader
+                ? recipeHeader.initial_sols.map(
+                      ([k, v]): [string, number[]] => [k, [...v]],
+                  )
+                : this.#initialSols;
+            const t0ConfigMismatch =
+                !this.#config ||
+                this.#config.seed !== saveSeed ||
+                this.#config.startEpochMs !== header.start_epoch_ms ||
+                Math.abs(currentEffectiveFps - header.fixed_fps) > 1e-9 ||
+                !solsEqual(this.#initialSols, desiredInitialSols);
+
+            const currentBuildId = this.#wasmBuildId;
+            const canFastRestore =
+                header.wasm_build_id === currentBuildId &&
+                header.has_page_delta &&
+                pageDeltaGz !== null &&
+                this.#baselineT0 !== null;
+
+            // Capture an atomic rollback snapshot of the current live VM, host logs, and replay
+            // state BEFORE any mutation so any reboot/integrity/rebuild failure restores cleanly.
             const prevConfig = this.#config ? { ...this.#config } : null;
             const prevInitialSols = this.#initialSols.map(
                 ([k, v]): [string, number[]] => [k, [...v]],
@@ -814,27 +843,62 @@ export class DeterministicController implements DeterministicPlayerAPI {
             const prevBaselineT0 = this.#baselineT0;
             const prevBaselineT0Hash = this.#baselineT0Hash;
             const prevBaselineT0HashHex = this.#baselineT0HashHex;
+            const prevBridgeResourcesT0 = this.#bridgeResourcesT0;
             const prevMemView = new Uint8Array(binding.memory.buffer);
             const prevMemLen = prevMemView.byteLength;
-            const prevDelta = encodePageDeltaRaw(prevBaselineT0, prevMemView);
+            const prevDelta = prevBaselineT0
+                ? encodePageDeltaRaw(prevBaselineT0, prevMemView)
+                : null;
             const prevBridgeResources = this.#bridge.snapshotResources();
+            const prevRecordedInputs = new Map<number, ReplayInputEvent[]>();
+            for (const [f, evs] of this.#recordedInputsByFrame.entries()) {
+                prevRecordedInputs.set(f, [...evs]);
+            }
+            const prevRecordedCheckpoints = [...this.#recordedCheckpoints];
+            const prevRollbackRing = [...this.#rollbackRing];
+            const prevReplayState = {
+                loadedReplay: this.#loadedReplay,
+                checkpointDeltas: [...this.#loadedReplayCheckpointDeltas],
+                replayEventsMap: new Map(this.#replayEventsMap),
+                replayPlaying: this.#replayPlaying,
+                replayTakenOver: this.#replayTakenOver,
+                replaySpeed: this.#replaySpeed,
+                lastSeekUsedCheckpoint: this.#lastSeekUsedCheckpoint,
+            };
             let rebootedDuringRestore = false;
 
             const restorePriorLiveVm = async (): Promise<void> => {
-                if (prevConfig) {
-                    this.#config = prevConfig;
+                if (!prevBaselineT0 || !prevDelta) {
+                    return;
                 }
+                this.#config = prevConfig;
                 this.#initialSols = prevInitialSols;
-                let active = this.#requireReady();
-                if (
+                this.#recordedInputsByFrame = prevRecordedInputs;
+                this.#recordedCheckpoints = prevRecordedCheckpoints;
+                this.#rollbackRing = prevRollbackRing;
+                this.#loadedReplay = prevReplayState.loadedReplay;
+                this.#loadedReplayCheckpointDeltas =
+                    prevReplayState.checkpointDeltas;
+                this.#replayEventsMap = prevReplayState.replayEventsMap;
+                this.#replayPlaying = prevReplayState.replayPlaying;
+                this.#replayTakenOver = prevReplayState.replayTakenOver;
+                this.#replaySpeed = prevReplayState.replaySpeed;
+                this.#lastSeekUsedCheckpoint =
+                    prevReplayState.lastSeekUsedCheckpoint;
+                this.#bridgeResourcesT0 = prevBridgeResourcesT0;
+
+                const needsReboot =
+                    !this.#vm ||
+                    !this.#binding ||
                     rebootedDuringRestore ||
-                    active.binding.memory.buffer.byteLength > prevMemLen
-                ) {
-                    if (this.#config) {
-                        await this.#bootFreshVm(this.#config, this.#initialSols);
-                        active = this.#requireReady();
+                    this.#binding.memory.buffer.byteLength > prevMemLen;
+                if (needsReboot) {
+                    if (!this.#config) {
+                        return;
                     }
+                    await this.#bootFreshVm(this.#config, this.#initialSols);
                 }
+                const active = this.#requireReady();
                 this.#baselineT0 = prevBaselineT0;
                 this.#baselineT0Hash = prevBaselineT0Hash;
                 this.#baselineT0HashHex = prevBaselineT0HashHex;
@@ -844,128 +908,175 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     active.binding.memory,
                 );
                 this.#bridge.restoreResources(prevBridgeResources);
+                this.#bridge.rePresentLastPacket();
             };
 
-            try {
-                // Rebuild baseline T0 if either:
-                // (a) the save state was captured with a different seed / epoch / fps / initial_sols
-                //     than the currently booted T0, or
-                // (b) shrinking-memory guard: current WASM memory grew past `targetLen`.
-                if (
-                    (t0ConfigMismatch ||
-                        binding.memory.buffer.byteLength > targetLen) &&
-                    this.#config
-                ) {
-                    const syncedConfig: DeterminismConfig = {
-                        ...this.#config,
-                        seed: saveSeed,
-                        startEpochMs: header.start_epoch_ms,
-                        fixedFps: header.fixed_fps,
-                    };
-                    if (recipeHeader?.metadata_json) {
-                        try {
-                            syncedConfig.replayMetadata = JSON.parse(
-                                recipeHeader.metadata_json,
-                            ) as Record<string, unknown>;
-                        } catch {
-                            // Preserve existing metadata if non-JSON
+            if (canFastRestore && this.#baselineT0 && pageDeltaGz) {
+                const deltaRaw = await gzipDecompress(pageDeltaGz);
+                if (deltaRaw.byteLength < 8) {
+                    throw new Error("Corrupt save state page delta payload");
+                }
+                const targetLen = new DataView(
+                    deltaRaw.buffer,
+                    deltaRaw.byteOffset,
+                    4,
+                ).getUint32(0, true);
+
+                try {
+                    // Rebuild baseline T0 if either:
+                    // (a) the save state was captured with a different seed / epoch / fps / initial_sols
+                    //     than the currently booted T0, or
+                    // (b) shrinking-memory guard: current WASM memory grew past `targetLen`.
+                    if (
+                        (t0ConfigMismatch ||
+                            binding.memory.buffer.byteLength > targetLen) &&
+                        this.#config
+                    ) {
+                        const syncedConfig: DeterminismConfig = {
+                            ...this.#config,
+                            seed: saveSeed,
+                            startEpochMs: header.start_epoch_ms,
+                            fixedFps: header.fixed_fps,
+                        };
+                        if (recipeHeader?.metadata_json) {
+                            try {
+                                syncedConfig.replayMetadata = JSON.parse(
+                                    recipeHeader.metadata_json,
+                                ) as Record<string, unknown>;
+                            } catch {
+                                // Preserve existing metadata if non-JSON
+                            }
+                        } else if (recipeHeader) {
+                            delete syncedConfig.replayMetadata;
                         }
+                        this.#config = syncedConfig;
+                        this.#initialSols = desiredInitialSols;
+                        rebootedDuringRestore = true;
+                        await this.#bootFreshVm(this.#config, this.#initialSols);
+                        this.captureBaseline();
+                        ({ vm, binding } = this.#requireReady());
                     }
-                    this.#config = syncedConfig;
-                    this.#initialSols = desiredInitialSols;
-                    await this.#bootFreshVm(this.#config, this.#initialSols);
-                    this.captureBaseline();
-                    rebootedDuringRestore = true;
+
+                    // Detect T0 layout shifts on unmodified pages (blind spot of dirty-page hashing).
+                    if (
+                        header.baseline_t0_hash &&
+                        this.#baselineT0HashHex &&
+                        header.baseline_t0_hash !== this.#baselineT0HashHex
+                    ) {
+                        if (recipeHeader) {
+                            rebootedDuringRestore = true;
+                            await this.#rebuildToFrame(
+                                recipeHeader,
+                                header.frame_index,
+                            );
+                            this.#clearReplayState();
+                            return {
+                                mode: "cross-version-recipe",
+                                frameIndex:
+                                    this.#vm?.frame_index() ??
+                                    header.frame_index,
+                                dirtyPagesRestored: 0,
+                            };
+                        }
+                        throw new Error(
+                            `Save state baseline T0 hash mismatch: expected ${header.baseline_t0_hash}, got ${this.#baselineT0HashHex}`,
+                        );
+                    }
+
+                    const { dirtyPages } = applyPageDeltaToWasmMemory(
+                        this.#baselineT0!,
+                        deltaRaw,
+                        binding.memory,
+                    );
+
+                    // Integrity check: verify restored WASM memory hash matches the save-state header.
+                    // If T0 still diverged, fall back transparently to Layer 1 recipe.
+                    const restoredHash = this.getStateHash();
+                    if (
+                        header.state_hash &&
+                        header.state_hash !== "0000000000000000" &&
+                        restoredHash !== header.state_hash
+                    ) {
+                        if (recipeHeader) {
+                            rebootedDuringRestore = true;
+                            await this.#rebuildToFrame(
+                                recipeHeader,
+                                header.frame_index,
+                            );
+                            this.#clearReplayState();
+                            return {
+                                mode: "cross-version-recipe",
+                                frameIndex:
+                                    this.#vm?.frame_index() ??
+                                    header.frame_index,
+                                dirtyPagesRestored: 0,
+                            };
+                        }
+                        throw new Error(
+                            `Save state integrity mismatch after fast-delta restore: expected ${header.state_hash}, got ${restoredHash}`,
+                        );
+                    }
+
+                    // Hydrate host Canvas2D resource caches and present the restored frame,
+                    // then re-apply the exact page delta (recovering even if `render_current_frame()`
+                    // triggered `memory.grow()`) so WASM linear memory remains bit-for-bit identical
+                    // to the saved snapshot.
+                    await this.#hydrateAndReapplyDelta(deltaRaw, targetLen, {
+                        drawCanvas: true,
+                        playAudio: false,
+                    });
                     ({ vm, binding } = this.#requireReady());
-                }
 
-                // Detect T0 layout shifts on unmodified pages (blind spot of dirty-page hashing).
-                if (
-                    header.baseline_t0_hash &&
-                    this.#baselineT0HashHex &&
-                    header.baseline_t0_hash !== this.#baselineT0HashHex
-                ) {
                     if (recipeHeader) {
-                        this.#clearReplayState();
-                        await this.#rebuildToFrame(recipeHeader, header.frame_index);
-                        return {
-                            mode: "cross-version-recipe",
-                            frameIndex: this.#vm?.frame_index() ?? header.frame_index,
-                            dirtyPagesRestored: 0,
-                        };
+                        this.#restoreHostEventLog(
+                            recipeHeader,
+                            vm.frame_index(),
+                        );
                     }
-                    throw new Error(
-                        `Save state baseline T0 hash mismatch: expected ${header.baseline_t0_hash}, got ${this.#baselineT0HashHex}`,
-                    );
+                    this.#clearReplayState();
+                    this.#recordedCheckpoints = [];
+                    this.#rollbackRing = [];
+                    return {
+                        mode: "fast-delta",
+                        frameIndex: vm.frame_index(),
+                        dirtyPagesRestored: dirtyPages,
+                    };
+                } catch (err) {
+                    try {
+                        await restorePriorLiveVm();
+                    } catch {
+                        // Preserve the original restore failure if rollback itself cannot reboot
+                    }
+                    throw err;
                 }
+            }
 
-                const { dirtyPages } = applyPageDeltaToWasmMemory(
-                    this.#baselineT0!,
-                    deltaRaw,
-                    binding.memory,
+            // Cross-version survival path: rebuild from Layer 1 canonical recipe!
+            if (!header.has_canonical_recipe || !canonicalRecipe) {
+                throw new Error(
+                    `Save state wasm_build_id (${header.wasm_build_id}) differs from current (${currentBuildId}) and contains no Layer 1 canonical recipe`,
                 );
-
-                // Integrity check: verify restored WASM memory hash matches the save-state header.
-                // If T0 still diverged, fall back transparently to Layer 1 recipe.
-                const restoredHash = this.getStateHash();
-                if (
-                    header.state_hash &&
-                    header.state_hash !== "0000000000000000" &&
-                    restoredHash !== header.state_hash
-                ) {
-                    if (recipeHeader) {
-                        this.#clearReplayState();
-                        await this.#rebuildToFrame(recipeHeader, header.frame_index);
-                        return {
-                            mode: "cross-version-recipe",
-                            frameIndex: this.#vm?.frame_index() ?? header.frame_index,
-                            dirtyPagesRestored: 0,
-                        };
-                    }
-                    throw new Error(
-                        `Save state integrity mismatch after fast-delta restore: expected ${header.state_hash}, got ${restoredHash}`,
-                    );
-                }
-
-                // Hydrate host Canvas2D resource caches and present the restored frame,
-                // then re-apply the exact page delta (recovering even if `render_current_frame()`
-                // triggered `memory.grow()`) so WASM linear memory remains bit-for-bit identical
-                // to the saved snapshot.
-                await this.#hydrateAndReapplyDelta(deltaRaw, targetLen);
-                ({ vm, binding } = this.#requireReady());
-
-                if (recipeHeader) {
-                    this.#restoreHostEventLog(recipeHeader, vm.frame_index());
-                }
+            }
+            const { header: replayHeader } =
+                await parseReplayEnvelope(canonicalRecipe);
+            try {
+                rebootedDuringRestore = true;
+                await this.#rebuildToFrame(replayHeader, header.frame_index);
                 this.#clearReplayState();
-                this.#recordedCheckpoints = [];
-                this.#rollbackRing = [];
                 return {
-                    mode: "fast-delta",
-                    frameIndex: vm.frame_index(),
-                    dirtyPagesRestored: dirtyPages,
+                    mode: "cross-version-recipe",
+                    frameIndex: this.#vm?.frame_index() ?? header.frame_index,
+                    dirtyPagesRestored: 0,
                 };
             } catch (err) {
-                await restorePriorLiveVm();
+                try {
+                    await restorePriorLiveVm();
+                } catch {
+                    // Preserve original error
+                }
                 throw err;
             }
-        }
-
-        // Cross-version survival path: rebuild from Layer 1 canonical recipe!
-        if (!header.has_canonical_recipe || !canonicalRecipe) {
-            throw new Error(
-                `Save state wasm_build_id (${header.wasm_build_id}) differs from current (${currentBuildId}) and contains no Layer 1 canonical recipe`,
-            );
-        }
-        const { header: replayHeader } =
-            await parseReplayEnvelope(canonicalRecipe);
-        this.#clearReplayState();
-        await this.#rebuildToFrame(replayHeader, header.frame_index);
-        return {
-            mode: "cross-version-recipe",
-            frameIndex: this.#vm?.frame_index() ?? header.frame_index,
-            dirtyPagesRestored: 0,
-        };
+        });
     }
 
     /**
@@ -1019,6 +1130,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * as a compressed `RFRP` v1 blob in pure JS (allocates 0 bytes in WASM linear memory).
      */
     async exportReplay(): Promise<Uint8Array> {
+        return this.#runExclusive(async () => {
         const { vm } = this.#requireReady();
         if (!this.#config) {
             throw new Error("Deterministic mode not configured.");
@@ -1047,6 +1159,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             assetManifestSha256Hex: this.#assetManifestSha256Hex,
             metadataJson: this.#serializeMetadataJson(),
         });
+        });
     }
 
     /**
@@ -1054,6 +1167,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * with the replay's exact seed, startEpochMs, fixedFps, and initial `.sol`s.
      */
     async loadReplay(blob: Uint8Array): Promise<ReplayHeader> {
+        return this.#runExclusive(async () => {
         const { vm } = this.#requireReady();
         const { header, checkpointDeltasGz } = await parseReplayEnvelope(blob);
         const currentSha = vm.swf_sha256_hex();
@@ -1079,6 +1193,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#lastSeekUsedCheckpoint = false;
         await this.#rebuildToFrame(header, 0);
         return header;
+        });
     }
 
     #clearReplayState(): void {
@@ -1099,13 +1214,17 @@ export class DeterministicController implements DeterministicPlayerAPI {
     async #hydrateAndReapplyDelta(
         deltaRaw: Uint8Array,
         targetLen: number,
+        options?: {
+            drawCanvas?: boolean | undefined;
+            playAudio?: boolean | undefined;
+        },
     ): Promise<void> {
         const active = this.#requireReady();
         active.vm.post_restore_sync();
         this.#bridge.clearResources();
         const pkt = active.vm.render_current_frame();
         if (pkt.byteLength > 0) {
-            this.#bridge.presentPacket(pkt);
+            this.#bridge.presentPacket(pkt, options);
         }
         if (active.binding.memory.buffer.byteLength === targetLen) {
             applyPageDeltaToWasmMemory(
@@ -1184,94 +1303,125 @@ export class DeterministicController implements DeterministicPlayerAPI {
      *   transparently rebuilds from frame 0.
      */
     async seekReplay(targetFrame: number): Promise<void> {
-        if (!this.#loadedReplay) {
-            throw new Error("No replay loaded");
-        }
-        const clamped = Math.max(
-            0,
-            Math.min(Math.floor(targetFrame), this.#loadedReplay.total_frames),
-        );
-
-        const checkpoints = this.#loadedReplay.checkpoints ?? [];
-        if (
-            this.#loadedReplay.wasm_build_id === this.#wasmBuildId &&
-            checkpoints.length > 0 &&
-            this.#loadedReplayCheckpointDeltas.length === checkpoints.length &&
-            this.#baselineT0
-        ) {
-            let bestIdx = -1;
-            let bestFrame = 0;
-            for (let i = 0; i < checkpoints.length; i++) {
-                const cp = checkpoints[i]!;
-                if (cp.frame_index <= clamped && cp.frame_index > bestFrame) {
-                    bestFrame = cp.frame_index;
-                    bestIdx = i;
-                }
+        return this.#runExclusive(async () => {
+            if (!this.#loadedReplay) {
+                throw new Error("No replay loaded");
             }
+            const clamped = Math.max(
+                0,
+                Math.min(
+                    Math.floor(targetFrame),
+                    this.#loadedReplay.total_frames,
+                ),
+            );
 
-            if (bestIdx >= 0) {
-                const cp = checkpoints[bestIdx]!;
-                try {
-                    const deltaGz = this.#loadedReplayCheckpointDeltas[bestIdx]!;
-                    const deltaRaw = await gzipDecompress(deltaGz);
-                    if (deltaRaw.byteLength < 8) {
-                        throw new Error("Corrupt replay checkpoint page delta payload");
-                    }
-                    const targetLen = new DataView(
-                        deltaRaw.buffer,
-                        deltaRaw.byteOffset,
-                        4,
-                    ).getUint32(0, true);
-
-                    let active = this.#requireReady();
+            const checkpoints = this.#loadedReplay.checkpoints ?? [];
+            if (
+                this.#loadedReplay.wasm_build_id === this.#wasmBuildId &&
+                checkpoints.length > 0 &&
+                this.#loadedReplayCheckpointDeltas.length ===
+                    checkpoints.length &&
+                this.#baselineT0
+            ) {
+                let bestIdx = -1;
+                let bestFrame = -1;
+                for (let i = 0; i < checkpoints.length; i++) {
+                    const cp = checkpoints[i]!;
                     if (
-                        active.binding.memory.buffer.byteLength > targetLen &&
-                        this.#config
+                        cp.frame_index <= clamped &&
+                        cp.frame_index > bestFrame
                     ) {
-                        await this.#bootFreshVm(this.#config, this.#initialSols);
-                        this.captureBaseline();
-                        active = this.#requireReady();
+                        bestFrame = cp.frame_index;
+                        bestIdx = i;
                     }
+                }
 
-                    applyPageDeltaToWasmMemory(
-                        this.#baselineT0!,
-                        deltaRaw,
-                        active.binding.memory,
-                    );
+                if (bestIdx >= 0) {
+                    const cp = checkpoints[bestIdx]!;
+                    try {
+                        const deltaGz =
+                            this.#loadedReplayCheckpointDeltas[bestIdx]!;
+                        const deltaRaw = await gzipDecompress(deltaGz);
+                        if (deltaRaw.byteLength < 8) {
+                            throw new Error(
+                                "Corrupt replay checkpoint page delta payload",
+                            );
+                        }
+                        const targetLen = new DataView(
+                            deltaRaw.buffer,
+                            deltaRaw.byteOffset,
+                            4,
+                        ).getUint32(0, true);
 
-                    const restoredHash = this.getStateHash();
-                    if (
-                        cp.state_hash &&
-                        cp.state_hash !== "0000000000000000" &&
-                        restoredHash !== cp.state_hash
-                    ) {
-                        throw new Error(
-                            `Replay checkpoint hash mismatch at frame ${bestFrame}: expected ${cp.state_hash}, got ${restoredHash}`,
+                        let active = this.#requireReady();
+                        if (
+                            active.binding.memory.buffer.byteLength >
+                                targetLen &&
+                            this.#config
+                        ) {
+                            await this.#bootFreshVm(
+                                this.#config,
+                                this.#initialSols,
+                            );
+                            this.captureBaseline();
+                            active = this.#requireReady();
+                        }
+
+                        applyPageDeltaToWasmMemory(
+                            this.#baselineT0!,
+                            deltaRaw,
+                            active.binding.memory,
                         );
-                    }
 
-                    // Hydrate host Canvas2D resources and re-apply `deltaRaw` so WASM RAM
-                    // stays bit-for-bit identical to the checkpoint snapshot before either
-                    // returning (remaining === 0) or stepping `bestFrame..clamped`.
-                    await this.#hydrateAndReapplyDelta(deltaRaw, targetLen);
-                    this.#rollbackRing = [];
-                    this.#restoreHostEventLog(this.#loadedReplay, bestFrame);
+                        const restoredHash = this.getStateHash();
+                        if (
+                            cp.state_hash &&
+                            cp.state_hash !== "0000000000000000" &&
+                            restoredHash !== cp.state_hash
+                        ) {
+                            throw new Error(
+                                `Replay checkpoint hash mismatch at frame ${bestFrame}: expected ${cp.state_hash}, got ${restoredHash}`,
+                            );
+                        }
 
-                    for (let f = bestFrame; f < clamped; f++) {
-                        const inputs = this.#replayEventsMap.get(f) ?? [];
-                        const isLast = f + 1 === clamped;
-                        this.stepFrame(inputs, { render: isLast });
+                        // Hydrate host Canvas2D resource caches and re-apply `deltaRaw` so WASM RAM
+                        // stays bit-for-bit identical to the checkpoint snapshot. Only draw to the
+                        // visible canvas when `bestFrame === clamped` to avoid flashing the checkpoint
+                        // frame before fast-forwarding `bestFrame..clamped`.
+                        await this.#hydrateAndReapplyDelta(
+                            deltaRaw,
+                            targetLen,
+                            {
+                                drawCanvas: bestFrame === clamped,
+                                playAudio: false,
+                            },
+                        );
+                        this.#rollbackRing = [];
+                        this.#recordedCheckpoints =
+                            this.#recordedCheckpoints.filter(
+                                (c) => c.frameIndex <= bestFrame,
+                            );
+                        this.#restoreHostEventLog(
+                            this.#loadedReplay,
+                            bestFrame,
+                        );
+
+                        for (let f = bestFrame; f < clamped; f++) {
+                            const inputs = this.#replayEventsMap.get(f) ?? [];
+                            const isLast = f + 1 === clamped;
+                            this.stepFrame(inputs, { render: isLast });
+                        }
+                        this.#lastSeekUsedCheckpoint = true;
+                        return;
+                    } catch {
+                        // Corrupt/truncated or hash-mismatched checkpoint -> transparent Layer 1 rebuild!
                     }
-                    this.#lastSeekUsedCheckpoint = true;
-                    return;
-                } catch {
-                    // Corrupt/truncated or hash-mismatched checkpoint -> transparent Layer 1 rebuild!
                 }
             }
-        }
 
-        this.#lastSeekUsedCheckpoint = false;
-        await this.#rebuildToFrame(this.#loadedReplay, clamped);
+            this.#lastSeekUsedCheckpoint = false;
+            await this.#rebuildToFrame(this.#loadedReplay, clamped);
+        });
     }
 
     /**
@@ -1332,6 +1482,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             | Record<number, ReplayInputEvent[]>,
         options?: RollbackOptions,
     ): Promise<void> {
+        return this.#runExclusive(async () => {
         let { vm, binding } = this.#requireReady();
         const currentFrame = vm.frame_index();
         const normalizedTarget = Math.floor(targetFrame);
@@ -1446,6 +1597,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             const isFinal = f + 1 === currentFrame;
             this.stepFrame(frameInputs, { render: isFinal || renderIntermediate });
         }
+        });
     }
 
     /**
@@ -1462,6 +1614,18 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const tick = (nowMs: number): void => {
             const dt = Math.min(100, Math.max(0, nowMs - this.#lastRafMs));
             this.#lastRafMs = nowMs;
+
+            if (this.#destroyed) {
+                this.#rafId = null;
+                return;
+            }
+            if (this.#inFlightOps > 0) {
+                // Pause stepping while an async VM transition is active so rAF never
+                // mutates WASM RAM or host logs across an `await` boundary.
+                this.#accumulatorMs = 0;
+                this.#rafId = requestAnimationFrame(tick);
+                return;
+            }
 
             if (this.#vm) {
                 const frameMs = 1000 / this.effectiveFps;
@@ -1562,6 +1726,18 @@ export class DeterministicController implements DeterministicPlayerAPI {
             startEpochMs: replay.start_epoch_ms,
             fixedFps: replay.fixed_fps,
         };
+        if (replay.metadata_json) {
+            try {
+                cfg.replayMetadata = JSON.parse(replay.metadata_json) as Record<
+                    string,
+                    unknown
+                >;
+            } catch {
+                delete cfg.replayMetadata;
+            }
+        } else {
+            delete cfg.replayMetadata;
+        }
         this.#config = cfg;
         this.#initialSols = replay.initial_sols.map(([k, v]) => [k, [...v]]);
         this.#recordedInputsByFrame.clear();
@@ -1585,7 +1761,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         if (clampedTarget === 0 && this.#vm) {
             const pkt = this.#vm.render_current_frame();
             if (pkt.byteLength > 0) {
-                this.#bridge.presentPacket(pkt);
+                this.#bridge.presentPacket(pkt, { playAudio: false });
             }
         }
     }
@@ -1617,6 +1793,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     destroy(): void {
+        this.#destroyed = true;
         this.stopLiveLoop();
         this.#bridge.destroy();
         if (this.#vm) {

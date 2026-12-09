@@ -52,6 +52,7 @@ struct JsSaveStateHeader {
     ruffle_commit: String,
     swf_sha256: String,
     asset_manifest_sha256: Option<String>,
+    baseline_t0_hash: Option<String>,
     frame_index: u32,
     seed_lo: u32,
     seed_hi: u32,
@@ -364,20 +365,24 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
             byte_len: cp.page_delta_gz.len(),
         })
         .collect();
+    let asset_manifest_sha256 = env.asset_manifest_sha256().map(|h| format_hex_bytes(&h));
+    let metadata_json = env.replay_metadata_json().map(ToString::to_string);
+    let event_count = env.events.len();
+    let checkpoint_count = env.checkpoints.len();
     let header = JsReplayHeader {
         format_version: env.format_version,
-        wasm_build_id: env.wasm_build_id.clone(),
-        ruffle_commit: env.ruffle_commit.clone(),
+        wasm_build_id: env.wasm_build_id,
+        ruffle_commit: env.ruffle_commit,
         swf_sha256: format_hex_bytes(&env.swf_sha256),
-        asset_manifest_sha256: env.asset_manifest_sha256().map(|h| format_hex_bytes(&h)),
-        metadata_json: env.replay_metadata_json().map(|s| s.to_string()),
+        asset_manifest_sha256,
+        metadata_json,
         seed_lo: env.seed as u32,
         seed_hi: (env.seed >> 32) as u32,
         start_epoch_ms: env.start_epoch_ms as f64,
         fixed_fps: env.fixed_fps,
         total_frames: env.total_frames,
-        event_count: env.events.len(),
-        checkpoint_count: env.checkpoints.len(),
+        event_count,
+        checkpoint_count,
         checkpoints,
         events_by_frame: grouped.into_iter().collect(),
         stamped_events: env.events,
@@ -400,12 +405,18 @@ pub fn extract_replay_checkpoint_delta(bytes: &[u8], index: u32) -> Result<Vec<u
 #[wasm_bindgen]
 pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
     let env = SaveStateEnvelope::decode(bytes).map_err(|e| JsValue::from_str(&e))?;
+    let asset_manifest_sha256 = env.asset_manifest_sha256().map(|h| format_hex_bytes(&h));
+    let baseline_t0_hash = env.baseline_t0_hash().map(format_hex_u64);
+    let sol_count = env
+        .sol_count_tlv()
+        .map_or(env.sols.len(), |c| c as usize);
     let header = JsSaveStateHeader {
         format_version: env.format_version,
-        wasm_build_id: env.wasm_build_id.clone(),
-        ruffle_commit: env.ruffle_commit.clone(),
+        wasm_build_id: env.wasm_build_id,
+        ruffle_commit: env.ruffle_commit,
         swf_sha256: format_hex_bytes(&env.swf_sha256),
-        asset_manifest_sha256: env.asset_manifest_sha256().map(|h| format_hex_bytes(&h)),
+        asset_manifest_sha256,
+        baseline_t0_hash,
         frame_index: env.frame_index,
         seed_lo: env.seed as u32,
         seed_hi: (env.seed >> 32) as u32,
@@ -415,7 +426,7 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
         state_hash: format_hex_u64(env.state_hash),
         has_canonical_recipe: !env.canonical_recipe.is_empty(),
         has_page_delta: env.page_delta_gz.is_some(),
-        sol_count: env.sols.len(),
+        sol_count,
     };
     serde_json::to_string(&header).map_err(|e| JsValue::from_str(&e.to_string()))
 }

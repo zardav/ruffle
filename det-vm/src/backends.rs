@@ -2055,6 +2055,9 @@ impl RenderBackend for ProxyRenderBackend {
         if has_cache_entries {
             // Borrow `&cache_entries` while holding `st` so dropping `BitmapHandle` / `ShapeHandle`
             // inside `cache_entries` happens AFTER releasing `self.state` (avoiding re-entrant deadlock).
+            // NOTE: `entry.filters` (BlurFilter, GlowFilter, DropShadowFilter, ColorMatrixFilter,
+            // BevelFilter) are intentionally deferred in the software rasterizer — shapes with
+            // `cacheAsBitmap` rasterize deterministically across all browsers, rendered unfiltered.
             let mut st = self.state.lock().unwrap();
             for entry in &cache_entries {
                 let Some(id) = extract_bitmap_id(&entry.handle) else {

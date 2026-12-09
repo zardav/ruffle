@@ -514,6 +514,7 @@ try {
                             window.__fromB64(b64),
                         );
                         await p.seekReplay(180);
+                        const seekedFrameIndex = p.getFrameIndex();
                         const rs = p.getReplayState();
                         const stateHash = p.getStateHash();
                         const logicalHash = p.getLogicalStateHash();
@@ -538,7 +539,7 @@ try {
                             wasmBuildId: header.wasm_build_id,
                             checkpointCount: header.checkpoint_count,
                             usedCheckpoint: rs.lastSeekUsedCheckpoint,
-                            frameIndex: 180,
+                            frameIndex: seekedFrameIndex,
                             stateHash,
                             logicalHash,
                             playingDuringReplay,
