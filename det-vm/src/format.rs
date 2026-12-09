@@ -683,11 +683,15 @@ impl SaveStateEnvelope {
             Vec::new()
         };
 
-        let extensions = if cur.remaining() > 0 {
+        let mut extensions = if cur.remaining() > 0 {
             read_tlv_trailer(&mut cur)?
         } else {
             Vec::new()
         };
+        // `TLV_SOL_COUNT` is synthesized during `encode()` so pure-JS header inspection can
+        // report `sol_count` without decompressing `sols_gz`; strip it here (mirroring
+        // `TLV_PLAYER_IDS` in `ReplayEnvelope::decode`) so decode(encode(env)) == env.
+        extensions.retain(|(tag, _)| *tag != TLV_SOL_COUNT);
 
         Ok(Self {
             format_version,
@@ -735,12 +739,6 @@ impl SaveStateEnvelope {
 
     pub fn set_baseline_t0_hash(&mut self, hash: u64) {
         self.set_extension(TLV_BASELINE_T0_HASH, hash.to_le_bytes().to_vec());
-    }
-
-    pub fn sol_count_tlv(&self) -> Option<u32> {
-        let bytes = self.get_extension(TLV_SOL_COUNT)?;
-        let arr: [u8; 4] = bytes.try_into().ok()?;
-        Some(u32::from_le_bytes(arr))
     }
 }
 
@@ -1561,9 +1559,15 @@ mod tests {
         };
         env.set_baseline_t0_hash(0x1122_3344_5566_7788);
         let bytes = env.encode().unwrap();
+        // Verify wire bytes contain TLV_SOL_COUNT (tag=0x0005 LE, len=4, val=2u32 LE)
+        let expected_sol_tlv = [0x05u8, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
+        assert!(
+            bytes.windows(expected_sol_tlv.len()).any(|w| w == expected_sol_tlv),
+            "Encoded RFSS bytes must include TLV_SOL_COUNT (0x0005) for zero-decompress JS header reads"
+        );
         let decoded = SaveStateEnvelope::decode(&bytes).unwrap();
         assert_eq!(decoded.baseline_t0_hash(), Some(0x1122_3344_5566_7788));
-        assert_eq!(decoded.sol_count_tlv(), Some(2));
         assert_eq!(decoded.sols.len(), 2);
+        assert_eq!(decoded, env);
     }
 }

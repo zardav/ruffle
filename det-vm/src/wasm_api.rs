@@ -407,9 +407,7 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
     let env = SaveStateEnvelope::decode(bytes).map_err(|e| JsValue::from_str(&e))?;
     let asset_manifest_sha256 = env.asset_manifest_sha256().map(|h| format_hex_bytes(&h));
     let baseline_t0_hash = env.baseline_t0_hash().map(format_hex_u64);
-    let sol_count = env
-        .sol_count_tlv()
-        .map_or(env.sols.len(), |c| c as usize);
+    let sol_count = env.sols.len();
     let header = JsSaveStateHeader {
         format_version: env.format_version,
         wasm_build_id: env.wasm_build_id,

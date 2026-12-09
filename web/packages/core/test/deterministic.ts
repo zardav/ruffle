@@ -1756,13 +1756,12 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             "Stale future checkpoint from abandoned timeline must be pruned after backward seekReplay()",
         );
 
-        // Verify rePresentLastPacket() / no-op rollback does NOT replay PCM audio
-        presentCalls.length = 0;
-        ctrl.enableRollbackBuffer(5, 1);
+        // Verify rePresentLastPacket() does NOT replay PCM audio (avoids audio stutter/echo)
         ctrl.stepFrame([], { render: true });
-        await ctrl.rollbackAndResimulate(ctrl.frameIndex, {});
-        assert.ok(presentCalls.length >= 1);
-        assert.strictEqual(presentCalls[presentCalls.length - 1]!.playAudio, false);
+        presentCalls.length = 0;
+        ctrl.canvasBridge.rePresentLastPacket();
+        assert.strictEqual(presentCalls.length, 1);
+        assert.strictEqual(presentCalls[0]!.playAudio, false);
 
         ctrl.destroy();
     });
