@@ -696,8 +696,8 @@ fn virtual_navigator_real_url_loader_determinism() {
     let data_bin = repo_swf("avm2/url_loader/data.bin");
 
     let mut assets_a = BTreeMap::new();
-    assets_a.insert("data.txt".to_string(), data_txt.clone());
-    assets_a.insert("data.bin".to_string(), data_bin.clone());
+    assets_a.insert("data.txt".to_string(), data_txt);
+    assets_a.insert("data.bin".to_string(), data_bin);
 
     let mut assets_b = assets_a.clone();
     assets_b.insert("data.txt".to_string(), b"Different payload!".to_vec());

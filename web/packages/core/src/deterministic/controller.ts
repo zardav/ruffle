@@ -7,7 +7,10 @@
  */
 
 import { currentScriptURL } from "../current-script.js";
-import { CanvasAudioBridge } from "./canvas-bridge.js";
+import {
+    CanvasAudioBridge,
+    type BridgeResourceSnapshot,
+} from "./canvas-bridge.js";
 import {
     applyPageDeltaToWasmMemory,
     encodeInputBatch,
@@ -169,6 +172,7 @@ interface RollbackSlot {
     frameIndex: number;
     targetLen: number;
     deltaRaw: Uint8Array;
+    bridgeResources: BridgeResourceSnapshot;
 }
 
 interface RecordedCheckpoint {
@@ -195,6 +199,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #assetManifestSha256Hex = "";
     #initialSols: Array<[string, number[]]> = [];
     #baselineT0: Uint8Array | null = null;
+    #bridgeResourcesT0: BridgeResourceSnapshot | null = null;
     #bridge = new CanvasAudioBridge();
 
     // Host-owned live input queue & canonical recorded event log (kept outside WASM RAM!)
@@ -449,6 +454,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const mem = new Uint8Array(binding.memory.buffer);
         this.#baselineT0 = new Uint8Array(mem.byteLength);
         this.#baselineT0.set(mem);
+        this.#bridgeResourcesT0 = this.#bridge.snapshotResources();
     }
 
     /**
@@ -599,12 +605,24 @@ export class DeterministicController implements DeterministicPlayerAPI {
         }
 
         vm.prepare_for_snapshot();
+        const frameIndex = vm.frame_index();
+        const effectiveFps = vm.effective_fps();
+        // Extract non-empty .sol SharedObjects BEFORE snapshotting WASM linear memory
+        // so `export_sols_json()` allocations cannot make `header.state_hash` diverge
+        // from `this.getStateHash()` immediately after `saveStateDelta()`.
+        const solCount =
+            typeof vm.sol_count === "function" ? vm.sol_count() : -1;
+        const sols: Array<[string, number[]]> =
+            solCount === 0
+                ? []
+                : (JSON.parse(vm.export_sols_json()) as Array<
+                      [string, number[]]
+                  >);
+
         const memView = new Uint8Array(binding.memory.buffer);
         const { raw, stateHash } = encodePageDeltaRaw(this.#baselineT0, memView);
         const pageDeltaGz = await gzipCompress(raw);
 
-        const frameIndex = vm.frame_index();
-        const effectiveFps = vm.effective_fps();
         const ruffleCommit = this.#config.ruffleCommit ?? "unknown";
         const canonicalRecipe = await encodeReplayEnvelope({
             wasmBuildId: this.#wasmBuildId,
@@ -620,14 +638,6 @@ export class DeterministicController implements DeterministicPlayerAPI {
             assetManifestSha256Hex: this.#assetManifestSha256Hex,
             metadataJson: this.#serializeMetadataJson(),
         });
-        const solCount =
-            typeof vm.sol_count === "function" ? vm.sol_count() : -1;
-        const sols: Array<[string, number[]]> =
-            solCount === 0
-                ? []
-                : (JSON.parse(vm.export_sols_json()) as Array<
-                      [string, number[]]
-                  >);
         return encodeSaveStateEnvelope({
             wasmBuildId: this.#wasmBuildId,
             ruffleCommit,
@@ -772,11 +782,21 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 );
             }
 
+            // Hydrate host Canvas2D resource caches and present the restored frame,
+            // then re-apply the exact page delta so WASM linear memory remains bit-for-bit
+            // identical to the saved snapshot (preserving `getStateHash()` lockstep parity).
             vm.post_restore_sync();
             this.#bridge.clearResources();
             const pkt = vm.render_current_frame();
             if (pkt.byteLength > 0) {
                 this.#bridge.presentPacket(pkt);
+            }
+            if (binding.memory.buffer.byteLength === targetLen) {
+                applyPageDeltaToWasmMemory(
+                    this.#baselineT0!,
+                    deltaRaw,
+                    binding.memory,
+                );
             }
 
             if (recipeHeader) {
@@ -1128,6 +1148,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 slot.deltaRaw,
                 binding.memory,
             );
+            // Restore the exact host Canvas2D resource map from this rollback slot
+            // without mutating WASM linear memory (preserving bit-for-bit `getStateHash()`
+            // lockstep parity while evicting any mispredicted shapes/BitmapData).
+            this.#bridge.restoreResources(slot.bridgeResources);
             this.#rollbackRing = this.#rollbackRing.filter(
                 (s) => s.frameIndex < slot.frameIndex,
             );
@@ -1147,23 +1171,20 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     mem.fill(0, copyLen, mem.length);
                 }
             }
+            if (this.#bridgeResourcesT0) {
+                this.#bridge.restoreResources(this.#bridgeResourcesT0);
+            } else {
+                this.#bridge.clearResources();
+            }
             this.#rollbackRing = [];
         } else {
             throw new Error("Baseline T0 required for rollbackAndResimulate");
         }
 
-        // Mark all shapes/bitmaps dirty in Rust and drop stale JS canvas caches
-        // so shapes/BitmapData created or mutated after the rollback slot cannot leak.
-        vm.post_restore_sync();
-        this.#bridge.clearResources();
-
         // Headless resimulation back to currentFrame; render only the final frame
         const startFrame = vm.frame_index();
         if (startFrame >= currentFrame) {
-            const pkt = vm.render_current_frame();
-            if (pkt.byteLength > 0) {
-                this.#bridge.presentPacket(pkt);
-            }
+            this.#bridge.rePresentLastPacket();
             return;
         }
         for (let f = startFrame; f < currentFrame; f++) {
@@ -1325,6 +1346,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             frameIndex,
             targetLen: memView.byteLength,
             deltaRaw: raw,
+            bridgeResources: this.#bridge.snapshotResources(),
         });
         if (this.#rollbackRing.length > this.#rollbackCapacity) {
             this.#rollbackRing.shift();

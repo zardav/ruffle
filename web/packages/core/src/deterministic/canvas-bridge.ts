@@ -596,11 +596,18 @@ function mapSwfBlendModeToCanvas(mode: number): GlobalCompositeOperation {
     }
 }
 
+export interface BridgeResourceSnapshot {
+    shapes: Map<number, StoredShape>;
+    bitmaps: Map<number, HTMLCanvasElement>;
+    lastPacket: Uint8Array | null;
+}
+
 export class CanvasAudioBridge {
     #canvas: HTMLCanvasElement | null = null;
     #ctx: CanvasRenderingContext2D | null = null;
     #shapes: Map<number, StoredShape> = new Map();
     #bitmaps: Map<number, HTMLCanvasElement> = new Map();
+    #lastPacket: Uint8Array | null = null;
     #audioCtx: AudioContext | null = null;
     #nextAudioTime = 0;
     #volume = 1.0;
@@ -732,6 +739,27 @@ export class CanvasAudioBridge {
     clearResources(): void {
         this.#shapes.clear();
         this.#bitmaps.clear();
+        this.#lastPacket = null;
+    }
+
+    snapshotResources(): BridgeResourceSnapshot {
+        return {
+            shapes: new Map(this.#shapes),
+            bitmaps: new Map(this.#bitmaps),
+            lastPacket: this.#lastPacket,
+        };
+    }
+
+    restoreResources(snapshot: BridgeResourceSnapshot): void {
+        this.#shapes = new Map(snapshot.shapes);
+        this.#bitmaps = new Map(snapshot.bitmaps);
+        this.#lastPacket = snapshot.lastPacket;
+    }
+
+    rePresentLastPacket(): void {
+        if (this.#lastPacket && this.#lastPacket.byteLength > 0) {
+            this.presentPacket(this.#lastPacket);
+        }
     }
 
     get resourceCounts(): { shapes: number; bitmaps: number } {
@@ -739,6 +767,7 @@ export class CanvasAudioBridge {
     }
 
     presentPacket(packetBytes: Uint8Array): DecodedFramePacket {
+        this.#lastPacket = packetBytes;
         const packet = decodeFramePacket(packetBytes);
         this.#stageWidth = packet.width;
         this.#stageHeight = packet.height;
