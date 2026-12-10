@@ -2256,27 +2256,30 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
             ctrl.stepFrame([], { render: true });
             const frame = ctrl.frameIndex;
-            const expectedHash = ctrl.getStateHash();
-            const saveBlob = await ctrl.saveStateDelta();
-            ctrl.captureReplayCheckpoint();
-            const replayBlob = await ctrl.exportReplay();
+            const expectedLiveHash = ctrl.getStateHash();
 
             // 1. Same aligned WASM memory size -> rollbackAndResimulate() using ring slot (recorded
-            //    at frame - 1 with grown memory + dirtyOffset) must restore exact hash with 0 reboots
+            //    at frame - 1 with grown memory + dirtyOffset) must restore exact live hash with 0 reboots
             const bootsBeforeRb = bootCount;
             await ctrl.rollbackAndResimulate(frame - 1, {});
-            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(ctrl.getStateHash(), expectedLiveHash);
             assert.strictEqual(
                 bootCount,
                 bootsBeforeRb,
                 `rollbackAndResimulate() false reboot for pages=${tc.pages} dirtyOffset=${tc.dirtyOffset}`,
             );
 
+            // Capture save-state (runs prepare_for_snapshot GC compaction) and checkpoint at the compacted state
+            const saveBlob = await ctrl.saveStateDelta();
+            const expectedSavedHash = ctrl.getStateHash();
+            ctrl.captureReplayCheckpoint();
+            const replayBlob = await ctrl.exportReplay();
+
             // 2. Same aligned WASM memory size -> loadStateDelta() must do 0 reboots
             const bootsBeforeLoad = bootCount;
             const loadRes = await ctrl.loadStateDelta(saveBlob);
             assert.strictEqual(loadRes.mode, "fast-delta");
-            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(ctrl.getStateHash(), expectedSavedHash);
             assert.strictEqual(
                 bootCount,
                 bootsBeforeLoad,
@@ -2288,7 +2291,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             const bootsBeforeShrink = bootCount;
             const shrinkRes = await ctrl.loadStateDelta(saveBlob);
             assert.strictEqual(shrinkRes.mode, "fast-delta");
-            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(ctrl.getStateHash(), expectedSavedHash);
             assert.strictEqual(
                 bootCount,
                 bootsBeforeShrink + 1,
@@ -2301,7 +2304,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             const bootsBeforeSeek = bootCount;
             await ctrl.seekReplay(frame);
             assert.strictEqual(ctrl.getReplayState().lastSeekUsedCheckpoint, true);
-            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(ctrl.getStateHash(), expectedSavedHash);
             assert.strictEqual(
                 bootCount,
                 bootsBeforeSeek,
