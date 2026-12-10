@@ -2367,7 +2367,11 @@ impl<'gc> MovieLoader<'gc> {
     fn load_error_swf(mc: MovieClip<'gc>, uc: &mut UpdateContext<'gc>, mut swf_url: String) {
         // If a local URL is fetched using the flash plugin, the _url property
         // won't be changed => It keeps being the parent SWF URL.
-        if cfg!(target_family = "wasm")
+        #[cfg(target_family = "wasm")]
+        let preserve_local_error_url = true;
+        #[cfg(not(target_family = "wasm"))]
+        let preserve_local_error_url = uc.deterministic;
+        if preserve_local_error_url
             && let Ok(url) = Url::parse(&swf_url)
             && url.scheme() == "file"
         {

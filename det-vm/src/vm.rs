@@ -808,14 +808,39 @@ impl DeterministicVm {
         serde_json::to_string(&self.metadata).map_err(|e| e.to_string())
     }
 
-    /// Deterministically rasterizes the current frame on CPU via `SoftCanvas` into
+    /// Deterministically rasterizes the current live frame on CPU via `SoftCanvas` into
     /// `(width, height, straight_rgba_bytes)` — 100% browser/GPU-independent.
+    ///
+    /// Always invokes `Player::render()` with one-shot command capture so advancing with
+    /// `render: false` never returns stale pixels and steady-state WASM RAM never retains
+    /// a duplicate command-list AST.
     pub fn render_frame_rgba(&mut self) -> (u32, u32, Vec<u8>) {
-        if !self.render_handle.has_rendered() {
+        self.render_handle.begin_rgba_capture();
+        {
             let mut lock = self.player.lock().unwrap();
             lock.render();
         }
-        self.render_handle.render_frame_rgba()
+        self.render_handle.finish_rgba_capture_and_rasterize()
+    }
+
+    pub fn resource_counts(&self) -> (usize, usize) {
+        self.render_handle.resource_counts()
+    }
+
+    pub fn virtual_elapsed_ms(&self) -> f64 {
+        self.player
+            .lock()
+            .unwrap()
+            .virtual_elapsed_ms()
+            .unwrap_or(0.0)
+    }
+
+    pub fn virtual_epoch_ms(&self) -> i64 {
+        self.player
+            .lock()
+            .unwrap()
+            .virtual_epoch_ms()
+            .unwrap_or(self.config.start_epoch_ms)
     }
 
     pub fn set_capture_traces(&mut self, enabled: bool) {

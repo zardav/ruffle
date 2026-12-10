@@ -932,10 +932,16 @@ try {
                 };
                 pUrl.configureDeterminism(cfg);
                 pData.configureDeterminism(cfg);
+                // Attach out-of-band traceObserver ONLY to pUrl; pData stays unattached to prove zero WASM RAM perturbation!
+                const capturedTraces = [];
+                pUrl.setTraceObserver((m) => capturedTraces.push(m));
                 const readyBefore = pUrl.readyState;
                 const pctBefore = pUrl.PercentLoaded();
-                await pUrl.load({ url: swfPath + "?mirror=alpha" });
-                await pData.load({ data: rawBytes });
+                await pUrl.load({ url: swfPath + "?mirror=alpha", parameters: { extra: "7" } });
+                const t0BeforeReload = pUrl.getStateHash();
+                await pUrl.reload();
+                const t0AfterReload = pUrl.getStateHash();
+                await pData.load({ data: rawBytes, parameters: { extra: "7" } });
 
                 const readyAfter = pUrl.readyState;
                 const v1ReadyAfter = pUrl.ruffle(1).readyState;
@@ -947,31 +953,39 @@ try {
                 const off = pUrl.on("frame", () => {
                     frameEvents++;
                 });
-                for (let f = 0; f < 6; f++) {
-                    pUrl.stepFrame([], { render: true });
-                    pData.stepFrame([], { render: true });
-                }
+                pUrl.stepFrames(4, { renderLastOnly: false });
+                pUrl.stepUntil(6, { renderLastOnly: false });
+                pData.stepFrames(6, { renderLastOnly: false });
                 off();
 
                 const urlHash = pUrl.getStateHash();
                 const dataHash = pData.getStateHash();
+                const vtime = pUrl.getVirtualTimeMs();
+                const memStats = pUrl.getMemoryStats();
 
-                // Cross-load fast-delta save state transfer (URL -> Data player!)
-                const saveBlob = await pUrl.saveStateDelta();
+                // Cross-load fast-delta save state transfer (delta-only RFSS from URL -> Data player!)
+                const saveBlob = await pUrl.saveStateDelta({ includeRecipe: false });
                 const loadRes = await pData.loadStateDelta(saveBlob);
 
-                // Deterministic CPU renderFrameRgba() (bit-identical across Chromium, Firefox, WebKit!)
+                // Advance pUrl with render:false and pData with render:true, then verify renderFrameRgba() matches bit-for-bit!
+                pUrl.stepFrame([], { render: false });
+                pData.stepFrame([], { render: true });
                 const hashBeforeRgba = pUrl.getStateHash();
                 const rgbaRes = await pUrl.renderFrameRgba();
+                const rgbaDataRes = await pData.renderFrameRgba();
                 let fnv = 2166136261 >>> 0;
+                let rgbaMatchesPeer = rgbaRes.rgba.length === rgbaDataRes.rgba.length;
                 for (let i = 0; i < rgbaRes.rgba.length; i++) {
+                    if (rgbaRes.rgba[i] !== rgbaDataRes.rgba[i]) {
+                        rgbaMatchesPeer = false;
+                    }
                     fnv ^= rgbaRes.rgba[i];
                     fnv = Math.imul(fnv, 16777619) >>> 0;
                 }
                 const rgbaHash = fnv.toString(16).padStart(8, "0");
                 const hashAfterRgba = pUrl.getStateHash();
 
-                // exportSols + rewindFrames
+                // exportSols + rewindFrames (from frame 7 -> 5)
                 const sols = await pUrl.exportSols();
                 const rewoundFrame = await pUrl.rewindFrames(2);
 
@@ -986,11 +1000,18 @@ try {
                     metaWidth: meta ? meta.width : 0,
                     metaHeight: meta ? meta.height : 0,
                     frameEvents,
+                    t0BeforeReload,
+                    t0AfterReload,
+                    traceCount: capturedTraces.length,
                     urlHash,
                     dataHash,
+                    vtimeElapsed: vtime.elapsedMs,
+                    vtimeEpoch: vtime.epochMs,
+                    wasmMemBytes: memStats.wasmBytes,
                     loadMode: loadRes.mode,
                     rgbaLen: rgbaRes.rgba.length,
                     expectedRgbaLen: rgbaRes.width * rgbaRes.height * 4,
+                    rgbaMatchesPeer,
                     rgbaHash,
                     hashBeforeRgba,
                     hashAfterRgba,
@@ -1006,12 +1027,17 @@ try {
         assert.strictEqual(qw.pctAfter, 100, `[${engine}] PercentLoaded after load`);
         assert.ok(qw.metaWidth > 0 && qw.metaHeight > 0, `[${engine}] metadata dimensions missing`);
         assert.strictEqual(qw.frameEvents, 6, `[${engine}] on('frame') count mismatch`);
-        assert.strictEqual(qw.urlHash, qw.dataHash, `[${engine}] URL vs data: load diverged!`);
+        assert.strictEqual(qw.t0BeforeReload, qw.t0AfterReload, `[${engine}] reload() with parameters perturbed T0 hash!`);
+        assert.ok(qw.traceCount > 0, `[${engine}] out-of-band traceObserver captured 0 traces!`);
+        assert.strictEqual(qw.urlHash, qw.dataHash, `[${engine}] URL (+traceObserver) vs data: load diverged!`);
+        assert.ok(qw.vtimeElapsed > 0 && qw.vtimeEpoch > 1700000000000, `[${engine}] getVirtualTimeMs() invalid`);
+        assert.ok(qw.wasmMemBytes > 0, `[${engine}] getMemoryStats() invalid`);
+        assert.strictEqual(qw.rgbaMatchesPeer, true, `[${engine}] renderFrameRgba() after render:false diverged from rendered peer!`);
         assert.strictEqual(qw.loadMode, "fast-delta", `[${engine}] URL -> data save transfer did not use fast-delta!`);
         assert.strictEqual(qw.rgbaLen, qw.expectedRgbaLen, `[${engine}] renderFrameRgba size mismatch`);
         assert.strictEqual(qw.hashAfterRgba, qw.hashBeforeRgba, `[${engine}] renderFrameRgba perturbed getStateHash!`);
         assert.strictEqual(qw.solsIsArray, true, `[${engine}] exportSols failed`);
-        assert.strictEqual(qw.rewoundFrame, 4, `[${engine}] rewindFrames(2) from 6 expected 4`);
+        assert.strictEqual(qw.rewoundFrame, 5, `[${engine}] rewindFrames(2) from 7 expected 5`);
         rgbaDigestsByBrowser[engine] = qw.rgbaHash;
         console.log(
             `  [${engine}] URL-vs-data fast-delta parity + metadata + renderFrameRgba (crc=${qw.rgbaHash}) + rewindFrames OK`,

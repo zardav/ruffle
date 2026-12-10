@@ -44,6 +44,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -677,9 +678,9 @@ pub struct ProxyRenderState {
     dirty_bitmaps: BTreeSet<u32>,
     freed_shapes: BTreeSet<u32>,
     freed_bitmaps: BTreeSet<u32>,
-    has_rendered: bool,
+    capture_rgba_commands: bool,
+    captured_rgba_commands: Vec<ProxyCommand>,
     last_clear: ProxyColor,
-    last_commands: Vec<ProxyCommand>,
     last_commands_bin: Vec<u8>,
     last_render_digest: u64,
 }
@@ -696,14 +697,14 @@ impl ProxyRenderState {
             dirty_bitmaps: BTreeSet::new(),
             freed_shapes: BTreeSet::new(),
             freed_bitmaps: BTreeSet::new(),
-            has_rendered: false,
+            capture_rgba_commands: false,
+            captured_rgba_commands: Vec::new(),
             last_clear: ProxyColor {
                 r: 255,
                 g: 255,
                 b: 255,
                 a: 255,
             },
-            last_commands: Vec::new(),
             last_commands_bin: vec![0, 0, 0, 0],
             last_render_digest: 0,
         }
@@ -732,19 +733,25 @@ impl ProxyRenderHandle {
         self.state.lock().unwrap().last_render_digest
     }
 
-    pub fn has_rendered(&self) -> bool {
-        self.state.lock().unwrap().has_rendered
-    }
-
     pub fn last_clear_hex(&self) -> String {
         let c = self.state.lock().unwrap().last_clear;
         format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
     }
 
-    /// Deterministically rasterizes the latest frame on CPU via `SoftCanvas` and returns
-    /// `(width, height, straight_rgba_bytes)` — 100% browser/GPU-independent.
-    pub fn render_frame_rgba(&self) -> (u32, u32, Vec<u8>) {
-        let st = self.state.lock().unwrap();
+    /// Enables one-shot command-list capture for the upcoming `Player::render()` call so
+    /// steady-state rendering never retains a duplicate AST in WASM linear memory.
+    pub fn begin_rgba_capture(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.capture_rgba_commands = true;
+        st.captured_rgba_commands.clear();
+    }
+
+    /// Consumes the one-shot captured command list and deterministically rasterizes it
+    /// on CPU via `SoftCanvas` into `(width, height, straight_rgba_bytes)`.
+    pub fn finish_rgba_capture_and_rasterize(&self) -> (u32, u32, Vec<u8>) {
+        let mut st = self.state.lock().unwrap();
+        st.capture_rgba_commands = false;
+        let commands = std::mem::take(&mut st.captured_rgba_commands);
         let width = st.dimensions.width.max(1);
         let height = st.dimensions.height.max(1);
         let pixel_count = (width as usize) * (height as usize);
@@ -764,7 +771,7 @@ impl ProxyRenderHandle {
             let mut canvas = SoftCanvas::new(width, height, bounds, &mut rgba);
             rasterize_commands(
                 &mut canvas,
-                &st.last_commands,
+                &commands,
                 &st.shapes,
                 &st.bitmaps,
                 ProxyMatrix::identity(),
@@ -774,7 +781,11 @@ impl ProxyRenderHandle {
         // Convert premultiplied RGBA from SoftCanvas back to straight RGBA for ImageData/PNG callers.
         for chunk in rgba.as_chunks_mut::<4>().0 {
             let a = chunk[3];
-            if a > 0 && a < 255 {
+            if a == 0 {
+                chunk[0] = 0;
+                chunk[1] = 0;
+                chunk[2] = 0;
+            } else if a < 255 {
                 let af = f32::from(a);
                 chunk[0] = ((f32::from(chunk[0]) * 255.0) / af).round().clamp(0.0, 255.0) as u8;
                 chunk[1] = ((f32::from(chunk[1]) * 255.0) / af).round().clamp(0.0, 255.0) as u8;
@@ -2211,9 +2222,10 @@ impl RenderBackend for ProxyRenderBackend {
         let digest = xxhash64(&digest_buf, 0x5246_5244);
 
         let mut st = self.state.lock().unwrap();
-        st.has_rendered = true;
         st.last_clear = clear_proxy;
-        st.last_commands = converted;
+        if st.capture_rgba_commands {
+            st.captured_rgba_commands = converted;
+        }
         st.last_commands_bin = cmd_bin;
         st.last_render_digest = digest;
     }
@@ -2797,53 +2809,85 @@ impl NavigatorBackend for VirtualNavigatorBackend {
 
 
 
-/// Opt-in zero-overhead AVM `trace()` capture backend. When disabled (default),
-/// `avm_trace()` performs zero heap allocations inside WASM linear memory.
+/// Opt-in AVM `trace()` capture backend.
+///
+/// On `wasm32`, traces are emitted out-of-band directly to a JS host callback hook
+/// with **zero** WASM linear memory writes or heap allocations so attaching a
+/// `traceObserver` never perturbs raw `getStateHash()` parity across peers.
+/// On native targets, traces are buffered in memory only when explicitly enabled.
 #[derive(Clone)]
 pub struct CaptureLogHandle {
+    #[cfg(not(target_family = "wasm"))]
     enabled: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
     entries: Arc<Mutex<Vec<String>>>,
 }
 
 impl CaptureLogHandle {
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
-        if !enabled {
-            self.entries.lock().unwrap().clear();
+    pub fn set_enabled(&self, #[allow(unused_variables)] enabled: bool) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.enabled.store(enabled, Ordering::Relaxed);
+            if !enabled {
+                self.entries.lock().unwrap().clear();
+            }
         }
     }
 
     pub fn drain(&self) -> Vec<String> {
-        let mut lock = self.entries.lock().unwrap();
-        std::mem::take(&mut *lock)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut lock = self.entries.lock().unwrap();
+            std::mem::take(&mut *lock)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Vec::new()
+        }
     }
 }
 
 pub struct CaptureLogBackend {
+    #[cfg(not(target_family = "wasm"))]
     enabled: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
     entries: Arc<Mutex<Vec<String>>>,
 }
 
 impl CaptureLogBackend {
     pub fn new() -> (Self, CaptureLogHandle) {
-        let enabled = Arc::new(AtomicBool::new(false));
-        let entries = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                enabled: Arc::clone(&enabled),
-                entries: Arc::clone(&entries),
-            },
-            CaptureLogHandle { enabled, entries },
-        )
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let enabled = Arc::new(AtomicBool::new(false));
+            let entries = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    enabled: Arc::clone(&enabled),
+                    entries: Arc::clone(&entries),
+                },
+                CaptureLogHandle { enabled, entries },
+            )
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            (Self {}, CaptureLogHandle {})
+        }
     }
 }
 
 impl LogBackend for CaptureLogBackend {
     fn avm_trace(&self, message: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            let mut lock = self.entries.lock().unwrap();
-            if lock.len() < 4096 {
-                lock.push(message.to_string());
+        #[cfg(target_family = "wasm")]
+        {
+            crate::wasm_api::det_emit_trace(message);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.enabled.load(Ordering::Relaxed) {
+                let mut lock = self.entries.lock().unwrap();
+                if lock.len() < 4096 {
+                    lock.push(message.to_string());
+                }
             }
         }
     }
@@ -2851,57 +2895,87 @@ impl LogBackend for CaptureLogBackend {
     fn avm_warning(&self, _message: &str) {}
 }
 
-/// Opt-in zero-overhead `fscommand()` capture provider.
+/// Opt-in `fscommand()` capture provider.
+///
+/// Always returns `false` (matching `NullFsCommandProvider`) so enabling a host
+/// handler can never alter AVM/Player control flow. On `wasm32`, events are
+/// forwarded out-of-band directly to JS with zero WASM linear-memory mutations.
 #[derive(Clone)]
 pub struct CaptureFsCommandHandle {
+    #[cfg(not(target_family = "wasm"))]
     enabled: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
     entries: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl CaptureFsCommandHandle {
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
-        if !enabled {
-            self.entries.lock().unwrap().clear();
+    pub fn set_enabled(&self, #[allow(unused_variables)] enabled: bool) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.enabled.store(enabled, Ordering::Relaxed);
+            if !enabled {
+                self.entries.lock().unwrap().clear();
+            }
         }
     }
 
     pub fn drain(&self) -> Vec<(String, String)> {
-        let mut lock = self.entries.lock().unwrap();
-        std::mem::take(&mut *lock)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut lock = self.entries.lock().unwrap();
+            std::mem::take(&mut *lock)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Vec::new()
+        }
     }
 }
 
 pub struct CaptureFsCommandProvider {
+    #[cfg(not(target_family = "wasm"))]
     enabled: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
     entries: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl CaptureFsCommandProvider {
     pub fn new() -> (Self, CaptureFsCommandHandle) {
-        let enabled = Arc::new(AtomicBool::new(false));
-        let entries = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                enabled: Arc::clone(&enabled),
-                entries: Arc::clone(&entries),
-            },
-            CaptureFsCommandHandle { enabled, entries },
-        )
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let enabled = Arc::new(AtomicBool::new(false));
+            let entries = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    enabled: Arc::clone(&enabled),
+                    entries: Arc::clone(&entries),
+                },
+                CaptureFsCommandHandle { enabled, entries },
+            )
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            (Self {}, CaptureFsCommandHandle {})
+        }
     }
 }
 
 impl FsCommandProvider for CaptureFsCommandProvider {
     fn on_fs_command(&self, command: &str, args: &str) -> bool {
-        if self.enabled.load(Ordering::Relaxed) {
-            let mut lock = self.entries.lock().unwrap();
-            if lock.len() < 1024 {
-                lock.push((command.to_string(), args.to_string()));
-            }
-            true
-        } else {
-            false
+        #[cfg(target_family = "wasm")]
+        {
+            crate::wasm_api::det_emit_fscommand(command, args);
         }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.enabled.load(Ordering::Relaxed) {
+                let mut lock = self.entries.lock().unwrap();
+                if lock.len() < 1024 {
+                    lock.push((command.to_string(), args.to_string()));
+                }
+            }
+        }
+        false
     }
 }
 

@@ -627,7 +627,7 @@ fn load_sound<'gc>(
         // that is, execution is paused until the load has completed.
         // TODO: This check should probably be implemented into `NavigatorBackend`.
         #[cfg(not(target_family = "wasm"))]
-        {
+        if !activation.context.deterministic {
             let is_blocking = activation
                 .context
                 .navigator

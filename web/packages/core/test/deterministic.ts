@@ -20,6 +20,8 @@ import {
     gzipDecompress,
     hashBaselineT0,
     hashDirtyPages,
+    inspectReplay,
+    inspectSaveState,
     normalizeFlashParameters,
     parseReplayEnvelope,
     parseSaveStateEnvelope,
@@ -3333,4 +3335,328 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
         bridge.destroy();
     });
+
+    it("P0 #1-#4 & P1 #5-#7: fresh renderFrameRgba after render=false, non-duplicating reload params, zero-perturbation traceObserver, frame-0 initialSols, queued rewindFrames, and try/finally scrub", async function () {
+        this.timeout(90_000);
+        const baseLoader = makeNodeWasmLoader();
+        const dateSwfPath = path.join(repoRoot, "tests/tests/swfs/avm1/date/test.swf");
+        const gfxSwfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/bitmap_data_copypixels/test.swf",
+        );
+        if (!baseLoader || !fs.existsSync(dateSwfPath) || !fs.existsSync(gfxSwfPath)) {
+            this.skip();
+            return;
+        }
+        const dateSwf = new Uint8Array(fs.readFileSync(dateSwfPath));
+        const gfxSwf = new Uint8Array(fs.readFileSync(gfxSwfPath));
+
+        // 1. P0 #1: renderFrameRgba() after { render: false } steps must match fresh render and differ from frame 0
+        const ctrlHeadless = new DeterministicController();
+        const ctrlRendered = new DeterministicController();
+        const gfxCfg = {
+            seed: 10101n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        };
+        ctrlHeadless.configureDeterminism(gfxCfg);
+        ctrlRendered.configureDeterminism(gfxCfg);
+        await ctrlHeadless.loadSwf(gfxSwf);
+        await ctrlRendered.loadSwf(gfxSwf);
+        const rgbaF0 = await ctrlHeadless.renderFrameRgba();
+        ctrlHeadless.stepFrame([], { render: false });
+        ctrlHeadless.stepFrame([], { render: false });
+        ctrlRendered.stepFrame([], { render: true });
+        ctrlRendered.stepFrame([], { render: true });
+        const hashHeadlessBefore = ctrlHeadless.getStateHash();
+        const rgbaHeadless = await ctrlHeadless.renderFrameRgba();
+        const rgbaRendered = await ctrlRendered.renderFrameRgba();
+        assert.strictEqual(ctrlHeadless.getStateHash(), hashHeadlessBefore);
+        assert.deepStrictEqual(rgbaHeadless.rgba, rgbaRendered.rgba);
+        assert.notDeepStrictEqual(
+            rgbaHeadless.rgba,
+            rgbaF0.rgba,
+            "renderFrameRgba() must not return stale frame-0 pixels after render:false steps",
+        );
+        ctrlHeadless.destroy();
+        ctrlRendered.destroy();
+
+        // 2. P0 #2: repeated loadSwf() with per-load parameters must not mutate/duplicate config.parameters
+        const ctrlReload = new DeterministicController();
+        ctrlReload.configureDeterminism({
+            seed: 20202n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            parameters: { a: "1" },
+            wasmLoader: baseLoader,
+        });
+        await ctrlReload.loadSwf(dateSwf, "", [], { b: "2" });
+        const t0Hash1 = ctrlReload.getStateHash();
+        await ctrlReload.loadSwf(dateSwf, "", [], { b: "2" });
+        const t0Hash2 = ctrlReload.getStateHash();
+        assert.strictEqual(t0Hash1, t0Hash2, "Repeated loadSwf() with same params must keep identical T0 hash");
+        const replayAfterReload = await ctrlReload.exportReplay();
+        const inspectedReload = await inspectReplay(replayAfterReload);
+        assert.deepStrictEqual(inspectedReload.header.parameters, [
+            ["a", "1"],
+            ["b", "2"],
+        ]);
+        ctrlReload.destroy();
+
+        // 3. P0 #3: Peer A with traceObserver + fsCommandHandler attached vs Peer B with neither -> identical getStateHash() + fast-delta!
+        const ctrlObs = new DeterministicController();
+        const ctrlClean = new DeterministicController();
+        const parityCfg = {
+            seed: 30303n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        };
+        ctrlObs.configureDeterminism(parityCfg);
+        ctrlClean.configureDeterminism(parityCfg);
+        const obsTraces: string[] = [];
+        ctrlObs.setTraceObserver((m) => obsTraces.push(m));
+        ctrlObs.addFSCommandHandler(() => {});
+        await ctrlObs.loadSwf(dateSwf);
+        await ctrlClean.loadSwf(dateSwf);
+        assert.strictEqual(
+            ctrlObs.getStateHash(),
+            ctrlClean.getStateHash(),
+            "Attaching trace/fscommand observers must not perturb T0 getStateHash()",
+        );
+        for (let f = 0; f < 6; f++) {
+            ctrlObs.stepFrame([], { render: true });
+            ctrlClean.stepFrame([], { render: true });
+        }
+        assert.ok(obsTraces.length > 0, "Peer A must receive out-of-band trace() messages");
+        assert.strictEqual(
+            ctrlObs.getStateHash(),
+            ctrlClean.getStateHash(),
+            "Peer A (observers attached) and Peer B (no observers) must have bit-identical raw WASM getStateHash()",
+        );
+        const deltaFromObs = await ctrlObs.saveStateDelta();
+        const loadIntoClean = await ctrlClean.loadStateDelta(deltaFromObs);
+        assert.strictEqual(loadIntoClean.mode, "fast-delta");
+        ctrlObs.destroy();
+        ctrlClean.destroy();
+
+        // 4. P0 #4: DeterminismConfig.initialSols + frame-0 importSols() persist into T0 and Layer-1 RFRP
+        const ctrlSols = new DeterministicController();
+        ctrlSols.configureDeterminism({
+            seed: 40404n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            initialSols: [["cfg/slot", [1, 2, 3]]],
+            wasmLoader: baseLoader,
+        });
+        await ctrlSols.loadSwf(dateSwf);
+        await ctrlSols.importSols([["frame0/slot", new Uint8Array([7, 8, 9])]]);
+        assert.strictEqual(ctrlSols.getFrameIndex(), 0);
+        ctrlSols.stepFrame([], { render: true });
+        const solReplay = await ctrlSols.exportReplay();
+        const solReplayInfo = await DeterministicController.inspectReplay(solReplay);
+        assert.deepStrictEqual(solReplayInfo.header.initial_sols.map(([k]) => k).sort(), [
+            "cfg/slot",
+            "frame0/slot",
+        ]);
+        const ctrlSolsRebuild = new DeterministicController();
+        ctrlSolsRebuild.configureDeterminism({
+            seed: 99999n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        await ctrlSolsRebuild.loadSwf(dateSwf);
+        await ctrlSolsRebuild.loadReplay(solReplay);
+        await ctrlSolsRebuild.seekReplay(1);
+        const rebuiltSols = await ctrlSolsRebuild.exportSols();
+        const rebuiltMap = new Map(rebuiltSols.map(([k, v]) => [k, Array.from(v)]));
+        assert.deepStrictEqual(rebuiltMap.get("cfg/slot"), [1, 2, 3]);
+        assert.deepStrictEqual(rebuiltMap.get("frame0/slot"), [7, 8, 9]);
+        ctrlSols.destroy();
+        ctrlSolsRebuild.destroy();
+
+        // 5. P1 #5 & #6: queued rewindFrames() compose safely, render:false rollback slot rewinds cleanly, and seekLiveFrame() takes over replay
+        const ctrlRewind = new DeterministicController();
+        ctrlRewind.configureDeterminism({
+            seed: 50505n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        await ctrlRewind.loadSwf(gfxSwf);
+        ctrlRewind.enableRollbackBuffer(20, 1);
+        let hashAtFrame4 = "";
+        for (let f = 0; f < 8; f++) {
+            ctrlRewind.stepFrame([], { render: f !== 3 });
+            if (ctrlRewind.getFrameIndex() === 4) {
+                hashAtFrame4 = ctrlRewind.getStateHash();
+            }
+        }
+        assert.strictEqual(ctrlRewind.getFrameIndex(), 8);
+        const [rw1, rw2] = await Promise.all([
+            ctrlRewind.rewindFrames(2),
+            ctrlRewind.rewindFrames(2),
+        ]);
+        assert.strictEqual(rw1, 6);
+        assert.strictEqual(rw2, 4);
+        assert.strictEqual(ctrlRewind.getFrameIndex(), 4);
+        assert.strictEqual(
+            ctrlRewind.getStateHash(),
+            hashAtFrame4,
+            "Rewinding to a render:false rollback slot must preserve exact WASM state hash",
+        );
+
+        const rwReplay = await ctrlRewind.exportReplay();
+        await ctrlRewind.loadReplay(rwReplay);
+        await ctrlRewind.seekReplay(4);
+        assert.strictEqual(ctrlRewind.getReplayState().takenOver, false);
+        const takenFrame = await ctrlRewind.seekLiveFrame(2);
+        assert.strictEqual(takenFrame, 2);
+        assert.strictEqual(ctrlRewind.getReplayState().takenOver, true);
+        ctrlRewind.destroy();
+
+        // 6. P1 #7: WASM RAM is scrubbed back via try/finally even if render_frame_rgba() throws
+        let injectedThrow = false;
+        let capturedMem: WebAssembly.Memory | null = null;
+        const throwingLoader: () => Promise<DetVmWasmBinding> = async () => {
+            const b = await baseLoader();
+            capturedMem = b.memory;
+            const origNewWithOptions = b.WasmDeterministicVm.new_with_options;
+            if (origNewWithOptions) {
+                const origCtor = b.WasmDeterministicVm;
+                const wrappedCtor = Object.assign(
+                    Object.create(Object.getPrototypeOf(origCtor)),
+                    origCtor,
+                    {
+                        new_with_options: (...args: Parameters<NonNullable<typeof origNewWithOptions>>) => {
+                            const inst = origNewWithOptions.apply(origCtor, args);
+                            const origRgba = inst.render_frame_rgba?.bind(inst);
+                            inst.render_frame_rgba = () => {
+                                if (injectedThrow && capturedMem) {
+                                    // Perturb a byte in WASM RAM before throwing
+                                    const view = new Uint8Array(capturedMem.buffer);
+                                    view[view.length - 1] ^= 0xff;
+                                    throw new Error("simulated render_frame_rgba failure");
+                                }
+                                return origRgba ? origRgba() : new Uint8Array(0);
+                            };
+                            return inst;
+                        },
+                    },
+                );
+                return { ...b, WasmDeterministicVm: wrappedCtor };
+            }
+            return b;
+        };
+        const ctrlThrow = new DeterministicController();
+        ctrlThrow.configureDeterminism({
+            seed: 60606n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: throwingLoader,
+        });
+        await ctrlThrow.loadSwf(dateSwf);
+        ctrlThrow.stepFrame([], { render: true });
+        const hashBeforeThrow = ctrlThrow.getStateHash();
+        injectedThrow = true;
+        await assert.rejects(() => ctrlThrow.renderFrameRgba(), /simulated render_frame_rgba failure/);
+        assert.strictEqual(
+            ctrlThrow.getStateHash(),
+            hashBeforeThrow,
+            "WASM RAM must be restored in finally even when render_frame_rgba() throws",
+        );
+        ctrlThrow.destroy();
+    });
+
+    it("Part 2B quick wins: inspectReplay/inspectSaveState, delta-only saveStateDelta, stepFrames/stepUntil, getRecordedEvents, getMemoryStats, getVirtualTimeMs", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/bitmap_data_copypixels/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 70707n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 50,
+            checkpointIntervalFrames: 4,
+            wasmLoader: baseLoader,
+        });
+        await ctrl.loadSwf(swfBytes);
+        ctrl.enableRollbackBuffer(16, 1);
+
+        // Record an input on frame 2, then advance with stepFrames & stepUntil
+        ctrl.stepFrames(2, { renderLastOnly: true });
+        ctrl.stepFrame([{ kind: "mouse_move", x: 42, y: 24, playerId: 1 }], {
+            render: false,
+        });
+        const frameAfter5 = ctrl.stepFrames(2, { renderLastOnly: true });
+        assert.strictEqual(frameAfter5, 5);
+        assert.strictEqual(ctrl.getFrameIndex(), 5);
+
+        // stepUntil advances to frame 9 (and is a safe no-op if already at/past target)
+        const frameAfter9 = ctrl.stepUntil(9, { renderLastOnly: true });
+        assert.strictEqual(frameAfter9, 9);
+        assert.strictEqual(ctrl.stepUntil(5), 9);
+
+        // getRecordedEvents slicing preserves player_id
+        const allEvs = ctrl.getRecordedEvents();
+        assert.strictEqual(allEvs.length, 1);
+        assert.strictEqual(allEvs[0]?.frame, 2);
+        assert.strictEqual(allEvs[0]?.player_id, 1);
+        assert.deepStrictEqual(ctrl.getRecordedEvents(3, 9), []);
+
+        // getVirtualTimeMs (9 frames @ 50 fps = 180 ms)
+        const vtime = ctrl.getVirtualTimeMs();
+        assert.ok(Math.abs(vtime.elapsedMs - 180) < 1e-3);
+        assert.strictEqual(vtime.epochMs, 1_700_000_000_180);
+        assert.strictEqual(vtime.frameIndex, 9);
+        assert.strictEqual(vtime.effectiveFps, 50);
+
+        // getMemoryStats
+        const memStats = ctrl.getMemoryStats();
+        assert.ok(memStats.wasmBytes > 0);
+        assert.ok(memStats.baselineT0Bytes > 0);
+        assert.ok(memStats.rollbackRingCount > 0);
+        assert.ok(memStats.checkpointCount >= 2);
+        assert.ok(memStats.shapeCount + memStats.bitmapCount > 0);
+
+        // saveStateDelta({ includeRecipe: false }) vs full saveStateDelta()
+        const fullSave = await ctrl.saveStateDelta();
+        const deltaOnlySave = await ctrl.saveStateDelta({ includeRecipe: false });
+        assert.ok(
+            deltaOnlySave.byteLength < fullSave.byteLength,
+            "Delta-only RFSS should be smaller than recipe-bearing RFSS",
+        );
+        const fullInfo = await inspectSaveState(fullSave);
+        const deltaOnlyInfo = await DeterministicController.inspectSaveState(deltaOnlySave);
+        assert.strictEqual(fullInfo.hasCanonicalRecipe, true);
+        assert.strictEqual(deltaOnlyInfo.hasCanonicalRecipe, false);
+        assert.strictEqual(deltaOnlyInfo.hasPageDelta, true);
+        assert.strictEqual(deltaOnlyInfo.header.frame_index, 9);
+        assert.strictEqual(deltaOnlyInfo.header.seed_lo, 70707);
+
+        // Delta-only save restores cleanly in fast-delta mode on a same-build peer
+        const peer = new DeterministicController();
+        peer.configureDeterminism({
+            seed: 70707n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 50,
+            wasmLoader: baseLoader,
+        });
+        await peer.loadSwf(swfBytes);
+        const loadDeltaOnly = await peer.loadStateDelta(deltaOnlySave);
+        assert.strictEqual(loadDeltaOnly.mode, "fast-delta");
+        assert.strictEqual(peer.getFrameIndex(), 9);
+        assert.strictEqual(peer.getStateHash(), ctrl.getStateHash());
+
+        ctrl.destroy();
+        peer.destroy();
+    });
+
 });

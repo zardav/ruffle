@@ -90,3 +90,22 @@ await player.rollbackAndResimulate(114, { 114: [{ kind: "mouse_down", x: 64, y: 
    - `DeterministicController` serializes all async VM lifecycle transitions (`loadSwf`, `saveStateDelta`, `loadStateDelta`, `exportReplay`, `loadReplay`, `seekReplay`, `rollbackAndResimulate`) through an internal promise mutex while gating `startLiveLoop()` (`requestAnimationFrame`) so rAF never mutates WASM RAM or host logs across `await` boundaries.
    - `loadStateDelta()` snapshots the prior live VM, host input log, checkpoints, rollback ring, and replay state up front and restores them cleanly (including rebooting if `#bootFreshVm()` failed mid-restore) without replaying audio.
    - **Deferred visual scope (`BitmapCacheEntry.filters`)**: `ProxyRenderBackend::submit_frame` rasterizes `cacheAsBitmap` shapes deterministically on CPU `SoftCanvas` (and preserves `last_render_digest` on cache-only `render_no_draw` passes), while Flash bitmap filters (`BlurFilter`, `GlowFilter`, `DropShadowFilter`, `ColorMatrixFilter`, `BevelFilter`) on cached DisplayObjects are intentionally deferred—they render unfiltered deterministically across all browsers.
+
+## Recent Hardening & Host Ergonomics (v3)
+
+1. **Canonical Content-Addressed `swfUrl`, Timezone, FlashVars, & Initial `.sol`s**:
+   - `DeterminismConfig` supports `swfUrl?` (defaulting to `https://ruffle.det/<swf_sha256>/movie.swf` so URL loads across mirrors and `{ data: Uint8Array }` loads produce bit-identical `T0` baselines and SharedObject storage keys), `timezoneOffsetSecs?` (TLV `0x0006`), `parameters?` (TLV `0x0007`), and `initialSols?`.
+   - `DeterministicController.configureDeterminism()` snapshots `parameters` and `initialSols` immutably so repeated `loadSwf()` / `reload()` calls never duplicate FlashVars.
+   - Calling `importSols()` at frame `0` merges into the canonical `T0` initial `.sol` list and reboots a clean `T0` baseline so those `.sol`s persist into Layer-1 `RFRP`/`RFSS` exports; mid-session `importSols()` mutates live VM storage directly (captured by Layer-2 page deltas).
+2. **Zero-Perturbation Out-of-Band `trace()` & `fscommand()` Observers**:
+   - On `wasm32`, `CaptureLogBackend` and `CaptureFsCommandProvider` are zero-sized and emit directly to a pure-JS `Symbol.for("ruffle.det.hostCallbacks")` slot scoped around synchronous VM execution — writing **0 bytes** into WASM linear memory or shadow stack so attaching `setTraceObserver()` or `addFSCommandHandler()` never perturbs `getStateHash()` or `T0` parity.
+   - `CaptureFsCommandProvider::on_fs_command()` always returns `false` on both native and `wasm32`, matching `NullFsCommandProvider` behavior identically across platforms.
+3. **On-Demand CPU RGBA Capture, Live Rewind, & Pure-JS Inspection**:
+   - `renderFrameRgba()` always performs a fresh on-demand CPU rasterization (even after `{ render: false }` headless steps) without retaining a permanent `last_commands` AST copy in WASM RAM, zeroes RGB on fully transparent pixels, and scrubs WASM RAM back to its pre-call hash in `try / finally`.
+   - `exportSols()` likewise restores WASM RAM in `try / finally`.
+   - `rewindFrames(delta)` computes the target frame inside the serialized `#runExclusive()` queue so concurrent calls compose safely, and `seekLiveFrame()` triggers replay takeover and refreshes visuals cleanly when landing on a `{ render: false }` rollback slot.
+   - `DeterministicController.inspectReplay(blob)` / `inspectSaveState(blob)` (and top-level `inspectReplay` / `inspectSaveState`) parse `RFRP`/`RFSS` headers and metadata in pure JS without loading WASM.
+   - Additional host APIs: `saveStateDelta({ includeRecipe: false })` (compact delta-only snapshots), `stepFrames(count, options?)`, `stepUntil(predicate, options?)`, `getRecordedEvents(fromFrame?, toFrame?)`, `getMemoryStats()`, `getVirtualTimeMs()`, `releaseAllInputs()`, `getHeldInputs()`, `on()` / `off()`, and arbitrary positive `setReplaySpeed(multiplier)`.
+4. **Native-vs-WASM Core Parity & Packaging Scope**:
+   - `System.exit()`, `file://` loader error URL handling, synchronous AVM1 `Sound.loadSound("file://...")`, `Capabilities.playerType` / `os` / `version`, and `Font.enumerateFonts()` tie-breaking behave deterministically and identically across native and `wasm32` builds.
+   - Deterministic mode targets `@ruffle-rs/ruffle` (`web/packages/core` and `web/packages/selfhosted`); the browser extension package is intentionally out of scope.

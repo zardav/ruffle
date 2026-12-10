@@ -9,6 +9,7 @@ import type {
     DeterminismConfig,
     DeterministicEventListener,
     DeterministicEventName,
+    DeterministicMemoryStats,
     DeterministicPlayerAPI,
     FrameRgbaResult,
     HeldInputsSnapshot,
@@ -17,7 +18,11 @@ import type {
     ReplayInputEvent,
     ReplayPlaybackState,
     RollbackOptions,
+    SaveStateOptions,
+    StampedReplayEvent,
     StepFrameOptions,
+    StepFramesOptions,
+    VirtualTimeSnapshot,
 } from "../../deterministic/types.js";
 
 type DetHostElement = DeterministicPlayerAPI & {
@@ -156,8 +161,8 @@ export class PlayerV1Impl implements PlayerV1 {
         return this.#detHost.stepFrame(inputs, options);
     }
 
-    async saveStateDelta(): Promise<Uint8Array> {
-        return await this.#detHost.saveStateDelta();
+    async saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array> {
+        return await this.#detHost.saveStateDelta(options);
     }
 
     async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
@@ -283,5 +288,28 @@ export class PlayerV1Impl implements PlayerV1 {
         listener: DeterministicEventListener<K>,
     ): void {
         this.#detHost.off(event, listener);
+    }
+
+    stepFrames(count: number, options?: StepFramesOptions): number {
+        return this.#detHost.stepFrames(count, options);
+    }
+
+    stepUntil(targetFrame: number, options?: StepFramesOptions): number {
+        return this.#detHost.stepUntil(targetFrame, options);
+    }
+
+    getRecordedEvents(
+        fromFrame?: number,
+        toFrame?: number,
+    ): StampedReplayEvent[] {
+        return this.#detHost.getRecordedEvents(fromFrame, toFrame);
+    }
+
+    getMemoryStats(): DeterministicMemoryStats {
+        return this.#detHost.getMemoryStats();
+    }
+
+    getVirtualTimeMs(): VirtualTimeSnapshot {
+        return this.#detHost.getVirtualTimeMs();
     }
 }

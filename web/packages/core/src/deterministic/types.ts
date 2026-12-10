@@ -64,6 +64,11 @@ export interface DeterminismConfig {
         | Record<string, string>
         | URLSearchParams
         | string;
+    /**
+     * Optional initial Flash SharedObjects (`.sol` files) baked into T0 and Layer-1 `RFRP` replays.
+     * Useful when booting via `<ruffle-player>.load({ url })` with cloud saves.
+     */
+    initialSols?: Array<[string, Uint8Array | number[]]>;
 }
 
 export type ReplayInputEventBase =
@@ -182,6 +187,59 @@ export interface FrameRgbaResult {
     rgba: Uint8Array;
 }
 
+export interface SaveStateOptions {
+    /**
+     * Whether to embed the Layer-1 canonical input recipe (`RFRP`) inside the save state.
+     * Set to `false` for smaller, faster ephemeral quicksaves / local undo slots where
+     * cross-version replay survival is not required. Defaults to `true`.
+     */
+    includeRecipe?: boolean;
+}
+
+export interface StepFramesOptions {
+    /** When `true` (default), skips intermediate rendering and only renders the final frame. */
+    renderLastOnly?: boolean;
+    /** Whether to play WebAudio on rendered frames. Defaults to `false`. */
+    playAudio?: boolean;
+}
+
+export interface DeterministicMemoryStats {
+    wasmBytes: number;
+    baselineT0Bytes: number;
+    dirtyPageCount: number;
+    rollbackRingCount: number;
+    rollbackRingBytes: number;
+    checkpointCount: number;
+    checkpointBytes: number;
+    shapeCount: number;
+    bitmapCount: number;
+}
+
+export interface VirtualTimeSnapshot {
+    elapsedMs: number;
+    epochMs: number;
+    frameIndex: number;
+    effectiveFps: number;
+}
+
+export interface ReplayInspection {
+    header: ReplayHeader;
+    byteSize: number;
+    durationSeconds: number;
+    metadata: Record<string, unknown> | null;
+    checkpointFrames: number[];
+    eventFrameCount: number;
+}
+
+export interface SaveStateInspection {
+    header: SaveStateHeader;
+    byteSize: number;
+    hasCanonicalRecipe: boolean;
+    hasPageDelta: boolean;
+    hasSols: boolean;
+    recipeInspection: ReplayInspection | null;
+}
+
 export interface DeterministicEventMap {
     frame: { frameIndex: number; rendered: boolean };
     replayEnd: { totalFrames: number };
@@ -240,6 +298,10 @@ export interface WasmDetVmInstance {
     drain_traces_json?(): string;
     set_capture_fscommands?(enabled: boolean): void;
     drain_fscommands_json?(): string;
+    shape_count?(): number;
+    bitmap_count?(): number;
+    virtual_elapsed_ms?(): number;
+    virtual_epoch_ms?(): number;
     free(): void;
 }
 
@@ -309,7 +371,7 @@ export interface DeterministicPlayerAPI {
         inputs?: ReplayInputEvent[],
         options?: StepFrameOptions,
     ): Uint8Array | null;
-    saveStateDelta(): Promise<Uint8Array>;
+    saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array>;
     loadStateDelta(blob: Uint8Array): Promise<LoadStateResult>;
     getStateHash(): string;
     getLogicalStateHash(): string;
@@ -348,4 +410,9 @@ export interface DeterministicPlayerAPI {
         event: K,
         listener: DeterministicEventListener<K>,
     ): void;
+    stepFrames(count: number, options?: StepFramesOptions): number;
+    stepUntil(targetFrame: number, options?: StepFramesOptions): number;
+    getRecordedEvents(fromFrame?: number, toFrame?: number): StampedReplayEvent[];
+    getMemoryStats(): DeterministicMemoryStats;
+    getVirtualTimeMs(): VirtualTimeSnapshot;
 }

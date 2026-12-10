@@ -15,7 +15,12 @@ pub fn get_os<'gc>(
         // so let's pretend it's Windows for the broadest possible compatibility.
         PlayerRuntime::FlashPlayer => "Windows 8",
         PlayerRuntime::AIR => {
-            if cfg!(windows) {
+            #[cfg(windows)]
+            {
+                "Windows 10"
+            }
+            #[cfg(not(windows))]
+            if activation.context.deterministic {
                 "Windows 10"
             } else if cfg!(target_vendor = "apple") {
                 "Mac OS 10.5.2"
@@ -36,7 +41,12 @@ pub fn get_version<'gc>(
     let os = match activation.avm2().player_runtime {
         PlayerRuntime::FlashPlayer => "WIN",
         PlayerRuntime::AIR => {
-            if cfg!(windows) {
+            #[cfg(windows)]
+            {
+                "WIN"
+            }
+            #[cfg(not(windows))]
+            if activation.context.deterministic {
                 "WIN"
             } else if cfg!(target_vendor = "apple") {
                 "MAC"

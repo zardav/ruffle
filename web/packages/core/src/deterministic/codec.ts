@@ -8,7 +8,9 @@ import type {
     ReplayHeader,
     ReplayInputEvent,
     ReplayInputEventBase,
+    ReplayInspection,
     SaveStateHeader,
+    SaveStateInspection,
     StampedReplayEvent,
 } from "./types.js";
 
@@ -1616,4 +1618,66 @@ export async function encodeSaveStateEnvelope(
     }
 
     return new Uint8Array(w.finish());
+}
+
+
+/**
+ * Pure-JS zero-WASM inspector for compressed `RFRP` v1 replay blobs.
+ * Parses header, metadata, duration, checkpoints, and event statistics without
+ * instantiating `ruffle_det_vm.wasm`.
+ */
+export async function inspectReplay(
+    blob: Uint8Array,
+): Promise<ReplayInspection> {
+    const { header } = await parseReplayEnvelope(blob);
+    let metadata: Record<string, unknown> | null = null;
+    if (header.metadata_json) {
+        try {
+            const parsed = JSON.parse(header.metadata_json) as unknown;
+            if (
+                parsed !== null &&
+                typeof parsed === "object" &&
+                !Array.isArray(parsed)
+            ) {
+                metadata = parsed as Record<string, unknown>;
+            }
+        } catch {
+            metadata = null;
+        }
+    }
+    const fps =
+        Number.isFinite(header.fixed_fps) && header.fixed_fps > 0
+            ? header.fixed_fps
+            : 60;
+    return {
+        header,
+        byteSize: blob.byteLength,
+        durationSeconds: header.total_frames / fps,
+        metadata,
+        checkpointFrames: (header.checkpoints ?? []).map((cp) => cp.frame_index),
+        eventFrameCount: Object.keys(header.events_by_frame).length,
+    };
+}
+
+/**
+ * Pure-JS zero-WASM inspector for `RFSS` v1 save-state blobs.
+ * Inspects header, Layer-1 recipe (if embedded), and payload flags without
+ * instantiating `ruffle_det_vm.wasm`.
+ */
+export async function inspectSaveState(
+    blob: Uint8Array,
+): Promise<SaveStateInspection> {
+    const { header, canonicalRecipe, pageDeltaGz, solsGz } =
+        parseSaveStateEnvelope(blob);
+    const recipeInspection = canonicalRecipe
+        ? await inspectReplay(canonicalRecipe)
+        : null;
+    return {
+        header,
+        byteSize: blob.byteLength,
+        hasCanonicalRecipe: canonicalRecipe !== null,
+        hasPageDelta: pageDeltaGz !== null,
+        hasSols: solsGz !== null,
+        recipeInspection,
+    };
 }

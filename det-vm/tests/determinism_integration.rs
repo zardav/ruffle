@@ -1188,3 +1188,119 @@ fn canonical_url_options_tlvs_render_rgba_and_trace_capture() {
     assert_eq!(rebuilt_save.parameters(), params.as_slice());
     assert_eq!(rebuilt_save.logical_state_hash(), vm_a.logical_state_hash());
 }
+
+
+#[test]
+fn render_frame_rgba_fresh_after_headless_steps_and_zero_alpha_straight_rgb() {
+    let swf_bytes = repo_swf("avm1/bitmap_data_copypixels/test.swf");
+    let cfg = DeterministicConfig::new(0x1122_3344, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    let mut vm_headless = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_headless");
+    let mut vm_rendered = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_rendered");
+
+    // Capture frame-0 pixels first so the renderer has previously rendered.
+    let (w0, h0, rgba_f0) = vm_headless.render_frame_rgba();
+    assert!(w0 > 0 && h0 > 0);
+    assert_eq!(rgba_f0.len(), (w0 as usize) * (h0 as usize) * 4);
+
+    // Advance vm_headless with render = false while vm_rendered renders every frame.
+    for _ in 0..2 {
+        vm_headless.step_frame(&[], false);
+        vm_rendered.step_frame(&[], true);
+    }
+
+    let (wh, hh, rgba_headless) = vm_headless.render_frame_rgba();
+    let (wr, hr, rgba_rendered) = vm_rendered.render_frame_rgba();
+    assert_eq!((wh, hh), (wr, hr));
+    assert_eq!(
+        rgba_headless, rgba_rendered,
+        "render_frame_rgba() after render=false steps must match freshly rendered reference frame"
+    );
+    assert_ne!(
+        rgba_headless, rgba_f0,
+        "render_frame_rgba() must not return stale frame-0 pixels after advancing with render=false"
+    );
+
+    // Straight-RGBA unpremultiplication must emit exact [0, 0, 0, 0] for any fully transparent pixel.
+    for px in rgba_headless.as_chunks::<4>().0 {
+        if px[3] == 0 {
+            assert_eq!(*px, [0, 0, 0, 0]);
+        }
+    }
+}
+
+#[test]
+fn virtual_time_and_resource_counts_match_across_peers() {
+    let swf_bytes = repo_swf("avm1/bitmap_data_copypixels/test.swf");
+    let start_epoch = 1_700_000_000_000i64;
+    let cfg = DeterministicConfig::new(0x5566_7788, start_epoch).with_fixed_fps(Some(50.0));
+
+    let mut vm_a = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_a");
+    let mut vm_b = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_b");
+
+    assert!((vm_a.virtual_elapsed_ms() - 0.0).abs() < 1e-6);
+    assert_eq!(vm_a.virtual_epoch_ms(), start_epoch);
+
+    for _ in 0..5 {
+        vm_a.step_frame(&[], true);
+        vm_b.step_frame(&[], true);
+    }
+
+    // 5 frames at 50 fps = 100 ms virtual elapsed time.
+    assert!(
+        (vm_a.virtual_elapsed_ms() - 100.0).abs() < 1e-6,
+        "expected 100ms elapsed, got {}",
+        vm_a.virtual_elapsed_ms()
+    );
+    assert_eq!(vm_a.virtual_epoch_ms(), start_epoch + 100);
+    assert_eq!(vm_a.virtual_elapsed_ms(), vm_b.virtual_elapsed_ms());
+    assert_eq!(vm_a.virtual_epoch_ms(), vm_b.virtual_epoch_ms());
+
+    let (shapes_a, bitmaps_a) = vm_a.resource_counts();
+    let (shapes_b, bitmaps_b) = vm_b.resource_counts();
+    assert_eq!((shapes_a, bitmaps_a), (shapes_b, bitmaps_b));
+    assert!(
+        shapes_a + bitmaps_a > 0,
+        "bitmap_data_copypixels should register live render resources"
+    );
+}

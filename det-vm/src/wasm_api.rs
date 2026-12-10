@@ -17,6 +17,35 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
+#[wasm_bindgen(inline_js = "
+const SLOT_SYM = Symbol.for('ruffle.det.hostCallbacks');
+const OOB_SYM = Symbol.for('ruffle.det.oobCallbacks');
+globalThis[OOB_SYM] = true;
+export function det_emit_trace_js(msg) {
+    const slot = globalThis[SLOT_SYM];
+    if (slot && typeof slot.onTrace === 'function') {
+        try {
+            slot.onTrace(msg);
+        } catch (_) {}
+    }
+}
+export function det_emit_fscommand_js(cmd, args) {
+    const slot = globalThis[SLOT_SYM];
+    if (slot && typeof slot.onFsCommand === 'function') {
+        try {
+            slot.onFsCommand(cmd, args);
+        } catch (_) {}
+    }
+}
+")]
+extern "C" {
+    #[wasm_bindgen(js_name = det_emit_trace_js)]
+    pub(crate) fn det_emit_trace(msg: &str);
+
+    #[wasm_bindgen(js_name = det_emit_fscommand_js)]
+    pub(crate) fn det_emit_fscommand(cmd: &str, args: &str);
+}
+
 #[derive(Serialize)]
 struct JsReplayCheckpointMeta {
     frame_index: u32,
@@ -424,6 +453,22 @@ impl WasmDeterministicVm {
             return Ok(String::new());
         }
         serde_json::to_string(&cmds).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn shape_count(&self) -> u32 {
+        self.inner.resource_counts().0 as u32
+    }
+
+    pub fn bitmap_count(&self) -> u32 {
+        self.inner.resource_counts().1 as u32
+    }
+
+    pub fn virtual_elapsed_ms(&self) -> f64 {
+        self.inner.virtual_elapsed_ms()
+    }
+
+    pub fn virtual_epoch_ms(&self) -> f64 {
+        self.inner.virtual_epoch_ms() as f64
     }
 }
 

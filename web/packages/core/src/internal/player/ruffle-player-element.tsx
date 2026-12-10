@@ -15,6 +15,7 @@ import type {
     DeterminismConfig,
     DeterministicEventListener,
     DeterministicEventName,
+    DeterministicMemoryStats,
     FrameRgbaResult,
     HeldInputsSnapshot,
     LoadStateResult,
@@ -22,7 +23,11 @@ import type {
     ReplayInputEvent,
     ReplayPlaybackState,
     RollbackOptions,
+    SaveStateOptions,
+    StampedReplayEvent,
     StepFrameOptions,
+    StepFramesOptions,
+    VirtualTimeSnapshot,
 } from "../../deterministic/types.js";
 
 /**
@@ -336,8 +341,8 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         return this.#requireDetController().stepFrame(inputs, options);
     }
 
-    async saveStateDelta(): Promise<Uint8Array> {
-        return await this.#requireDetController().saveStateDelta();
+    async saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array> {
+        return await this.#requireDetController().saveStateDelta(options);
     }
 
     async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
@@ -466,6 +471,32 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         listener: DeterministicEventListener<K>,
     ): void {
         this.#requireDetController().off(event, listener);
+    }
+
+    stepFrames(count: number, options?: StepFramesOptions): number {
+        return this.#requireDetController().stepFrames(count, options);
+    }
+
+    stepUntil(targetFrame: number, options?: StepFramesOptions): number {
+        return this.#requireDetController().stepUntil(targetFrame, options);
+    }
+
+    getRecordedEvents(
+        fromFrame?: number,
+        toFrame?: number,
+    ): StampedReplayEvent[] {
+        return this.#requireDetController().getRecordedEvents(
+            fromFrame,
+            toFrame,
+        );
+    }
+
+    getMemoryStats(): DeterministicMemoryStats {
+        return this.#requireDetController().getMemoryStats();
+    }
+
+    getVirtualTimeMs(): VirtualTimeSnapshot {
+        return this.#requireDetController().getVirtualTimeMs();
     }
 
     play(): void {
