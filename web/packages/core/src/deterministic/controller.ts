@@ -320,7 +320,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     configureDeterminism(config: DeterminismConfig): void {
-        this.#config = { ...config };
+        this.#config = {
+            ...config,
+            startEpochMs: Number.isFinite(config.startEpochMs)
+                ? Math.round(config.startEpochMs)
+                : 0,
+        };
         this.#checkpointIntervalFrames = Math.max(
             0,
             Math.floor(config.checkpointIntervalFrames ?? 0),

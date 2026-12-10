@@ -1067,7 +1067,7 @@ export async function encodeReplayEnvelope(
     w.writeStr(opts.ruffleCommit);
     w.writeRaw(hexToBytes32(opts.swfSha256Hex));
     w.writeU64LE(opts.seed);
-    w.writeI64LE(BigInt(Math.trunc(opts.startEpochMs)));
+    w.writeI64LE(BigInt(Math.round(opts.startEpochMs)));
     w.writeF64LE(opts.fixedFps);
     w.writeU32LE(opts.totalFrames);
 
@@ -1435,7 +1435,7 @@ export async function encodeSaveStateEnvelope(
     w.writeRaw(hexToBytes32(opts.swfSha256Hex));
     w.writeU32LE(opts.frameIndex);
     w.writeU64LE(opts.seed);
-    w.writeI64LE(BigInt(Math.trunc(opts.startEpochMs)));
+    w.writeI64LE(BigInt(Math.round(opts.startEpochMs)));
     w.writeF64LE(opts.fixedFps);
     w.writeU32LE(opts.rawMemLen);
     w.writeU64LE(opts.stateHash);

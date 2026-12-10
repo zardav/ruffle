@@ -2922,4 +2922,51 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         }
     });
 
+    it("normalizes fractional startEpochMs consistently with Rust rounding across save/load and replay", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        let boots = 0;
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 8080n,
+            startEpochMs: 1_700_000_000_000.6,
+            fixedFps: 60,
+            wasmLoader: async () => {
+                boots++;
+                return baseLoader();
+            },
+        });
+        await ctrl.loadSwf(swfBytes, "file:///frac_epoch.swf");
+        for (let f = 0; f < 4; f++) {
+            ctrl.stepFrame([], { render: f === 3 });
+        }
+
+        const saveBlob = await ctrl.saveStateDelta();
+        const replayBlob = await ctrl.exportReplay();
+        const parsedSave = parseSaveStateEnvelope(saveBlob);
+        const parsedReplay = await parseReplayEnvelope(replayBlob);
+        assert.strictEqual(parsedSave.header.start_epoch_ms, 1_700_000_000_001);
+        assert.strictEqual(parsedReplay.header.start_epoch_ms, 1_700_000_000_001);
+
+        // Reloading the save state must NOT trigger a t0ConfigMismatch reboot
+        const bootsBeforeLoad = boots;
+        const loadRes = await ctrl.loadStateDelta(saveBlob);
+        assert.strictEqual(loadRes.mode, "fast-delta");
+        assert.strictEqual(boots, bootsBeforeLoad);
+
+        // Layer 1 replay rebuild must match logical state hash bit-for-bit
+        const expectedLogical = ctrl.getLogicalStateHash();
+        await ctrl.loadReplay(replayBlob);
+        await ctrl.seekReplay(4);
+        assert.strictEqual(ctrl.getLogicalStateHash(), expectedLogical);
+        ctrl.destroy();
+    });
+
 });
