@@ -934,7 +934,7 @@ try {
                 pData.configureDeterminism(cfg);
                 // Attach out-of-band traceObserver ONLY to pUrl; pData stays unattached to prove zero WASM RAM perturbation!
                 const capturedTraces = [];
-                pUrl.setTraceObserver((m) => capturedTraces.push(m));
+                pUrl.traceObserver = (m) => capturedTraces.push(m);
                 const readyBefore = pUrl.readyState;
                 const pctBefore = pUrl.PercentLoaded();
                 await pUrl.load({ url: swfPath + "?mirror=alpha", parameters: { extra: "7" } });
