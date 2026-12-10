@@ -666,6 +666,24 @@ fn virtual_navigator_manifest_validated_in_replay_and_save_state() {
     .expect("Tampered asset bundle must fail manifest validation");
     assert!(err.contains("manifest"), "Unexpected error: {err}");
 
+    // Reverse direction: replay with NO asset manifest must also be rejected when host supplies virtual assets
+    let mut no_manifest_replay = decoded_replay.clone();
+    no_manifest_replay
+        .extensions
+        .retain(|(tag, _)| *tag != ruffle_det_vm::format::TLV_ASSET_MANIFEST_SHA256);
+    let rev_err = DeterministicVm::rebuild_from_replay_with_assets(
+        &bytes,
+        "https://game.local/main.swf",
+        &no_manifest_replay,
+        20,
+        assets.clone(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .err()
+    .expect("Host virtual assets with manifest-less replay must fail validation");
+    assert!(rev_err.contains("manifest"), "Unexpected error: {rev_err}");
+
     // Same validation on RFSS save state
     let save = vm.export_save_state_envelope(None, 0, None).unwrap();
     let save_bytes = save.encode().unwrap();
@@ -832,4 +850,232 @@ fn bitmapdata_draw_masks_real_swf_determinism() {
     assert!(!last1.is_empty());
     assert_eq!(last1, last2);
     assert_eq!(vm1.logical_state_hash(), vm2.logical_state_hash());
+}
+
+
+#[test]
+fn virtual_asset_manifest_truth_table_for_replay_and_save_state() {
+    let bytes = repo_swf("avm1/movieclip_state_values/test.swf");
+    let cfg = DeterministicConfig::new(55_555, 1_710_000_000_000).with_fixed_fps(Some(60.0));
+
+    let empty_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut assets_a = BTreeMap::new();
+    assets_a.insert("levels/01.json".to_string(), br#"{"level":1}"#.to_vec());
+    let mut assets_b = BTreeMap::new();
+    assets_b.insert("levels/01.json".to_string(), br#"{"level":2}"#.to_vec());
+
+    // Record (none) and (assets_a) reference sessions
+    let mut vm_none = DeterministicVm::new_with_assets(
+        &bytes,
+        "https://game.local/main.swf",
+        cfg,
+        vec![],
+        empty_assets.clone(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    let mut vm_a = DeterministicVm::new_with_assets(
+        &bytes,
+        "https://game.local/main.swf",
+        cfg,
+        vec![],
+        assets_a.clone(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+
+    for f in 0..10u32 {
+        vm_none.step_frame(&[], f == 9);
+        vm_a.step_frame(&[], f == 9);
+    }
+
+    let hash_none = vm_none.logical_state_hash();
+    let hash_a = vm_a.logical_state_hash();
+
+    let replay_none =
+        ReplayEnvelope::decode(&vm_none.export_replay_envelope(vec![]).encode().unwrap()).unwrap();
+    let replay_a =
+        ReplayEnvelope::decode(&vm_a.export_replay_envelope(vec![]).encode().unwrap()).unwrap();
+    let save_none = SaveStateEnvelope::decode(
+        &vm_none
+            .export_save_state_envelope(None, 0, None)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    )
+    .unwrap();
+    let save_a = SaveStateEnvelope::decode(
+        &vm_a
+            .export_save_state_envelope(None, 0, None)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Exhaustive 5-case truth table for BOTH replay AND save-state rebuilds:
+    // (artifact_has_assets, host_assets, expect_ok, expected_hash)
+    let cases = [
+        ("none + none -> Ok", &replay_none, &save_none, empty_assets.clone(), Some(hash_none)),
+        ("none + some(A) -> Err", &replay_none, &save_none, assets_a.clone(), None),
+        ("some(A) + none -> Err", &replay_a, &save_a, empty_assets, None),
+        ("some(A) + some(B) -> Err", &replay_a, &save_a, assets_b, None),
+        ("some(A) + some(A) -> Ok", &replay_a, &save_a, assets_a, Some(hash_a)),
+    ];
+
+    for (label, replay, save, host_assets, expected_hash) in cases {
+        let rep_res = DeterministicVm::rebuild_from_replay_with_assets(
+            &bytes,
+            "https://game.local/main.swf",
+            replay,
+            10,
+            host_assets.clone(),
+            DEFAULT_WASM_BUILD_ID.into(),
+            "test".into(),
+        );
+        let save_res = DeterministicVm::rebuild_from_save_state_with_assets(
+            &bytes,
+            "https://game.local/main.swf",
+            save,
+            host_assets,
+            DEFAULT_WASM_BUILD_ID.into(),
+            "test".into(),
+        );
+
+        match expected_hash {
+            Some(expected) => {
+                let rep_vm = rep_res
+                    .unwrap_or_else(|e| panic!("Replay case {label} should succeed: {e}"));
+                assert_eq!(rep_vm.logical_state_hash(), expected, "Replay case {label}");
+                let save_vm = save_res
+                    .unwrap_or_else(|e| panic!("Save case {label} should succeed: {e}"));
+                assert_eq!(save_vm.logical_state_hash(), expected, "Save case {label}");
+            }
+            None => {
+                let rep_err = rep_res
+                    .err()
+                    .unwrap_or_else(|| panic!("Replay case {label} must fail"));
+                assert!(
+                    rep_err.contains("manifest"),
+                    "Replay case {label} unexpected error: {rep_err}"
+                );
+                let save_err = save_res
+                    .err()
+                    .unwrap_or_else(|| panic!("Save case {label} must fail"));
+                assert!(
+                    save_err.contains("manifest"),
+                    "Save case {label} unexpected error: {save_err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn envelope_decoders_reject_corrupt_and_fuzzed_inputs_without_panicking() {
+    use ruffle_det_vm::format::{parse_assets_bin, parse_checkpoints_bin};
+
+    let bytes = synthetic_minimal_swf();
+    let cfg = DeterministicConfig::new(999, 1_710_000_000_000).with_fixed_fps(Some(60.0));
+    let mut vm = DeterministicVm::new(
+        &bytes,
+        "file:///fuzz.swf",
+        cfg,
+        vec![("save".to_string(), vec![1, 2, 3, 4])],
+        DEFAULT_WASM_BUILD_ID.into(),
+        "test".into(),
+    )
+    .unwrap();
+    for f in 0..8u32 {
+        vm.step_frame(
+            &[ReplayInputEvent::MouseMove {
+                frame: f,
+                x: f as f32 * 5.0,
+                y: 12.0,
+            }],
+            false,
+        );
+    }
+
+    let valid_replay = vm.export_replay_envelope(vec![]).encode().unwrap();
+    let valid_save = vm
+        .export_save_state_envelope(None, 0, None)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let baseline = vec![0u8; 65536];
+    let mut current = vec![0u8; 65536 + 4096];
+    current[65536] = 0xAB;
+    let (valid_delta, _) = PageDeltaCodec::encode_raw(&baseline, &current);
+
+    let mut rng_state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_u64 = || -> u64 {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    // Crafted oversized count / varuint / length payloads must cleanly return Err (never OOM/panic)
+    let hostile_payloads: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0xFF; 128],
+        // PageDeltaCodec hostile target_len + huge dirty_count
+        [0x00u8, 0x00, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0x7F].to_vec(),
+        // PageDeltaCodec valid dirty_count=1 with huge page_len
+        [0x00u8, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x7F].to_vec(),
+        // Hostile assets / checkpoints count = u32::MAX
+        [0xFFu8, 0xFF, 0xFF, 0xFF, 0x01, 0x02].to_vec(),
+    ];
+    for payload in &hostile_payloads {
+        let _ = ReplayEnvelope::decode(payload);
+        let _ = SaveStateEnvelope::decode(payload);
+        assert!(PageDeltaCodec::decode_raw(&baseline, payload).is_err());
+        let _ = parse_assets_bin(payload);
+        let _ = parse_checkpoints_bin(payload);
+    }
+
+    // 200 deterministic fuzz iterations across truncation & bit-flip mutations
+    for _ in 0..200 {
+        for (kind, seed_buf) in [(0u8, &valid_replay), (1u8, &valid_save), (2u8, &valid_delta)] {
+            let mut mutated = seed_buf.clone();
+            let mode = next_u64() % 3;
+            if mode == 0 && !mutated.is_empty() {
+                // Random truncation
+                let new_len = (next_u64() as usize) % mutated.len();
+                mutated.truncate(new_len);
+            } else if !mutated.is_empty() {
+                // 1..=4 random byte mutations (including 0xFF varuint continuation bursts)
+                let flips = 1 + ((next_u64() as usize) % 4);
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % mutated.len();
+                    mutated[idx] = if mode == 1 {
+                        0xFF
+                    } else {
+                        mutated[idx] ^ ((next_u64() & 0xFF) as u8 | 1)
+                    };
+                }
+            }
+            match kind {
+                0 => {
+                    if let Ok(env) = ReplayEnvelope::decode(&mutated) {
+                        let _ = env.encode();
+                    }
+                }
+                1 => {
+                    if let Ok(env) = SaveStateEnvelope::decode(&mutated) {
+                        let _ = env.encode();
+                    }
+                }
+                _ => {
+                    let _ = PageDeltaCodec::decode_raw(&baseline, &mutated);
+                }
+            }
+            let _ = parse_assets_bin(&mutated);
+            let _ = parse_checkpoints_bin(&mutated);
+        }
+    }
 }

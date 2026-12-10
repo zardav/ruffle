@@ -750,6 +750,7 @@ export class CanvasAudioBridge {
         this.#shapes.clear();
         this.#bitmaps.clear();
         this.#lastPacket = null;
+        this.#nextAudioTime = 0;
     }
 
     snapshotResources(): BridgeResourceSnapshot {
@@ -1318,6 +1319,9 @@ export class CanvasAudioBridge {
         src.buffer = buffer;
         src.connect(ctx.destination);
         const now = ctx.currentTime;
+        if (this.#nextAudioTime > now + 0.25) {
+            this.#nextAudioTime = now + 0.005;
+        }
         const startAt = Math.max(now + 0.005, this.#nextAudioTime);
         src.start(startAt);
         this.#nextAudioTime = startAt + frames / 44100;

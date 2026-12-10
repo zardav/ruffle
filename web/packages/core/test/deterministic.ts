@@ -1822,5 +1822,793 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         );
         host.destroy();
     });
-});
 
+    it("destroy() mid-loadSwf() does not corrupt detVmJsModulePool for another controller and blocks startLiveLoop()", async function () {
+        this.timeout(60_000);
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath) || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        clearDetVmModuleCache();
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const wasmBytes = new Uint8Array(fs.readFileSync(detVmWasmPath));
+        const moduleUrl = pathToFileURL(detVmJsPath).href;
+
+        // Warm the pool with one controller that loads and destroys cleanly
+        const seedCtrl = new DeterministicController();
+        seedCtrl.configureDeterminism({
+            seed: 100n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            detVmModuleUrl: moduleUrl,
+            detVmWasmSource: wasmBytes,
+        });
+        await seedCtrl.loadSwf(swfBytes, "file:///pool_seed.swf");
+        seedCtrl.destroy();
+
+        // Start Controller A (pops the pooled module), then destroy A synchronously before loadSwf resolves
+        const ctrlA = new DeterministicController();
+        ctrlA.configureDeterminism({
+            seed: 101n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            detVmModuleUrl: moduleUrl,
+            detVmWasmSource: wasmBytes,
+        });
+        const loadA = ctrlA.loadSwf(swfBytes, "file:///pool_a.swf");
+        ctrlA.destroy();
+
+        // Immediately start Controller B while A's async teardown is still settling
+        const ctrlB = new DeterministicController();
+        ctrlB.configureDeterminism({
+            seed: 102n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            detVmModuleUrl: moduleUrl,
+            detVmWasmSource: wasmBytes,
+        });
+        const loadB = ctrlB.loadSwf(swfBytes, "file:///pool_b.swf");
+
+        await assert.rejects(() => loadA, /destroyed/i);
+        await loadB;
+
+        // Controller B must be completely healthy and step deterministically
+        ctrlB.stepFrame([], { render: true });
+        assert.strictEqual(ctrlB.frameIndex, 1);
+        assert.ok(ctrlB.getStateHash().length === 16);
+
+        // P3: startLiveLoop() on a destroyed controller must NOT schedule rAF
+        const origRaf = globalThis.requestAnimationFrame;
+        let rafScheduled = 0;
+        globalThis.requestAnimationFrame = ((_cb: (now: number) => void) => {
+            rafScheduled++;
+            return rafScheduled;
+        }) as typeof globalThis.requestAnimationFrame;
+        try {
+            ctrlA.startLiveLoop();
+            assert.strictEqual(rafScheduled, 0, "Destroyed controller must not schedule rAF");
+        } finally {
+            globalThis.requestAnimationFrame = origRaf;
+        }
+
+        ctrlB.destroy();
+    });
+
+    it("does not trigger false-positive reboots on 4 KB targetLen vs 64 KB WASM memory in loadStateDelta() and seekReplay()", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        let bootCount = 0;
+        let lastMemory: WebAssembly.Memory | null = null;
+        const countingLoader = async () => {
+            bootCount++;
+            const b = await baseLoader();
+            lastMemory = b.memory;
+            return b;
+        };
+
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 2025n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: countingLoader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///align.swf");
+        assert.strictEqual(bootCount, 1);
+        for (let f = 0; f < 5; f++) {
+            ctrl.stepFrame([], { render: f === 4 });
+        }
+
+        // Grow WASM linear memory by 1 page (64 KB) and dirty only the first byte of the new
+        // 64 KB page so `encodePageDeltaRaw()` produces `targetLen = oldLen + 4096` (not 64 KB-aligned).
+        const mem = lastMemory!;
+        const oldLen = mem.buffer.byteLength;
+        mem.grow(1);
+        new Uint8Array(mem.buffer)[oldLen] = 0x42;
+
+        ctrl.captureReplayCheckpoint();
+        const replayWithCp = await ctrl.exportReplay();
+        const saveBlob = await ctrl.saveStateDelta();
+        const expectedHash = ctrl.getStateHash();
+        assert.strictEqual(bootCount, 1, "saveStateDelta() must not reboot");
+
+        // Fast-path loadStateDelta() must NOT trigger a shrinking-memory or post-hydrate reboot
+        const bootsBeforeLoad = bootCount;
+        const loadRes = await ctrl.loadStateDelta(saveBlob);
+        assert.strictEqual(loadRes.mode, "fast-delta");
+        assert.strictEqual(ctrl.getStateHash(), expectedHash);
+        assert.strictEqual(
+            bootCount,
+            bootsBeforeLoad,
+            "4 KB-aligned targetLen inside same 64 KB WASM page must not trigger false-positive reboots",
+        );
+
+        // Same check on checkpoint-accelerated seekReplay()
+        await ctrl.loadReplay(replayWithCp);
+        await ctrl.seekReplay(5);
+        const bootsBeforeSeek = bootCount;
+        await ctrl.seekReplay(5);
+        assert.strictEqual(ctrl.getReplayState().lastSeekUsedCheckpoint, true);
+        assert.strictEqual(
+            bootCount,
+            bootsBeforeSeek,
+            "Checkpoint seekReplay() with 4 KB-aligned targetLen must not trigger spurious reboots",
+        );
+
+        ctrl.destroy();
+    });
+
+    it("preserves #bridgeResourcesT0 across mid-session shrinking-memory reboots", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        let lastMemory: WebAssembly.Memory | null = null;
+        const trackingLoader = async () => {
+            const b = await baseLoader();
+            lastMemory = b.memory;
+            return b;
+        };
+
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 3030n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: trackingLoader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///t0_bridge.swf");
+        assert.deepStrictEqual(ctrl.canvasBridge.resourceCounts, { shapes: 0, bitmaps: 0 });
+
+        ctrl.enableRollbackBuffer(5, 10);
+        for (let f = 0; f < 6; f++) {
+            ctrl.stepFrame([], { render: true });
+        }
+        // Populate bridge resources at frame 6, then grow WASM memory to force a shrinking-memory reboot
+        // when rolling back to frame 0 (T0 fallback)
+        const grownBefore = lastMemory!.buffer.byteLength;
+        lastMemory!.grow(2);
+        assert.ok(lastMemory!.buffer.byteLength > grownBefore);
+
+        // First rollback to frame 0 reboots via #captureMemoryBaseline() (must NOT save frame-6 bridge into #bridgeResourcesT0)
+        await ctrl.rollbackAndResimulate(0, {});
+        // Second rollback to frame 0 with no ring slots uses #bridgeResourcesT0 directly:
+        // spy on restoreResources() to prove #bridgeResourcesT0 stayed clean ({ shapes: 0, bitmaps: 0 }).
+        ctrl.stepFrame([], { render: true });
+        lastMemory!.grow(2);
+        const restoredSnapshots: Array<{ shapes: number; bitmaps: number }> = [];
+        const origRestore = ctrl.canvasBridge.restoreResources.bind(ctrl.canvasBridge);
+        ctrl.canvasBridge.restoreResources = (snap) => {
+            restoredSnapshots.push({
+                shapes: snap.shapes.size,
+                bitmaps: snap.bitmaps.size,
+            });
+            origRestore(snap);
+        };
+        await ctrl.rollbackAndResimulate(0, {});
+        assert.strictEqual(ctrl.frameIndex, 7);
+        assert.ok(
+            restoredSnapshots.length >= 1,
+            "Rollback to frame 0 must restore #bridgeResourcesT0",
+        );
+        assert.deepStrictEqual(
+            restoredSnapshots[0],
+            { shapes: 0, bitmaps: 0 },
+            "#bridgeResourcesT0 must not be polluted by mid-session shrinking-memory reboots",
+        );
+        ctrl.destroy();
+    });
+
+    it("loadReplay() preserves WASM RAM on SWF mismatch, enforces two-way asset manifests, and avoids premature state mutation", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfA = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        const swfB = path.join(repoRoot, "tests/tests/swfs/avm1/mouse_events/test.swf");
+        if (!baseLoader || !fs.existsSync(swfA) || !fs.existsSync(swfB)) {
+            this.skip();
+            return;
+        }
+        const bytesA = new Uint8Array(fs.readFileSync(swfA));
+        const bytesB = new Uint8Array(fs.readFileSync(swfB));
+
+        // Record replay for SWF B (wrong SWF) and replay for SWF A with NO virtualAssets
+        const recB = new DeterministicController();
+        recB.configureDeterminism({
+            seed: 11n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        await recB.loadSwf(bytesB, "file:///b.swf");
+        recB.stepFrame([], { render: true });
+        const replayB = await recB.exportReplay();
+        recB.destroy();
+
+        const recANoAssets = new DeterministicController();
+        recANoAssets.configureDeterminism({
+            seed: 11n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        await recANoAssets.loadSwf(bytesA, "file:///a.swf");
+        recANoAssets.stepFrame([], { render: true });
+        const replayANoAssets = await recANoAssets.exportReplay();
+        recANoAssets.destroy();
+
+        // Host loaded with SWF A + virtualAssets
+        let failBoot = false;
+        const host = new DeterministicController();
+        host.configureDeterminism({
+            seed: 11n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            virtualAssets: { "level.xml": new Uint8Array([1, 2, 3]) },
+            wasmLoader: async () => {
+                if (failBoot) {
+                    failBoot = false;
+                    throw new Error("Simulated rebuild failure");
+                }
+                return baseLoader();
+            },
+        });
+        await host.loadSwf(bytesA, "file:///a.swf");
+        for (let f = 0; f < 5; f++) {
+            host.stepFrame([], { render: f === 4 });
+        }
+        const hashBefore = host.getStateHash();
+
+        // 1. Rejected SWF mismatch must NOT allocate in WASM RAM or change getStateHash()
+        await assert.rejects(() => host.loadReplay(replayB), /SWF SHA-256 mismatch/);
+        assert.strictEqual(
+            host.getStateHash(),
+            hashBefore,
+            "Rejected loadReplay() must not mutate WASM linear memory",
+        );
+
+        // 2. Reverse virtual asset manifest mismatch (host has assets, replay has none) must reject
+        await assert.rejects(
+            () => host.loadReplay(replayANoAssets),
+            /virtual asset manifest mismatch/i,
+        );
+        assert.strictEqual(host.getStateHash(), hashBefore);
+
+        // 3. Valid replay whose #rebuildToFrame() throws must NOT leave #loadedReplay set
+        const validReplayA = await host.exportReplay();
+        failBoot = true;
+        await assert.rejects(
+            () => host.loadReplay(validReplayA),
+            /Simulated rebuild failure/,
+        );
+        assert.strictEqual(
+            host.getReplayState().loaded,
+            false,
+            "#loadedReplay must not be committed when #rebuildToFrame() throws",
+        );
+        host.destroy();
+    });
+    it("general invariant: multi-controller detVmJsModulePool burst with staggered mid-load destroy() never corrupts survivors", async function () {
+        this.timeout(90_000);
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath) || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        clearDetVmModuleCache();
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const wasmBytes = new Uint8Array(fs.readFileSync(detVmWasmPath));
+        const moduleUrl = pathToFileURL(detVmJsPath).href;
+
+        // Reference hash from a single uncontested controller
+        const ref = new DeterministicController();
+        ref.configureDeterminism({
+            seed: 4242n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            detVmModuleUrl: moduleUrl,
+            detVmWasmSource: wasmBytes,
+        });
+        await ref.loadSwf(swfBytes, "file:///pool_ref.swf");
+        for (let f = 0; f < 8; f++) {
+            ref.stepFrame([], { render: f === 7 });
+        }
+        const refHash = ref.getStateHash();
+        ref.destroy(); // returns 1 warmed module to detVmJsModulePool
+
+        // Launch 3 waves of concurrent controllers; odd ones are destroyed at different
+        // suspension delays (sync, microtask, 1ms) while even ones must survive bit-identical.
+        for (let wave = 0; wave < 3; wave++) {
+            const controllers: DeterministicController[] = [];
+            const loads: Array<Promise<unknown>> = [];
+            for (let i = 0; i < 6; i++) {
+                const c = new DeterministicController();
+                c.configureDeterminism({
+                    seed: 4242n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 60,
+                    detVmModuleUrl: moduleUrl,
+                    detVmWasmSource: wasmBytes,
+                });
+                controllers.push(c);
+                loads.push(c.loadSwf(swfBytes, `file:///wave_${wave}_${i}.swf`));
+                if (i % 2 === 1) {
+                    if (wave === 0) {
+                        c.destroy();
+                    } else if (wave === 1) {
+                        queueMicrotask(() => c.destroy());
+                    } else {
+                        setTimeout(() => c.destroy(), 1);
+                    }
+                }
+            }
+
+            const settled = await Promise.allSettled(loads);
+            for (let i = 0; i < controllers.length; i++) {
+                const c = controllers[i]!;
+                if (i % 2 === 0) {
+                    assert.strictEqual(
+                        settled[i]!.status,
+                        "fulfilled",
+                        `Survivor wave=${wave} i=${i} failed: ${
+                            settled[i]!.status === "rejected"
+                                ? String((settled[i] as PromiseRejectedResult).reason)
+                                : ""
+                        }`,
+                    );
+                    for (let f = 0; f < 8; f++) {
+                        c.stepFrame([], { render: f === 7 });
+                    }
+                    assert.strictEqual(
+                        c.getStateHash(),
+                        refHash,
+                        `Survivor wave=${wave} i=${i} diverged after pool contention`,
+                    );
+                    c.destroy();
+                } else {
+                    c.destroy();
+                }
+            }
+        }
+    });
+
+    it("general invariant: non-64KB targetLen sweep across loadStateDelta, seekReplay, and rollbackAndResimulate", async function () {
+        this.timeout(90_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        let bootCount = 0;
+        let lastMemory: WebAssembly.Memory | null = null;
+        const countingLoader = async () => {
+            bootCount++;
+            const b = await baseLoader();
+            lastMemory = b.memory;
+            return b;
+        };
+
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 9001n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: countingLoader,
+        });
+        await ctrl.loadSwf(swfBytes, "file:///sweep.swf");
+        ctrl.enableRollbackBuffer(20, 1);
+        for (let f = 0; f < 4; f++) {
+            ctrl.stepFrame([], { render: f === 3 });
+        }
+
+        const baseLen = lastMemory!.buffer.byteLength;
+        // Sweep dirty offsets inside 1-page (+64 KB) and 2-page (+128 KB) grown memory
+        const cases: Array<{ pages: number; dirtyOffset: number }> = [
+            { pages: 1, dirtyOffset: 0 },
+            { pages: 1, dirtyOffset: 12_288 },
+            { pages: 1, dirtyOffset: 61_440 },
+            { pages: 2, dirtyOffset: 65_536 },
+            { pages: 2, dirtyOffset: 126_976 },
+        ];
+
+        for (const tc of cases) {
+            const neededBytes = baseLen + tc.pages * 65536;
+            const curBytes = lastMemory!.buffer.byteLength;
+            if (curBytes < neededBytes) {
+                lastMemory!.grow((neededBytes - curBytes) / 65536);
+            }
+            new Uint8Array(lastMemory!.buffer)[baseLen + tc.dirtyOffset] = 0x5a;
+
+            ctrl.stepFrame([], { render: false });
+            const frame = ctrl.frameIndex;
+            const expectedHash = ctrl.getStateHash();
+            const saveBlob = await ctrl.saveStateDelta();
+            ctrl.captureReplayCheckpoint();
+            const replayBlob = await ctrl.exportReplay();
+
+            // 1. Same aligned WASM memory size -> loadStateDelta() must do 0 reboots
+            const bootsBeforeLoad = bootCount;
+            const loadRes = await ctrl.loadStateDelta(saveBlob);
+            assert.strictEqual(loadRes.mode, "fast-delta");
+            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(
+                bootCount,
+                bootsBeforeLoad,
+                `loadStateDelta() false reboot for pages=${tc.pages} dirtyOffset=${tc.dirtyOffset}`,
+            );
+
+            // 2. Same aligned WASM memory size -> rollbackAndResimulate() to previous ring slot must do 0 reboots
+            const bootsBeforeRb = bootCount;
+            await ctrl.rollbackAndResimulate(frame, {});
+            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(
+                bootCount,
+                bootsBeforeRb,
+                `rollbackAndResimulate() false reboot for pages=${tc.pages} dirtyOffset=${tc.dirtyOffset}`,
+            );
+
+            // 3. Strictly larger memory (+1 extra WASM page) -> loadStateDelta() MUST reboot once and recover exact hash
+            lastMemory!.grow(1);
+            const bootsBeforeShrink = bootCount;
+            const shrinkRes = await ctrl.loadStateDelta(saveBlob);
+            assert.strictEqual(shrinkRes.mode, "fast-delta");
+            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(
+                bootCount,
+                bootsBeforeShrink + 1,
+                `Shrinking-memory loadStateDelta() must reboot exactly once for pages=${tc.pages}`,
+            );
+
+            // 4. Checkpoint seekReplay() at matching aligned memory size -> 0 reboots
+            await ctrl.loadReplay(replayBlob);
+            await ctrl.seekReplay(frame);
+            const bootsBeforeSeek = bootCount;
+            await ctrl.seekReplay(frame);
+            assert.strictEqual(ctrl.getReplayState().lastSeekUsedCheckpoint, true);
+            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(
+                bootCount,
+                bootsBeforeSeek,
+                `seekReplay() false reboot for pages=${tc.pages} dirtyOffset=${tc.dirtyOffset}`,
+            );
+            ctrl.takeOverReplay();
+        }
+        ctrl.destroy();
+    });
+
+    it("general invariant: failure atomicity — every rejected loadReplay() and loadStateDelta() preserves WASM RAM and controller state", async function () {
+        this.timeout(90_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfA = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        const swfB = path.join(repoRoot, "tests/tests/swfs/avm1/mouse_events/test.swf");
+        if (!baseLoader || !fs.existsSync(swfA) || !fs.existsSync(swfB)) {
+            this.skip();
+            return;
+        }
+        const bytesA = new Uint8Array(fs.readFileSync(swfA));
+        const bytesB = new Uint8Array(fs.readFileSync(swfB));
+
+        const recordArtifacts = async (
+            swf: Uint8Array,
+            url: string,
+            virtualAssets?: Record<string, Uint8Array>,
+        ) => {
+            const c = new DeterministicController();
+            c.configureDeterminism({
+                seed: 707n,
+                startEpochMs: 1_700_000_000_000,
+                fixedFps: 60,
+                ...(virtualAssets ? { virtualAssets } : {}),
+                wasmLoader: baseLoader,
+            });
+            await c.loadSwf(swf, url);
+            for (let f = 0; f < 4; f++) {
+                c.stepFrame([], { render: f === 3 });
+            }
+            const replay = await c.exportReplay();
+            const save = await c.saveStateDelta();
+            c.destroy();
+            return { replay, save };
+        };
+
+        const artB = await recordArtifacts(bytesB, "file:///b.swf");
+        const artANoAssets = await recordArtifacts(bytesA, "file:///a.swf");
+        const artAAssetsOther = await recordArtifacts(bytesA, "file:///a.swf", {
+            "cfg.json": new Uint8Array([9, 9, 9]),
+        });
+
+        let failBoot = false;
+        let hostMem: WebAssembly.Memory | null = null;
+        const host = new DeterministicController();
+        host.configureDeterminism({
+            seed: 707n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            virtualAssets: { "cfg.json": new Uint8Array([1, 2, 3]) },
+            wasmLoader: async () => {
+                if (failBoot) {
+                    failBoot = false;
+                    throw new Error("Injected boot error");
+                }
+                const b = await baseLoader();
+                hostMem = b.memory;
+                return b;
+            },
+        });
+        await host.loadSwf(bytesA, "file:///a.swf");
+        for (let f = 0; f < 5; f++) {
+            host.stepFrame([], { render: f === 4 });
+        }
+        const validSelfReplay = await host.exportReplay();
+        const validSelfSave = await host.saveStateDelta();
+
+        // Corrupt bytes and tampered RFSS payload
+        const garbage = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0xff]);
+        const tamperedSave = new Uint8Array(validSelfSave);
+        tamperedSave[tamperedSave.length - 1] = tamperedSave[tamperedSave.length - 1]! ^ 0xff;
+
+        const assertAtomicReject = async (label: string, fn: () => Promise<unknown>) => {
+            const hashBefore = host.getStateHash();
+            const frameBefore = host.frameIndex;
+            const memLenBefore = hostMem!.buffer.byteLength;
+            const replayStateBefore = { ...host.getReplayState() };
+
+            await assert.rejects(fn, `${label} should reject`);
+
+            assert.strictEqual(
+                host.getStateHash(),
+                hashBefore,
+                `${label}: WASM state hash mutated on rejection`,
+            );
+            assert.strictEqual(
+                hostMem!.buffer.byteLength,
+                memLenBefore,
+                `${label}: WASM memory size changed on rejection`,
+            );
+            assert.strictEqual(
+                host.frameIndex,
+                frameBefore,
+                `${label}: frameIndex mutated on rejection`,
+            );
+            assert.deepStrictEqual(
+                host.getReplayState(),
+                replayStateBefore,
+                `${label}: replayState mutated on rejection`,
+            );
+        };
+
+        await assertAtomicReject("loadReplay wrong SWF", () => host.loadReplay(artB.replay));
+        await assertAtomicReject("loadReplay missing manifest", () =>
+            host.loadReplay(artANoAssets.replay),
+        );
+        await assertAtomicReject("loadReplay wrong manifest", () =>
+            host.loadReplay(artAAssetsOther.replay),
+        );
+        await assertAtomicReject("loadReplay garbage bytes", () => host.loadReplay(garbage));
+        await assertAtomicReject("loadReplay mid-reboot failure", () => {
+            failBoot = true;
+            return host.loadReplay(validSelfReplay);
+        });
+
+        await assertAtomicReject("loadStateDelta wrong SWF", () => host.loadStateDelta(artB.save));
+        await assertAtomicReject("loadStateDelta missing manifest", () =>
+            host.loadStateDelta(artANoAssets.save),
+        );
+        await assertAtomicReject("loadStateDelta wrong manifest", () =>
+            host.loadStateDelta(artAAssetsOther.save),
+        );
+        await assertAtomicReject("loadStateDelta garbage bytes", () =>
+            host.loadStateDelta(garbage),
+        );
+        await assertAtomicReject("loadStateDelta tampered bytes", () =>
+            host.loadStateDelta(tamperedSave),
+        );
+
+        // Live controller must remain completely healthy after all rejections
+        host.stepFrame([], { render: true });
+        assert.strictEqual(host.frameIndex, 6);
+        const postSave = await host.saveStateDelta();
+        assert.ok(postSave.byteLength > 0);
+        host.destroy();
+    });
+
+    it("general invariant: CanvasAudioBridge audio drift clamp at 1x/2x/4x, clearResources() reset, rePresentLastPacket(), and pointer button mapping", () => {
+        // Helper to build a minimal valid RFD2 frame packet with stereo PCM frames
+        const buildPcmPacket = (stereoFrames: number): Uint8Array => {
+            const pcmCount = stereoFrames * 2;
+            const buf = new ArrayBuffer(60 + pcmCount * 4);
+            const u8 = new Uint8Array(buf);
+            const dv = new DataView(buf);
+            u8[0] = 0x52; // R
+            u8[1] = 0x46; // F
+            u8[2] = 0x44; // D
+            u8[3] = 0x32; // 2
+            dv.setUint32(4, 100, true); // width
+            dv.setUint32(8, 100, true); // height
+            dv.setUint32(12, 0xffffffff, true); // clear RGBA
+            dv.setUint32(16, 1, true); // frameIndex
+            dv.setBigUint64(20, 0n, true); // renderDigest
+            dv.setBigUint64(28, 0n, true); // audioDigest
+            // freedShapeCount, freedBitmapCount, dirtyShapeCount, dirtyBitmapCount, cmdBytesLen = 0 (bytes 36..56)
+            dv.setUint32(56, pcmCount, true);
+            for (let i = 0; i < pcmCount; i++) {
+                dv.setFloat32(60 + i * 4, 0.25, true);
+            }
+            return u8;
+        };
+
+        let mockNow = 1.0;
+        const scheduledStarts: number[] = [];
+        const origAudioContext = (globalThis as Record<string, unknown>)["AudioContext"];
+
+        class MockAudioContext {
+            state = "running";
+            destination = {};
+            get currentTime(): number {
+                return mockNow;
+            }
+            createBuffer(_channels: number, length: number, _sampleRate: number) {
+                const channels = [new Float32Array(length), new Float32Array(length)];
+                return {
+                    getChannelData: (idx: number) => channels[idx]!,
+                };
+            }
+            createBufferSource() {
+                return {
+                    buffer: null as unknown,
+                    connect: () => {},
+                    start: (when: number) => {
+                        scheduledStarts.push(when);
+                    },
+                };
+            }
+            resume(): Promise<void> {
+                return Promise.resolve();
+            }
+            close(): Promise<void> {
+                return Promise.resolve();
+            }
+        }
+
+        const listeners = new Map<string, Array<(e: unknown) => void>>();
+        const fakeCanvas = {
+            width: 100,
+            height: 100,
+            getContext: () => null,
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+            addEventListener: (type: string, fn: (e: unknown) => void) => {
+                const list = listeners.get(type) ?? [];
+                list.push(fn);
+                listeners.set(type, list);
+            },
+            removeEventListener: (type: string, fn: (e: unknown) => void) => {
+                const list = listeners.get(type);
+                if (!list) return;
+                const idx = list.indexOf(fn);
+                if (idx >= 0) list.splice(idx, 1);
+            },
+        };
+
+        (globalThis as Record<string, unknown>)["AudioContext"] = MockAudioContext;
+        try {
+            const bridge = new CanvasAudioBridge();
+            const capturedInputs: ReplayInputEvent[] = [];
+            bridge.attachCanvas(
+                fakeCanvas as unknown as HTMLCanvasElement,
+                (ev) => capturedInputs.push(ev),
+            );
+
+            // 1. Verify pointer button mapping (0=Left, 1=Middle, 2=Right, others=255) and unlock audio
+            const pointerDown = listeners.get("pointerdown")?.[0];
+            const pointerUp = listeners.get("pointerup")?.[0];
+            assert.ok(pointerDown && pointerUp, "Pointer listeners must be registered");
+            for (const [domBtn, expectedBtn] of [
+                [0, 0],
+                [1, 1],
+                [2, 2],
+                [3, 255],
+                [4, 255],
+            ] as const) {
+                capturedInputs.length = 0;
+                pointerDown!({ clientX: 50, clientY: 50, button: domBtn });
+                pointerUp!({ clientX: 50, clientY: 50, button: domBtn });
+                assert.strictEqual(capturedInputs.length, 2);
+                assert.strictEqual(
+                    (capturedInputs[0] as { button: number }).button,
+                    expectedBtn,
+                    `pointerdown DOM button ${domBtn} mapped incorrectly`,
+                );
+                assert.strictEqual(
+                    (capturedInputs[1] as { button: number }).button,
+                    expectedBtn,
+                    `pointerup DOM button ${domBtn} mapped incorrectly`,
+                );
+            }
+
+            // 2. Feed 60 frames of 1/60s stereo PCM (735 samples) at 1x, 2x, and 4x speeds:
+            // EVERY scheduled timestamp must remain bounded within [now + 0.005, now + 0.25].
+            const pkt = buildPcmPacket(735);
+            for (const speed of [1, 2, 4]) {
+                const dt = 1 / (60 * speed);
+                for (let f = 0; f < 60; f++) {
+                    const beforeLen = scheduledStarts.length;
+                    bridge.presentPacket(pkt, { drawCanvas: true, playAudio: true });
+                    assert.strictEqual(scheduledStarts.length, beforeLen + 1);
+                    const scheduled = scheduledStarts[scheduledStarts.length - 1]!;
+                    assert.ok(
+                        scheduled >= mockNow + 0.005 - 1e-6,
+                        `speed=${speed}x frame=${f}: scheduled ${scheduled} in the past (now=${mockNow})`,
+                    );
+                    assert.ok(
+                        scheduled <= mockNow + 0.25 + 1e-6,
+                        `speed=${speed}x frame=${f}: unbounded audio drift scheduled=${scheduled} vs now=${mockNow}`,
+                    );
+                    mockNow += dt;
+                }
+            }
+
+            // 3. clearResources() must reset #nextAudioTime so next audio starts immediately at now + 0.005
+            bridge.clearResources();
+            const countBeforeReset = scheduledStarts.length;
+            bridge.presentPacket(pkt, { drawCanvas: true, playAudio: true });
+            assert.strictEqual(scheduledStarts.length, countBeforeReset + 1);
+            assert.ok(
+                Math.abs(scheduledStarts[scheduledStarts.length - 1]! - (mockNow + 0.005)) < 1e-6,
+                "clearResources() must reset #nextAudioTime to avoid stale future scheduling",
+            );
+
+            // 4. rePresentLastPacket() must NOT schedule any audio
+            const countBeforeRePresent = scheduledStarts.length;
+            bridge.rePresentLastPacket();
+            assert.strictEqual(
+                scheduledStarts.length,
+                countBeforeRePresent,
+                "rePresentLastPacket() must suppress audio playback",
+            );
+
+            bridge.destroy();
+        } finally {
+            if (origAudioContext === undefined) {
+                delete (globalThis as Record<string, unknown>)["AudioContext"];
+            } else {
+                (globalThis as Record<string, unknown>)["AudioContext"] = origAudioContext;
+            }
+        }
+    });
+
+});

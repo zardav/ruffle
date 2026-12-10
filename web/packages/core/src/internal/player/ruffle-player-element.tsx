@@ -122,8 +122,10 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     async reload(): Promise<void> {
-        if (this.#detController && this.#lastDetLoadOptions !== null) {
-            await this.#loadDeterministic(this.#lastDetLoadOptions);
+        if (this.#detController) {
+            if (this.#lastDetLoadOptions !== null) {
+                await this.#loadDeterministic(this.#lastDetLoadOptions);
+            }
             return;
         }
         await this.#inner.reload();

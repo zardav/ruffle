@@ -805,6 +805,95 @@ try {
         }
     }
 
+    // 3b. Deterministic <ruffle-player> DOM lifecycle invariants in every browser engine:
+    // - reload() before first load() is a safe no-op (never falls through to non-det backend)
+    // - overlapping load() calls never destroy the active controller
+    // - post-load reload() resets cleanly to frame 0 with identical hash
+    // - mid-load DOM disconnect does not poison a subsequent <ruffle-player>
+    console.log(`\n=== Deterministic <ruffle-player> Lifecycle Invariants ===`);
+    for (const engine of BROWSERS) {
+        const lc = await runInBrowser(engine, "/", async (page) => {
+            return await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.id = "stage";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 123456n,
+                    startEpochMs: 1700000000000,
+                    fixedFps: 60,
+                });
+
+                // 1. reload() before first load() must be a safe no-op
+                await p.reload();
+
+                // 2. Overlapping load() calls must settle cleanly without destroying active controller
+                const swf1 = "/swfs/avm1/mouse_events/test.swf";
+                const swf2 = "/swfs/avm2/dictionary_foreach/test.swf";
+                const l1 = p.load({ url: swf1 });
+                const l2 = p.load({ url: swf2 });
+                await Promise.all([l1, l2]);
+
+                for (let f = 0; f < 10; f++) {
+                    p.stepFrame([], { render: f === 9 });
+                }
+                const hashRun1 = p.getStateHash();
+                const frameRun1 = p.getFrameIndex();
+
+                // 3. Post-load reload() resets to frame 0 and reproduces identical hash at frame 10
+                await p.reload();
+                const frameAfterReload = p.getFrameIndex();
+                for (let f = 0; f < 10; f++) {
+                    p.stepFrame([], { render: f === 9 });
+                }
+                const hashRun2 = p.getStateHash();
+
+                // 4. Mid-load DOM disconnect must not corrupt a subsequent <ruffle-player>
+                const pAbort = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(pAbort);
+                pAbort.configureDeterminism({
+                    seed: 999n,
+                    startEpochMs: 1700000000000,
+                    fixedFps: 60,
+                });
+                const abortLoad = pAbort.load({ url: swf2 }).catch(() => {});
+                pAbort.remove();
+
+                const pNext = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(pNext);
+                pNext.configureDeterminism({
+                    seed: 123456n,
+                    startEpochMs: 1700000000000,
+                    fixedFps: 60,
+                });
+                await pNext.load({ url: swf2 });
+                await abortLoad;
+                for (let f = 0; f < 10; f++) {
+                    pNext.stepFrame([], { render: f === 9 });
+                }
+                const hashNext = pNext.getStateHash();
+                pNext.remove();
+                p.remove();
+
+                return {
+                    frameRun1,
+                    frameAfterReload,
+                    hashRun1,
+                    hashRun2,
+                    hashNext,
+                };
+            });
+        });
+        assert.strictEqual(lc.frameRun1, 10, `[${engine}] overlapping load frameRun1`);
+        assert.strictEqual(lc.frameAfterReload, 0, `[${engine}] reload did not reset to frame 0`);
+        assert.strictEqual(lc.hashRun2, lc.hashRun1, `[${engine}] reload diverged`);
+        assert.strictEqual(lc.hashNext, lc.hashRun1, `[${engine}] post-abort player diverged`);
+        console.log(
+            `  [${engine}] <ruffle-player> lifecycle invariants OK (reload-before-load, overlapping load, reload, mid-load disconnect; hash=${lc.hashRun1})`,
+        );
+    }
+
     // 4. Normal non-deterministic <ruffle-player> sanity check in every browser engine
     console.log(`\n=== Normal Non-Deterministic <ruffle-player> Check ===`);
     for (const engine of BROWSERS) {

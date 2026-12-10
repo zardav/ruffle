@@ -541,14 +541,21 @@ impl DeterministicVm {
         }
 
         let actual_manifest = crate::backends::compute_asset_manifest_sha256(&virtual_assets);
-        if let Some(expected_manifest) = envelope.asset_manifest_sha256()
-            && expected_manifest != actual_manifest
-        {
-            return Err(format!(
-                "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
-                format_hex_bytes(&expected_manifest),
-                format_hex_bytes(&actual_manifest)
-            ));
+        match envelope.asset_manifest_sha256() {
+            Some(expected_manifest) if expected_manifest != actual_manifest => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
+                    format_hex_bytes(&expected_manifest),
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            None if !virtual_assets.is_empty() => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: replay has no virtual assets, host provided {}",
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            _ => {}
         }
 
         let cfg = DeterministicConfig::new(envelope.seed, envelope.start_epoch_ms)
@@ -619,14 +626,21 @@ impl DeterministicVm {
             ));
         }
         let actual_manifest = crate::backends::compute_asset_manifest_sha256(&virtual_assets);
-        if let Some(expected_manifest) = save.asset_manifest_sha256()
-            && expected_manifest != actual_manifest
-        {
-            return Err(format!(
-                "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
-                format_hex_bytes(&expected_manifest),
-                format_hex_bytes(&actual_manifest)
-            ));
+        match save.asset_manifest_sha256() {
+            Some(expected_manifest) if expected_manifest != actual_manifest => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
+                    format_hex_bytes(&expected_manifest),
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            None if !virtual_assets.is_empty() => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: save state has no virtual assets, host provided {}",
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            _ => {}
         }
         if save.canonical_recipe.is_empty() {
             return Err("Save state does not contain a Layer 1 canonical recipe for cross-version recovery".into());
