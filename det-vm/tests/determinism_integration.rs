@@ -895,9 +895,9 @@ fn virtual_asset_manifest_truth_table_for_replay_and_save_state() {
     let hash_a = vm_a.logical_state_hash();
 
     let replay_none =
-        ReplayEnvelope::decode(&vm_none.export_replay_envelope(vec![]).encode().unwrap()).unwrap();
+        ReplayEnvelope::decode(&vm_none.export_replay_envelope().encode().unwrap()).unwrap();
     let replay_a =
-        ReplayEnvelope::decode(&vm_a.export_replay_envelope(vec![]).encode().unwrap()).unwrap();
+        ReplayEnvelope::decode(&vm_a.export_replay_envelope().encode().unwrap()).unwrap();
     let save_none = SaveStateEnvelope::decode(
         &vm_none
             .export_save_state_envelope(None, 0, None)
@@ -935,7 +935,7 @@ fn virtual_asset_manifest_truth_table_for_replay_and_save_state() {
             DEFAULT_WASM_BUILD_ID.into(),
             "test".into(),
         );
-        let save_res = DeterministicVm::rebuild_from_save_state_with_assets(
+        let save_res = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
             &bytes,
             "https://game.local/main.swf",
             save,
@@ -991,15 +991,14 @@ fn envelope_decoders_reject_corrupt_and_fuzzed_inputs_without_panicking() {
     for f in 0..8u32 {
         vm.step_frame(
             &[ReplayInputEvent::MouseMove {
-                frame: f,
-                x: f as f32 * 5.0,
+                x: f as f64 * 5.0,
                 y: 12.0,
             }],
             false,
         );
     }
 
-    let valid_replay = vm.export_replay_envelope(vec![]).encode().unwrap();
+    let valid_replay = vm.export_replay_envelope().encode().unwrap();
     let valid_save = vm
         .export_save_state_envelope(None, 0, None)
         .unwrap()
