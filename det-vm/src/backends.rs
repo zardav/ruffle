@@ -755,7 +755,7 @@ impl ProxyRenderHandle {
             let pg = ((u16::from(st.last_clear.g) * a + 127) / 255) as u8;
             let pb = ((u16::from(st.last_clear.b) * a + 127) / 255) as u8;
             let px = [pr, pg, pb, st.last_clear.a];
-            for chunk in rgba.chunks_exact_mut(4) {
+            for chunk in rgba.as_chunks_mut::<4>().0 {
                 chunk.copy_from_slice(&px);
             }
         }
@@ -772,7 +772,7 @@ impl ProxyRenderHandle {
             );
         }
         // Convert premultiplied RGBA from SoftCanvas back to straight RGBA for ImageData/PNG callers.
-        for chunk in rgba.chunks_exact_mut(4) {
+        for chunk in rgba.as_chunks_mut::<4>().0 {
             let a = chunk[3];
             if a > 0 && a < 255 {
                 let af = f32::from(a);
@@ -2170,7 +2170,7 @@ impl RenderBackend for ProxyRenderBackend {
                     let pg = ((u16::from(entry.clear.g) * a + 127) / 255) as u8;
                     let pb = ((u16::from(entry.clear.b) * a + 127) / 255) as u8;
                     let px = [pr, pg, pb, entry.clear.a];
-                    for chunk in dst_rgba.chunks_exact_mut(4) {
+                    for chunk in dst_rgba.as_chunks_mut::<4>().0 {
                         chunk.copy_from_slice(&px);
                     }
                 }
@@ -3207,7 +3207,7 @@ mod tests {
     #[test]
     fn soft_canvas_alpha_and_erase_zero_source_alpha_semantics() {
         let mut dst = vec![0u8; 4 * 4 * 4];
-        for px in dst.chunks_exact_mut(4) {
+        for px in dst.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[200, 100, 50, 255]);
         }
         let bounds = PixelRegion::for_whole_size(4, 4);

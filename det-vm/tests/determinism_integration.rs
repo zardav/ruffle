@@ -1122,8 +1122,8 @@ fn canonical_url_options_tlvs_render_rgba_and_trace_capture() {
     assert_eq!(vm_a.parameters(), params.as_slice());
 
     let meta_json = vm_a.movie_metadata_json().expect("metadata json");
-    assert!(meta_json.contains(""width""));
-    assert!(meta_json.contains(""swfVersion""));
+    assert!(meta_json.contains("\"width\""));
+    assert!(meta_json.contains("\"swfVersion\""));
 
     // Opt-in trace capture: disabled by default, captures when enabled
     vm_a.set_capture_traces(true);
