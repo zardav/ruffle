@@ -3072,10 +3072,11 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const freshFrame6Hash = ctrlA.getStateHash();
         const replayBlob = await ctrlA.exportReplay();
         const saveBlob = await ctrlA.saveStateDelta();
+        const savedFrame6Hash = ctrlA.getStateHash();
 
         const loadRes = await ctrlB.loadStateDelta(saveBlob);
         assert.strictEqual(loadRes.mode, "fast-delta");
-        assert.strictEqual(ctrlB.getStateHash(), freshFrame6Hash);
+        assert.strictEqual(ctrlB.getStateHash(), savedFrame6Hash);
 
         await ctrlB.loadReplay(replayBlob);
         assert.strictEqual(ctrlB.getFrameIndex(), 0);

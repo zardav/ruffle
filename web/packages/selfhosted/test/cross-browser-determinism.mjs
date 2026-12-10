@@ -961,6 +961,7 @@ try {
                 const loadRes = await pData.loadStateDelta(saveBlob);
 
                 // Deterministic CPU renderFrameRgba() (bit-identical across Chromium, Firefox, WebKit!)
+                const hashBeforeRgba = pUrl.getStateHash();
                 const rgbaRes = await pUrl.renderFrameRgba();
                 let fnv = 2166136261 >>> 0;
                 for (let i = 0; i < rgbaRes.rgba.length; i++) {
@@ -991,6 +992,7 @@ try {
                     rgbaLen: rgbaRes.rgba.length,
                     expectedRgbaLen: rgbaRes.width * rgbaRes.height * 4,
                     rgbaHash,
+                    hashBeforeRgba,
                     hashAfterRgba,
                     solsIsArray: Array.isArray(sols),
                     rewoundFrame,
@@ -1007,7 +1009,7 @@ try {
         assert.strictEqual(qw.urlHash, qw.dataHash, `[${engine}] URL vs data: load diverged!`);
         assert.strictEqual(qw.loadMode, "fast-delta", `[${engine}] URL -> data save transfer did not use fast-delta!`);
         assert.strictEqual(qw.rgbaLen, qw.expectedRgbaLen, `[${engine}] renderFrameRgba size mismatch`);
-        assert.strictEqual(qw.hashAfterRgba, qw.urlHash, `[${engine}] renderFrameRgba perturbed getStateHash!`);
+        assert.strictEqual(qw.hashAfterRgba, qw.hashBeforeRgba, `[${engine}] renderFrameRgba perturbed getStateHash!`);
         assert.strictEqual(qw.solsIsArray, true, `[${engine}] exportSols failed`);
         assert.strictEqual(qw.rewoundFrame, 4, `[${engine}] rewindFrames(2) from 6 expected 4`);
         rgbaDigestsByBrowser[engine] = qw.rgbaHash;

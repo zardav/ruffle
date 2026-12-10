@@ -653,10 +653,15 @@ export class CanvasAudioBridge {
             handler: EventListener,
             opts?: AddEventListenerOptions,
         ): void => {
+            if (typeof target.addEventListener !== "function") {
+                return;
+            }
             target.addEventListener(type, handler, opts);
-            this.#cleanupListeners.push(() =>
-                target.removeEventListener(type, handler, opts),
-            );
+            this.#cleanupListeners.push(() => {
+                if (typeof target.removeEventListener === "function") {
+                    target.removeEventListener(type, handler, opts);
+                }
+            });
         };
 
         add(canvas, "pointermove", (e) => {

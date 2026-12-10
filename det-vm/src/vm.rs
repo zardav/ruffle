@@ -514,17 +514,6 @@ impl DeterministicVm {
                 self.navigator_handle.asset_manifest_sha256().to_vec(),
             ));
         }
-        if self.config.timezone_offset_secs != 0 {
-            extensions.push((
-                TLV_TIMEZONE_OFFSET_SECS,
-                self.config.timezone_offset_secs.to_le_bytes().to_vec(),
-            ));
-        }
-        if !self.parameters.is_empty()
-            && let Ok(params_json) = serde_json::to_vec(&self.parameters)
-        {
-            extensions.push((TLV_PARAMETERS_JSON, params_json));
-        }
         if let Some(meta) = metadata_json
             && !meta.trim().is_empty()
         {
@@ -605,6 +594,17 @@ impl DeterministicVm {
                 TLV_ASSET_MANIFEST_SHA256,
                 self.navigator_handle.asset_manifest_sha256().to_vec(),
             ));
+        }
+        if self.config.timezone_offset_secs != 0 {
+            extensions.push((
+                TLV_TIMEZONE_OFFSET_SECS,
+                self.config.timezone_offset_secs.to_le_bytes().to_vec(),
+            ));
+        }
+        if !self.parameters.is_empty()
+            && let Ok(params_json) = serde_json::to_vec(&self.parameters)
+        {
+            extensions.push((TLV_PARAMETERS_JSON, params_json));
         }
         Ok(SaveStateEnvelope {
             format_version: SAVESTATE_FORMAT_VERSION,
