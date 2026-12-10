@@ -2254,7 +2254,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             }
             new Uint8Array(lastMemory!.buffer)[baseLen + tc.dirtyOffset] = 0x5a;
 
-            ctrl.stepFrame([], { render: false });
+            ctrl.stepFrame([], { render: true });
             const frame = ctrl.frameIndex;
             const expectedHash = ctrl.getStateHash();
             const saveBlob = await ctrl.saveStateDelta();
