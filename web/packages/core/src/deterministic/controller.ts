@@ -309,12 +309,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const result = this.#opQueue.then(run, run).finally(() => {
             this.#inFlightOps--;
             if (this.#destroyed && this.#inFlightOps === 0) {
-                if (this.#vm) {
-                    this.#vm.free();
-                    this.#vm = null;
-                }
-                this.#binding = null;
-                this.#releaseJsModuleSlot();
+                this.#cleanupDestroyedResources();
             }
         });
         this.#opQueue = result.then(
@@ -771,6 +766,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         }
 
         const pageDeltaGz = await gzipCompress(raw);
+        this.#assertNotDestroyed();
 
         const ruffleCommit = this.#config.ruffleCommit ?? "unknown";
         const canonicalRecipe = await encodeReplayEnvelope({
@@ -787,6 +783,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             assetManifestSha256Hex: this.#assetManifestSha256Hex,
             metadataJson: this.#serializeMetadataJson(),
         });
+        this.#assertNotDestroyed();
         return encodeSaveStateEnvelope({
             wasmBuildId: this.#wasmBuildId,
             ruffleCommit,
@@ -841,6 +838,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             const recipeHeader = canonicalRecipe
                 ? (await parseReplayEnvelope(canonicalRecipe)).header
                 : null;
+            this.#assertNotDestroyed();
 
             const saveSeed =
                 (BigInt(header.seed_hi >>> 0) << 32n) |
@@ -874,6 +872,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
             if (canFastRestore && this.#baselineT0 && pageDeltaGz) {
                 const deltaRaw = await gzipDecompress(pageDeltaGz);
+                this.#assertNotDestroyed();
                 if (deltaRaw.byteLength < 8) {
                     throw new Error("Corrupt save state page delta payload");
                 }
@@ -991,7 +990,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     // then re-apply the exact page delta (recovering even if `render_current_frame()`
                     // triggered `memory.grow()`) so WASM linear memory remains bit-for-bit identical
                     // to the saved snapshot.
-                    await this.#hydrateAndReapplyDelta(deltaRaw, targetLen, {
+                    await this.#hydrateAndReapplyDelta(deltaRaw, {
                         drawCanvas: true,
                         playAudio: false,
                     });
@@ -1029,6 +1028,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             }
             const { header: replayHeader } =
                 await parseReplayEnvelope(canonicalRecipe);
+            this.#assertNotDestroyed();
             try {
                 rebootedDuringRestore = true;
                 await this.#rebuildToFrame(replayHeader, header.frame_index);
@@ -1106,6 +1106,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             throw new Error("Deterministic mode not configured.");
         }
         const frameIndex = vm.frame_index();
+        const effectiveFps = vm.effective_fps();
         const packedInputs = await Promise.all(
             this.#recordedCheckpoints
                 .filter((cp) => cp.frameIndex <= frameIndex)
@@ -1115,13 +1116,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     pageDeltaGz: await gzipCompress(cp.deltaRaw),
                 })),
         );
+        this.#assertNotDestroyed();
         return encodeReplayEnvelope({
             wasmBuildId: this.#wasmBuildId,
             ruffleCommit: this.#config.ruffleCommit ?? "unknown",
             swfSha256Hex: this.#swfSha256Hex,
             seed: this.#config.seed,
             startEpochMs: this.#config.startEpochMs,
-            fixedFps: vm.effective_fps(),
+            fixedFps: effectiveFps,
             totalFrames: frameIndex,
             initialSols: this.#initialSols,
             checkpoints: packedInputs,
@@ -1141,6 +1143,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             const { binding } = this.#requireReady();
             const { header, checkpointDeltasGz } =
                 await parseReplayEnvelope(blob);
+            this.#assertNotDestroyed();
             // Read cached `#swfSha256Hex` (zero WASM allocation) so rejected replays
             // never mutate WASM linear memory or perturb `getStateHash()`.
             const currentSha = this.#swfSha256Hex;
@@ -1218,7 +1221,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
         return {
             restore: async (forceReboot: boolean): Promise<void> => {
-                if (!prevBaselineT0 || !prevDelta) {
+                if (this.#destroyed || !prevBaselineT0 || !prevDelta) {
                     return;
                 }
                 this.#config = prevConfig;
@@ -1280,7 +1283,6 @@ export class DeterministicController implements DeterministicPlayerAPI {
      */
     async #hydrateAndReapplyDelta(
         deltaRaw: Uint8Array,
-        _targetLen: number,
         options?: {
             drawCanvas?: boolean | undefined;
             playAudio?: boolean | undefined;
@@ -1411,6 +1413,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         const deltaGz =
                             this.#loadedReplayCheckpointDeltas[bestIdx]!;
                         const deltaRaw = await gzipDecompress(deltaGz);
+                        this.#assertNotDestroyed();
                         if (deltaRaw.byteLength < 8) {
                             throw new Error(
                                 "Corrupt replay checkpoint page delta payload",
@@ -1461,14 +1464,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         // stays bit-for-bit identical to the checkpoint snapshot. Only draw to the
                         // visible canvas when `bestFrame === clamped` to avoid flashing the checkpoint
                         // frame before fast-forwarding `bestFrame..clamped`.
-                        await this.#hydrateAndReapplyDelta(
-                            deltaRaw,
-                            targetLen,
-                            {
-                                drawCanvas: bestFrame === clamped,
-                                playAudio: false,
-                            },
-                        );
+                        await this.#hydrateAndReapplyDelta(deltaRaw, {
+                            drawCanvas: bestFrame === clamped,
+                            playAudio: false,
+                        });
                         this.#rollbackRing = [];
                         this.#recordedCheckpoints =
                             this.#recordedCheckpoints.filter(
@@ -1486,7 +1485,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         }
                         this.#lastSeekUsedCheckpoint = true;
                         return;
-                    } catch {
+                    } catch (err) {
+                        if (this.#destroyed) {
+                            throw err;
+                        }
                         // Corrupt/truncated or hash-mismatched checkpoint -> transparent Layer 1 rebuild!
                     }
                 }
@@ -1873,22 +1875,33 @@ export class DeterministicController implements DeterministicPlayerAPI {
         return { vm: this.#vm, binding: this.#binding };
     }
 
-    destroy(): void {
-        this.#destroyed = true;
-        this.stopLiveLoop();
-        this.#bridge.destroy();
+    #assertNotDestroyed(): void {
+        if (this.#destroyed) {
+            throw new Error("DeterministicController has been destroyed.");
+        }
+    }
+
+    #cleanupDestroyedResources(): void {
         if (this.#vm) {
             this.#vm.free();
             this.#vm = null;
         }
-        // Only return `#jsModuleSlot` to `detVmJsModulePool` once no async op is
-        // in flight so another controller cannot race on an active `mod.default()`.
-        if (this.#inFlightOps === 0) {
-            this.#binding = null;
-            this.#releaseJsModuleSlot();
-        }
+        this.#binding = null;
+        this.#releaseJsModuleSlot();
         this.#baselineT0 = null;
         this.#rollbackRing = [];
         this.#recordedCheckpoints = [];
+    }
+
+    destroy(): void {
+        this.#destroyed = true;
+        this.stopLiveLoop();
+        this.#bridge.destroy();
+        // Defer freeing `#vm`, `#baselineT0`, and returning `#jsModuleSlot` to
+        // `detVmJsModulePool` until `#inFlightOps === 0` so suspended async ops
+        // never hit a wasm-bindgen use-after-free or race on a pooled module.
+        if (this.#inFlightOps === 0) {
+            this.#cleanupDestroyedResources();
+        }
     }
 }

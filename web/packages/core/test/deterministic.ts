@@ -2634,4 +2634,292 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         }
     });
 
+    it("destroy() while async ops are suspended on pure-JS awaits rejects cleanly without wasm-bindgen use-after-free", async function () {
+        this.timeout(90_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        // Produce a valid save state and replay with a checkpoint to exercise every async await boundary
+        const seedCtrl = new DeterministicController();
+        seedCtrl.configureDeterminism({
+            seed: 5050n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        await seedCtrl.loadSwf(swfBytes, "file:///mid_destroy.swf");
+        for (let f = 0; f < 6; f++) {
+            seedCtrl.stepFrame([], { render: f === 5 });
+        }
+        seedCtrl.captureReplayCheckpoint();
+        const saveBlob = await seedCtrl.saveStateDelta();
+        const replayBlob = await seedCtrl.exportReplay();
+        seedCtrl.destroy();
+
+        const makeLoadedController = async (onBoot?: () => void) => {
+            const c = new DeterministicController();
+            c.configureDeterminism({
+                seed: 5050n,
+                startEpochMs: 1_700_000_000_000,
+                fixedFps: 60,
+                wasmLoader: async () => {
+                    onBoot?.();
+                    return baseLoader();
+                },
+            });
+            await c.loadSwf(swfBytes, "file:///mid_destroy.swf");
+            for (let f = 0; f < 6; f++) {
+                c.stepFrame([], { render: f === 5 });
+            }
+            c.captureReplayCheckpoint();
+            return c;
+        };
+
+        // 1. destroy() mid-exportReplay() (suspended on gzipCompress) -> must reject with /destroyed/, NOT wasm-bindgen null pointer
+        {
+            const c = await makeLoadedController();
+            const p = c.exportReplay();
+            c.destroy();
+            await assert.rejects(() => p, /destroyed/i);
+        }
+
+        // 2. destroy() mid-saveStateDelta() (suspended on gzipCompress / encodeReplayEnvelope)
+        {
+            const c = await makeLoadedController();
+            const p = c.saveStateDelta();
+            c.destroy();
+            await assert.rejects(() => p, /destroyed/i);
+        }
+
+        // 3. destroy() mid-loadStateDelta() (suspended on parseReplayEnvelope / gzipDecompress)
+        {
+            let boots = 0;
+            const c = await makeLoadedController(() => boots++);
+            const bootsBefore = boots;
+            const p = c.loadStateDelta(saveBlob);
+            c.destroy();
+            await assert.rejects(() => p, /destroyed/i);
+            assert.strictEqual(
+                boots,
+                bootsBefore,
+                "Mid-loadStateDelta destroy() must not trigger a recovery reboot",
+            );
+        }
+
+        // 4. destroy() mid-loadReplay() (suspended on parseReplayEnvelope)
+        {
+            let boots = 0;
+            const c = await makeLoadedController(() => boots++);
+            const bootsBefore = boots;
+            const p = c.loadReplay(replayBlob);
+            c.destroy();
+            await assert.rejects(() => p, /destroyed/i);
+            assert.strictEqual(
+                boots,
+                bootsBefore,
+                "Mid-loadReplay destroy() must not reboot after destroy()",
+            );
+        }
+
+        // 5. destroy() mid-seekReplay() (suspended on checkpoint gzipDecompress)
+        {
+            let boots = 0;
+            const c = await makeLoadedController(() => boots++);
+            await c.loadReplay(replayBlob);
+            const bootsBeforeSeek = boots;
+            const p = c.seekReplay(6);
+            c.destroy();
+            await assert.rejects(() => p, /destroyed/i);
+            assert.strictEqual(
+                boots,
+                bootsBeforeSeek,
+                "Mid-seekReplay destroy() must not fall through into #rebuildToFrame()",
+            );
+        }
+    });
+
+    it("CanvasAudioBridge nested render_alpha_mask uses depth-indexed scratch canvases without clobbering outer masks", () => {
+        // Build a synthetic RFD2 packet with a 2-level nested render_alpha_mask:
+        // outer render_alpha_mask { maskee: [inner render_alpha_mask { maskee: [draw_rect], mask: [draw_rect] }], mask: [draw_rect] }
+        const pushU32 = (arr: number[], v: number) => {
+            arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+        };
+        const pushF32 = (arr: number[], v: number) => {
+            const b = new ArrayBuffer(4);
+            new DataView(b).setFloat32(0, v, true);
+            const u = new Uint8Array(b);
+            arr.push(u[0]!, u[1]!, u[2]!, u[3]!);
+        };
+        const pushDrawRect = (arr: number[], r: number, g: number, b: number, a: number) => {
+            arr.push(2, r, g, b, a); // opcode 2 = draw_rect + RGBA
+            // identity-ish 2x3 matrix: a, b, c, d, tx, ty
+            pushF32(arr, 10);
+            pushF32(arr, 0);
+            pushF32(arr, 0);
+            pushF32(arr, 10);
+            pushF32(arr, 0);
+            pushF32(arr, 0);
+        };
+
+        const cmdBytes: number[] = [];
+        pushU32(cmdBytes, 1); // 1 top-level command
+        cmdBytes.push(10); // outer render_alpha_mask
+        // outer.maskee: 1 command -> inner render_alpha_mask
+        pushU32(cmdBytes, 1);
+        cmdBytes.push(10); // inner render_alpha_mask
+        // inner.maskee: 1 draw_rect
+        pushU32(cmdBytes, 1);
+        pushDrawRect(cmdBytes, 255, 0, 0, 255);
+        // inner.mask: 1 draw_rect
+        pushU32(cmdBytes, 1);
+        pushDrawRect(cmdBytes, 255, 255, 255, 255);
+        // outer.mask: 1 draw_rect
+        pushU32(cmdBytes, 1);
+        pushDrawRect(cmdBytes, 0, 255, 0, 255);
+
+        const totalLen = 60 + cmdBytes.length;
+        const pkt = new Uint8Array(totalLen);
+        const dv = new DataView(pkt.buffer);
+        pkt[0] = 0x52;
+        pkt[1] = 0x46;
+        pkt[2] = 0x44;
+        pkt[3] = 0x32;
+        dv.setUint32(4, 64, true); // width
+        dv.setUint32(8, 64, true); // height
+        dv.setUint32(12, 0xffffffff, true); // clear
+        dv.setUint32(16, 1, true); // frameIndex
+        dv.setUint32(52, cmdBytes.length, true); // cmdBytesLen
+        pkt.set(cmdBytes, 56);
+        dv.setUint32(56 + cmdBytes.length, 0, true); // pcmCount = 0
+
+        type FakeCanvas = {
+            id: number;
+            width: number;
+            height: number;
+            getContext: () => FakeCtx;
+            getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+            addEventListener: () => void;
+            removeEventListener: () => void;
+        };
+        type FakeCtx = {
+            canvasId: number;
+            globalCompositeOperation: string;
+            fillStyle: string;
+            save: () => void;
+            restore: () => void;
+            setTransform: () => void;
+            transform: () => void;
+            clearRect: () => void;
+            fillRect: () => void;
+            drawImage: (src: FakeCanvas) => void;
+            getTransform: () => { a: number; b: number; c: number; d: number; e: number; f: number };
+        };
+
+        const drawEdges: Array<{ dst: number; src: number; op: string }> = [];
+        const createdCanvases: FakeCanvas[] = [];
+        let nextCanvasId = 1;
+
+        const makeCanvas = (): FakeCanvas => {
+            const id = nextCanvasId++;
+            const ctx: FakeCtx = {
+                canvasId: id,
+                globalCompositeOperation: "source-over",
+                fillStyle: "",
+                save: () => {},
+                restore: () => {
+                    ctx.globalCompositeOperation = "source-over";
+                },
+                setTransform: () => {},
+                transform: () => {},
+                clearRect: () => {},
+                fillRect: () => {},
+                drawImage: (src: FakeCanvas) => {
+                    drawEdges.push({
+                        dst: id,
+                        src: src.id,
+                        op: ctx.globalCompositeOperation,
+                    });
+                },
+                getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+            };
+            const canvas: FakeCanvas = {
+                id,
+                width: 64,
+                height: 64,
+                getContext: () => ctx,
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: 64, height: 64 }),
+                addEventListener: () => {},
+                removeEventListener: () => {},
+            };
+            return canvas;
+        };
+
+        const origDocument = (globalThis as Record<string, unknown>)["document"];
+        (globalThis as Record<string, unknown>)["document"] = {
+            createElement: (tag: string) => {
+                assert.strictEqual(tag, "canvas");
+                const c = makeCanvas();
+                createdCanvases.push(c);
+                return c;
+            },
+        };
+        try {
+            const mainCanvas = makeCanvas(); // id = 1
+            const bridge = new CanvasAudioBridge();
+            bridge.attachCanvas(
+                mainCanvas as unknown as HTMLCanvasElement,
+                () => {},
+            );
+
+            bridge.presentPacket(pkt, { drawCanvas: true, playAudio: false });
+
+            // Depth 0 pair (ids 2, 3) + Depth 1 pair (ids 4, 5) = 4 distinct scratch canvases
+            assert.strictEqual(
+                createdCanvases.length,
+                4,
+                "Nested render_alpha_mask must allocate 2 distinct scratch pairs (depth 0 and depth 1)",
+            );
+            // No canvas may ever draw onto itself (which happened when outer and inner shared #alphaMaskeeScratch!)
+            for (const edge of drawEdges) {
+                assert.notStrictEqual(
+                    edge.dst,
+                    edge.src,
+                    `Self-draw detected on canvas ${edge.dst} (shared scratch clobber!)`,
+                );
+            }
+            // Verify exact nesting composition chain:
+            // innerMask(5) -> innerMaskee(4) [destination-in],
+            // innerMaskee(4) -> outerMaskee(2) [source-over],
+            // outerMask(3) -> outerMaskee(2) [destination-in],
+            // outerMaskee(2) -> mainCanvas(1) [source-over]
+            assert.deepStrictEqual(drawEdges, [
+                { dst: 4, src: 5, op: "destination-in" },
+                { dst: 2, src: 4, op: "source-over" },
+                { dst: 2, src: 3, op: "destination-in" },
+                { dst: 1, src: 2, op: "source-over" },
+            ]);
+
+            // Second presentPacket() must reuse the depth-indexed pool with 0 new canvas allocations
+            bridge.presentPacket(pkt, { drawCanvas: true, playAudio: false });
+            assert.strictEqual(
+                createdCanvases.length,
+                4,
+                "Scratch canvas pairs must be reused across frames without per-frame allocation",
+            );
+
+            bridge.destroy();
+        } finally {
+            if (origDocument === undefined) {
+                delete (globalThis as Record<string, unknown>)["document"];
+            } else {
+                (globalThis as Record<string, unknown>)["document"] = origDocument;
+            }
+        }
+    });
+
 });

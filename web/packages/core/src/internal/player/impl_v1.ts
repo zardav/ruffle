@@ -21,6 +21,7 @@ type DetHostElement = DeterministicPlayerAPI & {
         options: string | URLLoadOptions | DataLoadOptions,
         isPolyfillElement?: boolean,
     ): Promise<void>;
+    reload(): Promise<void>;
     play(): void;
     pause(): void;
     readonly isPlaying: boolean;
@@ -53,7 +54,7 @@ export class PlayerV1Impl implements PlayerV1 {
     }
 
     async reload(): Promise<void> {
-        await this.#inner.reload();
+        await this.#detHost.reload();
     }
 
     async load(

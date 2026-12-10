@@ -615,8 +615,10 @@ export class CanvasAudioBridge {
     #stageHeight = 400;
     #cleanupListeners: Array<() => void> = [];
     #tintScratch: HTMLCanvasElement | null = null;
-    #alphaMaskeeScratch: HTMLCanvasElement | null = null;
-    #alphaMaskScratch: HTMLCanvasElement | null = null;
+    #alphaMaskScratchPairs: Array<{
+        maskee: HTMLCanvasElement;
+        mask: HTMLCanvasElement;
+    }> = [];
 
     attachCanvas(
         canvas: HTMLCanvasElement,
@@ -892,7 +894,7 @@ export class CanvasAudioBridge {
         ctx.drawImage(scratch, 0, 0);
     }
 
-    #execCommands(ctx: CanvasRenderingContext2D, commands: ProxyCommand[]): void {
+    #execCommands(ctx: CanvasRenderingContext2D, commands: ProxyCommand[], alphaMaskDepth = 0): void {
         const maskStack: Array<"capturing" | "active" | "clearing" | "suppressed"> = [];
         for (const cmd of commands) {
             const topMask = maskStack[maskStack.length - 1];
@@ -1087,7 +1089,7 @@ export class CanvasAudioBridge {
                     ctx.globalCompositeOperation = mapSwfBlendModeToCanvas(
                         cmd.mode,
                     );
-                    this.#execCommands(ctx, cmd.commands);
+                    this.#execCommands(ctx, cmd.commands, alphaMaskDepth);
                     ctx.restore();
                     break;
                 }
@@ -1100,16 +1102,16 @@ export class CanvasAudioBridge {
                         this.#stageWidth > 0 &&
                         this.#stageHeight > 0
                     ) {
-                        if (!this.#alphaMaskeeScratch) {
-                            this.#alphaMaskeeScratch =
-                                document.createElement("canvas");
+                        let pair = this.#alphaMaskScratchPairs[alphaMaskDepth];
+                        if (!pair) {
+                            pair = {
+                                maskee: document.createElement("canvas"),
+                                mask: document.createElement("canvas"),
+                            };
+                            this.#alphaMaskScratchPairs[alphaMaskDepth] = pair;
                         }
-                        if (!this.#alphaMaskScratch) {
-                            this.#alphaMaskScratch =
-                                document.createElement("canvas");
-                        }
-                        const cMaskee = this.#alphaMaskeeScratch;
-                        const cMask = this.#alphaMaskScratch;
+                        const cMaskee = pair.maskee;
+                        const cMask = pair.mask;
                         if (
                             cMaskee.width !== this.#stageWidth ||
                             cMaskee.height !== this.#stageHeight
@@ -1142,7 +1144,11 @@ export class CanvasAudioBridge {
                             if (outerMatrix) {
                                 mctx.setTransform(outerMatrix);
                             }
-                            this.#execCommands(mctx, cmd.maskee);
+                            this.#execCommands(
+                                mctx,
+                                cmd.maskee,
+                                alphaMaskDepth + 1,
+                            );
                             kctx.save();
                             kctx.setTransform(1, 0, 0, 1, 0, 0);
                             kctx.clearRect(
@@ -1154,7 +1160,11 @@ export class CanvasAudioBridge {
                             if (outerMatrix) {
                                 kctx.setTransform(outerMatrix);
                             }
-                            this.#execCommands(kctx, cmd.mask);
+                            this.#execCommands(
+                                kctx,
+                                cmd.mask,
+                                alphaMaskDepth + 1,
+                            );
                             kctx.restore();
                             mctx.setTransform(1, 0, 0, 1, 0, 0);
                             mctx.globalCompositeOperation = "destination-in";
@@ -1168,7 +1178,7 @@ export class CanvasAudioBridge {
                         }
                     }
                     ctx.save();
-                    this.#execCommands(ctx, cmd.maskee);
+                    this.#execCommands(ctx, cmd.maskee, alphaMaskDepth);
                     ctx.restore();
                     break;
                 }
@@ -1330,6 +1340,7 @@ export class CanvasAudioBridge {
     destroy(): void {
         this.detachCanvas();
         this.clearResources();
+        this.#alphaMaskScratchPairs = [];
         if (this.#audioCtx) {
             void this.#audioCtx.close();
             this.#audioCtx = null;

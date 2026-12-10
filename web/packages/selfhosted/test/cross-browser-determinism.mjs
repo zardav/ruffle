@@ -825,8 +825,9 @@ try {
                     fixedFps: 60,
                 });
 
-                // 1. reload() before first load() must be a safe no-op
+                // 1. reload() before first load() (both element and PlayerV1 API) must be a safe no-op
                 await p.reload();
+                await p.ruffle(1).reload();
 
                 // 2. Overlapping load() calls must settle cleanly without destroying active controller
                 const swf1 = "/swfs/avm1/mouse_events/test.swf";
@@ -841,13 +842,20 @@ try {
                 const hashRun1 = p.getStateHash();
                 const frameRun1 = p.getFrameIndex();
 
-                // 3. Post-load reload() resets to frame 0 and reproduces identical hash at frame 10
+                // 3. Post-load reload() (element and PlayerV1 API) resets to frame 0 and reproduces identical hash at frame 10
                 await p.reload();
                 const frameAfterReload = p.getFrameIndex();
                 for (let f = 0; f < 10; f++) {
                     p.stepFrame([], { render: f === 9 });
                 }
                 const hashRun2 = p.getStateHash();
+
+                await p.ruffle(1).reload();
+                const frameAfterV1Reload = p.getFrameIndex();
+                for (let f = 0; f < 10; f++) {
+                    p.stepFrame([], { render: f === 9 });
+                }
+                const hashRunV1 = p.getStateHash();
 
                 // 4. Mid-load DOM disconnect must not corrupt a subsequent <ruffle-player>
                 const pAbort = window.RufflePlayer.newest().createPlayer();
@@ -879,15 +887,19 @@ try {
                 return {
                     frameRun1,
                     frameAfterReload,
+                    frameAfterV1Reload,
                     hashRun1,
                     hashRun2,
+                    hashRunV1,
                     hashNext,
                 };
             });
         });
         assert.strictEqual(lc.frameRun1, 10, `[${engine}] overlapping load frameRun1`);
         assert.strictEqual(lc.frameAfterReload, 0, `[${engine}] reload did not reset to frame 0`);
+        assert.strictEqual(lc.frameAfterV1Reload, 0, `[${engine}] ruffle(1).reload() did not reset to frame 0`);
         assert.strictEqual(lc.hashRun2, lc.hashRun1, `[${engine}] reload diverged`);
+        assert.strictEqual(lc.hashRunV1, lc.hashRun1, `[${engine}] ruffle(1).reload() diverged`);
         assert.strictEqual(lc.hashNext, lc.hashRun1, `[${engine}] post-abort player diverged`);
         console.log(
             `  [${engine}] <ruffle-player> lifecycle invariants OK (reload-before-load, overlapping load, reload, mid-load disconnect; hash=${lc.hashRun1})`,
