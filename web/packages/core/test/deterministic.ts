@@ -2163,7 +2163,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                     detVmWasmSource: wasmBytes,
                 });
                 controllers.push(c);
-                loads.push(c.loadSwf(swfBytes, `file:///wave_${wave}_${i}.swf`));
+                loads.push(c.loadSwf(swfBytes, "file:///pool_ref.swf"));
                 if (i % 2 === 1) {
                     if (wave === 0) {
                         c.destroy();
@@ -2261,7 +2261,18 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             ctrl.captureReplayCheckpoint();
             const replayBlob = await ctrl.exportReplay();
 
-            // 1. Same aligned WASM memory size -> loadStateDelta() must do 0 reboots
+            // 1. Same aligned WASM memory size -> rollbackAndResimulate() using ring slot (recorded
+            //    at frame - 1 with grown memory + dirtyOffset) must restore exact hash with 0 reboots
+            const bootsBeforeRb = bootCount;
+            await ctrl.rollbackAndResimulate(frame - 1, {});
+            assert.strictEqual(ctrl.getStateHash(), expectedHash);
+            assert.strictEqual(
+                bootCount,
+                bootsBeforeRb,
+                `rollbackAndResimulate() false reboot for pages=${tc.pages} dirtyOffset=${tc.dirtyOffset}`,
+            );
+
+            // 2. Same aligned WASM memory size -> loadStateDelta() must do 0 reboots
             const bootsBeforeLoad = bootCount;
             const loadRes = await ctrl.loadStateDelta(saveBlob);
             assert.strictEqual(loadRes.mode, "fast-delta");
@@ -2270,16 +2281,6 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                 bootCount,
                 bootsBeforeLoad,
                 `loadStateDelta() false reboot for pages=${tc.pages} dirtyOffset=${tc.dirtyOffset}`,
-            );
-
-            // 2. Same aligned WASM memory size -> rollbackAndResimulate() to previous ring slot must do 0 reboots
-            const bootsBeforeRb = bootCount;
-            await ctrl.rollbackAndResimulate(frame, {});
-            assert.strictEqual(ctrl.getStateHash(), expectedHash);
-            assert.strictEqual(
-                bootCount,
-                bootsBeforeRb,
-                `rollbackAndResimulate() false reboot for pages=${tc.pages} dirtyOffset=${tc.dirtyOffset}`,
             );
 
             // 3. Strictly larger memory (+1 extra WASM page) -> loadStateDelta() MUST reboot once and recover exact hash
@@ -2377,10 +2378,29 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const validSelfReplay = await host.exportReplay();
         const validSelfSave = await host.saveStateDelta();
 
-        // Corrupt bytes and tampered RFSS payload
+        // Corrupt bytes and tampered fast-path-only RFSS (no Layer 1 recipe rescue, wrong stateHash)
         const garbage = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0xff]);
-        const tamperedSave = new Uint8Array(validSelfSave);
-        tamperedSave[tamperedSave.length - 1] = tamperedSave[tamperedSave.length - 1]! ^ 0xff;
+        const parsedSelfSave = parseSaveStateEnvelope(validSelfSave);
+        const tamperedSave = await encodeSaveStateEnvelope({
+            wasmBuildId: parsedSelfSave.header.wasm_build_id,
+            ruffleCommit: parsedSelfSave.header.ruffle_commit,
+            swfSha256Hex: parsedSelfSave.header.swf_sha256,
+            seed:
+                (BigInt(parsedSelfSave.header.seed_hi >>> 0) << 32n) |
+                BigInt(parsedSelfSave.header.seed_lo >>> 0),
+            startEpochMs: parsedSelfSave.header.start_epoch_ms,
+            fixedFps: parsedSelfSave.header.fixed_fps,
+            frameIndex: parsedSelfSave.header.frame_index,
+            rawMemLen: parsedSelfSave.header.raw_mem_len,
+            stateHash: 0xdeadbeefcafebaben,
+            baselineT0Hash: parsedSelfSave.header.baseline_t0_hash
+                ? BigInt(`0x${parsedSelfSave.header.baseline_t0_hash}`)
+                : undefined,
+            assetManifestSha256Hex: parsedSelfSave.header.asset_manifest_sha256 ?? "",
+            canonicalRecipe: new Uint8Array(0),
+            pageDeltaGz: parsedSelfSave.pageDeltaGz,
+            sols: [],
+        });
 
         const assertAtomicReject = async (label: string, fn: () => Promise<unknown>) => {
             const hashBefore = host.getStateHash();

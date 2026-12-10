@@ -667,7 +667,7 @@ fn virtual_navigator_manifest_validated_in_replay_and_save_state() {
     assert!(err.contains("manifest"), "Unexpected error: {err}");
 
     // Reverse direction: replay with NO asset manifest must also be rejected when host supplies virtual assets
-    let mut no_manifest_replay = decoded_replay.clone();
+    let mut no_manifest_replay = decoded_replay;
     no_manifest_replay
         .extensions
         .retain(|(tag, _)| *tag != ruffle_det_vm::format::TLV_ASSET_MANIFEST_SHA256);
