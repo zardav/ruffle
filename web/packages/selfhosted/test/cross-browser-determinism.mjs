@@ -906,6 +906,123 @@ try {
         );
     }
 
+    // 3b. Cross-origin / URL-vs-data canonical parity, metadata/readyState, and quick wins (renderFrameRgba, rewindFrames, exportSols)
+    console.log(`\n=== Cross-Origin / Data-Load Parity & Quick Wins E2E ===`);
+    const rgbaDigestsByBrowser = {};
+    for (const engine of BROWSERS) {
+        const qw = await runInBrowser(engine, "/", async (page) => {
+            return await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                const swfPath = "/swfs/avm1/date/test.swf";
+                const rawBytes = new Uint8Array(
+                    await (await fetch(swfPath)).arrayBuffer(),
+                );
+
+                // Player A loads via URL with query cache-buster; Player B loads via raw { data: Uint8Array }
+                const pUrl = window.RufflePlayer.newest().createPlayer();
+                const pData = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(pUrl);
+                mount.appendChild(pData);
+                const cfg = {
+                    seed: 55555n,
+                    startEpochMs: 1700000000000,
+                    fixedFps: 60,
+                    timezoneOffsetSecs: -18000,
+                    parameters: { level: "3" },
+                };
+                pUrl.configureDeterminism(cfg);
+                pData.configureDeterminism(cfg);
+                const readyBefore = pUrl.readyState;
+                const pctBefore = pUrl.PercentLoaded();
+                await pUrl.load({ url: swfPath + "?mirror=alpha" });
+                await pData.load({ data: rawBytes });
+
+                const readyAfter = pUrl.readyState;
+                const v1ReadyAfter = pUrl.ruffle(1).readyState;
+                const pctAfter = pUrl.PercentLoaded();
+                const meta = pUrl.metadata;
+
+                pUrl.enableRollbackBuffer(20, 1);
+                let frameEvents = 0;
+                const off = pUrl.on("frame", () => {
+                    frameEvents++;
+                });
+                for (let f = 0; f < 6; f++) {
+                    pUrl.stepFrame([], { render: true });
+                    pData.stepFrame([], { render: true });
+                }
+                off();
+
+                const urlHash = pUrl.getStateHash();
+                const dataHash = pData.getStateHash();
+
+                // Cross-load fast-delta save state transfer (URL -> Data player!)
+                const saveBlob = await pUrl.saveStateDelta();
+                const loadRes = await pData.loadStateDelta(saveBlob);
+
+                // Deterministic CPU renderFrameRgba() (bit-identical across Chromium, Firefox, WebKit!)
+                const rgbaRes = await pUrl.renderFrameRgba();
+                let fnv = 2166136261 >>> 0;
+                for (let i = 0; i < rgbaRes.rgba.length; i++) {
+                    fnv ^= rgbaRes.rgba[i];
+                    fnv = Math.imul(fnv, 16777619) >>> 0;
+                }
+                const rgbaHash = fnv.toString(16).padStart(8, "0");
+                const hashAfterRgba = pUrl.getStateHash();
+
+                // exportSols + rewindFrames
+                const sols = await pUrl.exportSols();
+                const rewoundFrame = await pUrl.rewindFrames(2);
+
+                pUrl.remove();
+                pData.remove();
+                return {
+                    readyBefore,
+                    pctBefore,
+                    readyAfter,
+                    v1ReadyAfter,
+                    pctAfter,
+                    metaWidth: meta ? meta.width : 0,
+                    metaHeight: meta ? meta.height : 0,
+                    frameEvents,
+                    urlHash,
+                    dataHash,
+                    loadMode: loadRes.mode,
+                    rgbaLen: rgbaRes.rgba.length,
+                    expectedRgbaLen: rgbaRes.width * rgbaRes.height * 4,
+                    rgbaHash,
+                    hashAfterRgba,
+                    solsIsArray: Array.isArray(sols),
+                    rewoundFrame,
+                };
+            });
+        });
+        assert.strictEqual(qw.readyBefore, 0, `[${engine}] readyState before load`);
+        assert.strictEqual(qw.pctBefore, 0, `[${engine}] PercentLoaded before load`);
+        assert.strictEqual(qw.readyAfter, 2, `[${engine}] readyState after load`);
+        assert.strictEqual(qw.v1ReadyAfter, 2, `[${engine}] ruffle(1).readyState after load`);
+        assert.strictEqual(qw.pctAfter, 100, `[${engine}] PercentLoaded after load`);
+        assert.ok(qw.metaWidth > 0 && qw.metaHeight > 0, `[${engine}] metadata dimensions missing`);
+        assert.strictEqual(qw.frameEvents, 6, `[${engine}] on('frame') count mismatch`);
+        assert.strictEqual(qw.urlHash, qw.dataHash, `[${engine}] URL vs data: load diverged!`);
+        assert.strictEqual(qw.loadMode, "fast-delta", `[${engine}] URL -> data save transfer did not use fast-delta!`);
+        assert.strictEqual(qw.rgbaLen, qw.expectedRgbaLen, `[${engine}] renderFrameRgba size mismatch`);
+        assert.strictEqual(qw.hashAfterRgba, qw.urlHash, `[${engine}] renderFrameRgba perturbed getStateHash!`);
+        assert.strictEqual(qw.solsIsArray, true, `[${engine}] exportSols failed`);
+        assert.strictEqual(qw.rewoundFrame, 4, `[${engine}] rewindFrames(2) from 6 expected 4`);
+        rgbaDigestsByBrowser[engine] = qw.rgbaHash;
+        console.log(
+            `  [${engine}] URL-vs-data fast-delta parity + metadata + renderFrameRgba (crc=${qw.rgbaHash}) + rewindFrames OK`,
+        );
+    }
+    const uniqueRgbaHashes = new Set(Object.values(rgbaDigestsByBrowser));
+    assert.strictEqual(
+        uniqueRgbaHashes.size,
+        1,
+        `renderFrameRgba() must be 100% bit-identical across browsers! Got: ${JSON.stringify(rgbaDigestsByBrowser)}`,
+    );
+    console.log(`  Cross-browser CPU RGBA bit-identity verified across ${BROWSERS.join(", ")} (fnv=${[...uniqueRgbaHashes][0]})`);
+
     // 4. Normal non-deterministic <ruffle-player> sanity check in every browser engine
     console.log(`\n=== Normal Non-Deterministic <ruffle-player> Check ===`);
     for (const engine of BROWSERS) {

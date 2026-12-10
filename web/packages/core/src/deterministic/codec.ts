@@ -151,9 +151,13 @@ function pagesEqual(
     if (end > baseline.length) {
         return false;
     }
-    // Fast 32-bit word comparison when aligned
+    // Fast 32-bit word comparison when both backing buffer offsets and length are 4-byte aligned
     const len = end - start;
-    if ((start & 3) === 0 && (len & 3) === 0) {
+    if (
+        ((baseline.byteOffset + start) & 3) === 0 &&
+        ((current.byteOffset + start) & 3) === 0 &&
+        (len & 3) === 0
+    ) {
         const b32 = new Uint32Array(
             baseline.buffer,
             baseline.byteOffset + start,
@@ -181,7 +185,7 @@ function pagesEqual(
 
 function isPageAllZero(buf: Uint8Array, start: number, end: number): boolean {
     const len = end - start;
-    if ((start & 3) === 0 && (len & 3) === 0) {
+    if (((buf.byteOffset + start) & 3) === 0 && (len & 3) === 0) {
         const u32 = new Uint32Array(
             buf.buffer,
             buf.byteOffset + start,
@@ -494,6 +498,59 @@ export interface ParsedSaveStateEnvelope {
  * Avoids touching WASM linear memory before `applyPageDeltaToWasmMemory()` so
  * restoring a snapshot never grows or mutates the target WASM heap beforehand.
  */
+/**
+ * Normalizes FlashVars (`parameters`) from query string, object map, or tuple array
+ * into a deterministic `Array<[string, string]>` matching `SwfMovieData::append_parameters`.
+ */
+export function normalizeFlashParameters(
+    params?:
+        | Array<[string, string]>
+        | Record<string, string>
+        | URLSearchParams
+        | string
+        | null,
+): Array<[string, string]> {
+    if (!params) {
+        return [];
+    }
+    if (typeof URLSearchParams !== "undefined" && params instanceof URLSearchParams) {
+        return Array.from(params.entries());
+    }
+    if (typeof params === "string") {
+        const trimmed = params.startsWith("?") ? params.slice(1) : params;
+        if (!trimmed) {
+            return [];
+        }
+        const out: Array<[string, string]> = [];
+        for (const [k, v] of new URLSearchParams(trimmed).entries()) {
+            out.push([k, v]);
+        }
+        return out;
+    }
+    if (Array.isArray(params)) {
+        return params.map(([k, v]): [string, string] => [String(k), String(v)]);
+    }
+    return Object.entries(params).map(([k, v]): [string, string] => [
+        String(k),
+        String(v),
+    ]);
+}
+
+export function parametersEqual(
+    a: Array<[string, string]>,
+    b: Array<[string, string]>,
+): boolean {
+    if (a.length !== b.length) {
+        return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i]![0] !== b[i]![0] || a[i]![1] !== b[i]![1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 export function parseSaveStateEnvelope(
     bytes: Uint8Array,
 ): ParsedSaveStateEnvelope {
@@ -588,6 +645,8 @@ export function parseSaveStateEnvelope(
     let assetManifestSha256: string | null = null;
     let baselineT0Hash: string | null = null;
     let solCountTlv: number | null = null;
+    let timezoneOffsetSecs: number | null = null;
+    let parameters: Array<[string, string]> = [];
     if (pos < bytes.length) {
         const tlvCount = readVarUint();
         if (tlvCount > 1024) {
@@ -612,6 +671,23 @@ export function parseSaveStateEnvelope(
             } else if (tag === 0x0005 && val.length === 4) {
                 const dv = new DataView(val.buffer, val.byteOffset, 4);
                 solCountTlv = dv.getUint32(0, true);
+            } else if (tag === 0x0006 && val.length === 4) {
+                const dv = new DataView(val.buffer, val.byteOffset, 4);
+                timezoneOffsetSecs = dv.getInt32(0, true);
+            } else if (tag === 0x0007) {
+                try {
+                    const parsed = JSON.parse(decoder.decode(val)) as unknown;
+                    if (Array.isArray(parsed)) {
+                        parameters = parsed
+                            .filter(
+                                (item): item is [string, string] =>
+                                    Array.isArray(item) && item.length >= 2,
+                            )
+                            .map(([k, v]) => [String(k), String(v)]);
+                    }
+                } catch {
+                    // Ignore malformed optional TLV
+                }
             }
         }
     }
@@ -629,6 +705,8 @@ export function parseSaveStateEnvelope(
             seed_hi: seedHi,
             start_epoch_ms: startEpochMs,
             fixed_fps: fixedFps,
+            timezone_offset_secs: timezoneOffsetSecs,
+            parameters,
             raw_mem_len: rawMemLen,
             state_hash: stateHash,
             has_canonical_recipe: hasCanonicalRecipe,
@@ -1052,6 +1130,8 @@ export interface EncodeReplayEnvelopeOptions {
     events: StampedReplayEvent[];
     assetManifestSha256Hex?: string;
     metadataJson?: string;
+    timezoneOffsetSecs?: number | undefined;
+    parameters?: Array<[string, string]> | undefined;
 }
 
 /**
@@ -1117,6 +1197,17 @@ export async function encodeReplayEnvelope(
             pids[i] = sortedEvents[i]!.player_id & 0xff;
         }
         tlvs.push([0x0003, pids]);
+    }
+    if (
+        opts.timezoneOffsetSecs !== undefined &&
+        (opts.timezoneOffsetSecs | 0) !== 0
+    ) {
+        const tzBuf = new Uint8Array(4);
+        new DataView(tzBuf.buffer).setInt32(0, opts.timezoneOffsetSecs | 0, true);
+        tlvs.push([0x0006, tzBuf]);
+    }
+    if (opts.parameters && opts.parameters.length > 0) {
+        tlvs.push([0x0007, textEncoder.encode(JSON.stringify(opts.parameters))]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);
@@ -1341,6 +1432,8 @@ export async function parseReplayEnvelope(
 
     let assetManifestSha256: string | null = null;
     let metadataJson: string | null = null;
+    let timezoneOffsetSecs: number | null = null;
+    let parameters: Array<[string, string]> = [];
     if (pos < payload.byteLength) {
         const tlvCount = readVarUint();
         if (tlvCount > 1024) {
@@ -1356,6 +1449,23 @@ export async function parseReplayEnvelope(
             } else if (tag === 0x0003 && val.byteLength === stampedEvents.length) {
                 for (let j = 0; j < stampedEvents.length; j++) {
                     stampedEvents[j]!.player_id = val[j]!;
+                }
+            } else if (tag === 0x0006 && val.byteLength === 4) {
+                const dv = new DataView(val.buffer, val.byteOffset, 4);
+                timezoneOffsetSecs = dv.getInt32(0, true);
+            } else if (tag === 0x0007) {
+                try {
+                    const parsed = JSON.parse(decoder.decode(val)) as unknown;
+                    if (Array.isArray(parsed)) {
+                        parameters = parsed
+                            .filter(
+                                (item): item is [string, string] =>
+                                    Array.isArray(item) && item.length >= 2,
+                            )
+                            .map(([k, v]) => [String(k), String(v)]);
+                    }
+                } catch {
+                    // Ignore malformed optional TLV
                 }
             }
         }
@@ -1385,6 +1495,8 @@ export async function parseReplayEnvelope(
             seed_hi: Number((seed >> 32n) & 0xffff_ffffn),
             start_epoch_ms: startEpochMs,
             fixed_fps: fixedFps,
+            timezone_offset_secs: timezoneOffsetSecs,
+            parameters,
             total_frames: totalFrames,
             event_count: stampedEvents.length,
             checkpoint_count: checkpoints.length,
@@ -1412,6 +1524,8 @@ export interface EncodeSaveStateEnvelopeOptions {
     sols: Array<[string, number[]]>;
     assetManifestSha256Hex?: string;
     baselineT0Hash?: bigint | undefined;
+    timezoneOffsetSecs?: number | undefined;
+    parameters?: Array<[string, string]> | undefined;
 }
 
 /**
@@ -1481,6 +1595,17 @@ export async function encodeSaveStateEnvelope(
         const buf = new Uint8Array(4);
         new DataView(buf.buffer).setUint32(0, opts.sols.length >>> 0, true);
         tlvs.push([0x0005, buf]);
+    }
+    if (
+        opts.timezoneOffsetSecs !== undefined &&
+        (opts.timezoneOffsetSecs | 0) !== 0
+    ) {
+        const tzBuf = new Uint8Array(4);
+        new DataView(tzBuf.buffer).setInt32(0, opts.timezoneOffsetSecs | 0, true);
+        tlvs.push([0x0006, tzBuf]);
+    }
+    if (opts.parameters && opts.parameters.length > 0) {
+        tlvs.push([0x0007, textEncoder.encode(JSON.stringify(opts.parameters))]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);

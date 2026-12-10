@@ -26,6 +26,8 @@ pub const TLV_REPLAY_METADATA_JSON: u16 = 0x0002;
 pub const TLV_PLAYER_IDS: u16 = 0x0003;
 pub const TLV_BASELINE_T0_HASH: u16 = 0x0004;
 pub const TLV_SOL_COUNT: u16 = 0x0005;
+pub const TLV_TIMEZONE_OFFSET_SECS: u16 = 0x0006;
+pub const TLV_PARAMETERS_JSON: u16 = 0x0007;
 
 /// Safety bounds against crafted/corrupt payloads (gzip bombs or huge memory allocations).
 pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
@@ -544,6 +546,29 @@ impl ReplayEnvelope {
         let bytes = self.get_extension(TLV_REPLAY_METADATA_JSON)?;
         std::str::from_utf8(bytes).ok()
     }
+
+    pub fn timezone_offset_secs(&self) -> Option<i32> {
+        let bytes = self.get_extension(TLV_TIMEZONE_OFFSET_SECS)?;
+        let arr: [u8; 4] = bytes.try_into().ok()?;
+        Some(i32::from_le_bytes(arr))
+    }
+
+    pub fn set_timezone_offset_secs(&mut self, offset_secs: i32) {
+        self.set_extension(TLV_TIMEZONE_OFFSET_SECS, offset_secs.to_le_bytes().to_vec());
+    }
+
+    pub fn parameters(&self) -> Vec<(String, String)> {
+        let Some(bytes) = self.get_extension(TLV_PARAMETERS_JSON) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    pub fn set_parameters(&mut self, params: &[(String, String)]) {
+        if let Ok(json) = serde_json::to_vec(params) {
+            self.set_extension(TLV_PARAMETERS_JSON, json);
+        }
+    }
 }
 
 /// Hybrid 3-layer cross-version portable save-state envelope (`RFSS` v1):
@@ -739,6 +764,29 @@ impl SaveStateEnvelope {
 
     pub fn set_baseline_t0_hash(&mut self, hash: u64) {
         self.set_extension(TLV_BASELINE_T0_HASH, hash.to_le_bytes().to_vec());
+    }
+
+    pub fn timezone_offset_secs(&self) -> Option<i32> {
+        let bytes = self.get_extension(TLV_TIMEZONE_OFFSET_SECS)?;
+        let arr: [u8; 4] = bytes.try_into().ok()?;
+        Some(i32::from_le_bytes(arr))
+    }
+
+    pub fn set_timezone_offset_secs(&mut self, offset_secs: i32) {
+        self.set_extension(TLV_TIMEZONE_OFFSET_SECS, offset_secs.to_le_bytes().to_vec());
+    }
+
+    pub fn parameters(&self) -> Vec<(String, String)> {
+        let Some(bytes) = self.get_extension(TLV_PARAMETERS_JSON) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    pub fn set_parameters(&mut self, params: &[(String, String)]) {
+        if let Ok(json) = serde_json::to_vec(params) {
+            self.set_extension(TLV_PARAMETERS_JSON, json);
+        }
     }
 }
 
@@ -1105,6 +1153,9 @@ impl<'a> Cursor<'a> {
         let mut shift = 0u32;
         loop {
             let b = self.read_u8()?;
+            if shift == 63 && (b & 0x7F) > 1 {
+                return Err("Varuint overflow".into());
+            }
             result |= u64::from(b & 0x7F) << shift;
             if (b & 0x80) == 0 {
                 return Ok(result);
@@ -1255,6 +1306,17 @@ fn map_physical_key(code: &str) -> PhysicalKey {
         "F11" => PhysicalKey::F11,
         "F12" => PhysicalKey::F12,
         "Pause" => PhysicalKey::Pause,
+        "MetaLeft" | "OSLeft" => PhysicalKey::SuperLeft,
+        "MetaRight" | "OSRight" => PhysicalKey::SuperRight,
+        "NumLock" => PhysicalKey::NumLock,
+        "ScrollLock" => PhysicalKey::ScrollLock,
+        "PrintScreen" => PhysicalKey::PrintScreen,
+        "ContextMenu" => PhysicalKey::ContextMenu,
+        "NumpadComma" => PhysicalKey::NumpadComma,
+        "NumpadEqual" => PhysicalKey::Equal,
+        "IntlBackslash" => PhysicalKey::IntlBackslash,
+        "IntlRo" => PhysicalKey::IntlRo,
+        "IntlYen" => PhysicalKey::IntlYen,
         _ => PhysicalKey::Unknown,
     }
 }
@@ -1569,5 +1631,92 @@ mod tests {
         assert_eq!(decoded.baseline_t0_hash(), Some(0x1122_3344_5566_7788));
         assert_eq!(decoded.sols.len(), 2);
         assert_eq!(decoded, env);
+    }
+
+    #[test]
+    fn read_varuint_rejects_10th_byte_overflow() {
+        // u64::MAX = 9 bytes of 0xFF followed by 0x01
+        let max_bytes = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let mut c = Cursor::new(&max_bytes);
+        assert_eq!(c.read_varuint().unwrap(), u64::MAX);
+
+        // 10th byte with payload > 1 overflows u64
+        let overflow_bytes = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut c2 = Cursor::new(&overflow_bytes);
+        assert!(c2.read_varuint().is_err());
+    }
+
+    #[test]
+    fn map_physical_key_covers_extended_keys() {
+        for code in [
+            "MetaLeft",
+            "OSLeft",
+            "MetaRight",
+            "OSRight",
+            "NumLock",
+            "ScrollLock",
+            "PrintScreen",
+            "ContextMenu",
+            "NumpadComma",
+            "NumpadEqual",
+            "IntlBackslash",
+            "IntlRo",
+            "IntlYen",
+        ] {
+            assert_ne!(
+                map_physical_key(code),
+                PhysicalKey::Unknown,
+                "Expected non-Unknown PhysicalKey for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_and_save_state_round_trip_timezone_and_parameters_tlvs() {
+        let params = vec![
+            ("level".to_string(), "3".to_string()),
+            ("mode".to_string(), "hard".to_string()),
+        ];
+        let mut rep = ReplayEnvelope {
+            format_version: REPLAY_FORMAT_VERSION,
+            wasm_build_id: "build-1".into(),
+            ruffle_commit: "abc".into(),
+            swf_sha256: [0x22; 32],
+            seed: 77,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            total_frames: 10,
+            initial_sols: Vec::new(),
+            checkpoints: Vec::new(),
+            events: Vec::new(),
+            extensions: Vec::new(),
+        };
+        rep.set_timezone_offset_secs(-18_000);
+        rep.set_parameters(&params);
+        let rep_decoded = ReplayEnvelope::decode(&rep.encode().unwrap()).unwrap();
+        assert_eq!(rep_decoded.timezone_offset_secs(), Some(-18_000));
+        assert_eq!(rep_decoded.parameters(), params);
+
+        let mut save = SaveStateEnvelope {
+            format_version: SAVESTATE_FORMAT_VERSION,
+            wasm_build_id: "build-1".into(),
+            ruffle_commit: "abc".into(),
+            swf_sha256: [0x22; 32],
+            frame_index: 10,
+            seed: 77,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            raw_mem_len: 65536,
+            state_hash: 0x1234,
+            canonical_recipe: Vec::new(),
+            page_delta_gz: None,
+            sols: Vec::new(),
+            extensions: Vec::new(),
+        };
+        save.set_timezone_offset_secs(32_400);
+        save.set_parameters(&params);
+        let save_decoded = SaveStateEnvelope::decode(&save.encode().unwrap()).unwrap();
+        assert_eq!(save_decoded.timezone_offset_secs(), Some(32_400));
+        assert_eq!(save_decoded.parameters(), params);
     }
 }

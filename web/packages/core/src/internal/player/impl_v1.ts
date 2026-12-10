@@ -7,7 +7,11 @@ import type {
 import type { MovieMetadata } from "../../public/player/index.js";
 import type {
     DeterminismConfig,
+    DeterministicEventListener,
+    DeterministicEventName,
     DeterministicPlayerAPI,
+    FrameRgbaResult,
+    HeldInputsSnapshot,
     LoadStateResult,
     ReplayHeader,
     ReplayInputEvent,
@@ -26,6 +30,11 @@ type DetHostElement = DeterministicPlayerAPI & {
     pause(): void;
     readonly isPlaying: boolean;
     volume: number;
+    readonly readyState: ReadyState;
+    readonly metadata: MovieMetadata | null;
+    readonly loadedConfig: URLLoadOptions | DataLoadOptions | null;
+    traceObserver: ((message: string) => void) | null;
+    addFSCommandHandler(handler: (command: string, args: string) => void): void;
 };
 
 export class PlayerV1Impl implements PlayerV1 {
@@ -38,19 +47,19 @@ export class PlayerV1Impl implements PlayerV1 {
     }
 
     addFSCommandHandler(handler: (command: string, args: string) => void) {
-        this.#inner.addFSCommandHandler(handler);
+        this.#detHost.addFSCommandHandler(handler);
     }
 
     get readyState(): ReadyState {
-        return this.#inner._readyState;
+        return this.#detHost.readyState;
     }
 
     get metadata(): MovieMetadata | null {
-        return this.#inner.metadata;
+        return this.#detHost.metadata;
     }
 
     get loadedConfig(): URLLoadOptions | DataLoadOptions | null {
-        return this.#inner.loadedConfig ?? null;
+        return this.#detHost.loadedConfig;
     }
 
     async reload(): Promise<void> {
@@ -117,7 +126,7 @@ export class PlayerV1Impl implements PlayerV1 {
     }
 
     set traceObserver(observer: ((message: string) => void) | null) {
-        this.#inner.traceObserver = observer;
+        this.#detHost.traceObserver = observer;
     }
 
     get config(): URLLoadOptions | DataLoadOptions | object {
@@ -183,7 +192,7 @@ export class PlayerV1Impl implements PlayerV1 {
         this.#detHost.pauseReplay();
     }
 
-    setReplaySpeed(speed: 1 | 2 | 4): void {
+    setReplaySpeed(speed: number): void {
         this.#detHost.setReplaySpeed(speed);
     }
 
@@ -230,5 +239,49 @@ export class PlayerV1Impl implements PlayerV1 {
             correctedInputs,
             options,
         );
+    }
+
+    async exportSols(): Promise<Array<[string, Uint8Array]>> {
+        return await this.#detHost.exportSols();
+    }
+
+    async importSols(
+        sols: Array<[string, Uint8Array | number[]]>,
+    ): Promise<void> {
+        await this.#detHost.importSols(sols);
+    }
+
+    async renderFrameRgba(): Promise<FrameRgbaResult> {
+        return await this.#detHost.renderFrameRgba();
+    }
+
+    releaseAllInputs(): void {
+        this.#detHost.releaseAllInputs();
+    }
+
+    getHeldInputs(): HeldInputsSnapshot {
+        return this.#detHost.getHeldInputs();
+    }
+
+    async rewindFrames(frames: number): Promise<number> {
+        return await this.#detHost.rewindFrames(frames);
+    }
+
+    async seekLiveFrame(targetFrame: number): Promise<number> {
+        return await this.#detHost.seekLiveFrame(targetFrame);
+    }
+
+    on<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): () => void {
+        return this.#detHost.on(event, listener);
+    }
+
+    off<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): void {
+        this.#detHost.off(event, listener);
     }
 }

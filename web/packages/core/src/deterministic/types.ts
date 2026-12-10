@@ -42,6 +42,28 @@ export interface DeterminismConfig {
     virtualAssets?: Record<string, Uint8Array>;
     /** Optional JSON-serializable replay metadata stored in TLV tag `0x0002`. */
     replayMetadata?: Record<string, unknown>;
+    /**
+     * Optional canonical SWF URL override passed into the deterministic VM.
+     * Defaults to `https://ruffle.det/<swf_sha256>/movie.swf` so identical SWF bytes
+     * loaded from different origins/mirrors or raw `data:` buffers produce identical
+     * `T0` baselines and `.sol` SharedObject storage keys.
+     */
+    swfUrl?: string;
+    /**
+     * Fixed virtual UTC timezone offset in seconds for `Date.getTimezoneOffset()`
+     * (default `0` = UTC). Persisted in `RFRP`/`RFSS` TLV tag `0x0006`.
+     */
+    timezoneOffsetSecs?: number;
+    /**
+     * Optional FlashVars (`parameters`) injected deterministically into the SWF
+     * movie (`string`, `Record<string, string>`, or `Array<[string, string]>`).
+     * Persisted in `RFRP`/`RFSS` TLV tag `0x0007`.
+     */
+    parameters?:
+        | Array<[string, string]>
+        | Record<string, string>
+        | URLSearchParams
+        | string;
 }
 
 export type ReplayInputEventBase =
@@ -64,6 +86,8 @@ export type ReplayInputEvent = ReplayInputEventBase & {
 export interface StepFrameOptions {
     /** When false, skips GPU/Canvas2D draw calls and WebAudio output for fast-forward/rollback. */
     render?: boolean;
+    /** When false, suppresses WebAudio PCM output even if `render` is true (e.g. non-1x speed). */
+    playAudio?: boolean;
 }
 
 export interface RollbackOptions {
@@ -88,6 +112,8 @@ export interface SaveStateHeader {
     seed_hi: number;
     start_epoch_ms: number;
     fixed_fps: number;
+    timezone_offset_secs?: number | null;
+    parameters?: Array<[string, string]>;
     raw_mem_len: number;
     state_hash: string;
     has_canonical_recipe: boolean;
@@ -118,6 +144,8 @@ export interface ReplayHeader {
     seed_hi: number;
     start_epoch_ms: number;
     fixed_fps: number;
+    timezone_offset_secs?: number | null;
+    parameters?: Array<[string, string]>;
     total_frames: number;
     event_count: number;
     checkpoint_count: number;
@@ -136,12 +164,36 @@ export interface LoadStateResult {
 export interface ReplayPlaybackState {
     loaded: boolean;
     playing: boolean;
-    speed: 1 | 2 | 4;
+    speed: number;
     currentFrame: number;
     totalFrames: number;
     takenOver: boolean;
     lastSeekUsedCheckpoint: boolean;
 }
+
+export interface HeldInputsSnapshot {
+    keys: Array<{ code: string; key: string; location: number }>;
+    mouseButtons: number[];
+}
+
+export interface FrameRgbaResult {
+    width: number;
+    height: number;
+    rgba: Uint8Array;
+}
+
+export interface DeterministicEventMap {
+    frame: { frameIndex: number; rendered: boolean };
+    replayEnd: { totalFrames: number };
+    checkpoint: { frameIndex: number; stateHash: string };
+    error: { error: unknown; context: string };
+}
+
+export type DeterministicEventName = keyof DeterministicEventMap;
+
+export type DeterministicEventListener<K extends DeterministicEventName> = (
+    payload: DeterministicEventMap[K],
+) => void;
 
 export interface WasmDetVmInstance {
     stage_width(): number;
@@ -182,6 +234,12 @@ export interface WasmDetVmInstance {
     sol_count?(): number;
     export_sols_json(): string;
     import_sols_json(json: string): void;
+    movie_metadata_json?(): string;
+    render_frame_rgba?(): Uint8Array;
+    set_capture_traces?(enabled: boolean): void;
+    drain_traces_json?(): string;
+    set_capture_fscommands?(enabled: boolean): void;
+    drain_fscommands_json?(): string;
     free(): void;
 }
 
@@ -208,6 +266,20 @@ export interface WasmDetVmConstructor {
         ruffleCommit: string,
         initialSolsJson: string,
         assetsBin: Uint8Array,
+    ): WasmDetVmInstance;
+    new_with_options?(
+        swfBytes: Uint8Array,
+        swfUrl: string,
+        seedLo: number,
+        seedHi: number,
+        startEpochMs: number,
+        fixedFps: number,
+        timezoneOffsetSecs: number,
+        wasmBuildId: string,
+        ruffleCommit: string,
+        initialSolsJson: string,
+        assetsBin: Uint8Array,
+        parametersJson: string,
     ): WasmDetVmInstance;
 }
 
@@ -247,7 +319,7 @@ export interface DeterministicPlayerAPI {
     loadReplay(blob: Uint8Array): Promise<ReplayHeader>;
     playReplay(): void;
     pauseReplay(): void;
-    setReplaySpeed(speed: 1 | 2 | 4): void;
+    setReplaySpeed(speed: number): void;
     seekReplay(targetFrame: number): Promise<void>;
     takeOverReplay(): void;
     getReplayState(): ReplayPlaybackState;
@@ -261,4 +333,19 @@ export interface DeterministicPlayerAPI {
             | Record<number, ReplayInputEvent[]>,
         options?: RollbackOptions,
     ): Promise<void>;
+    exportSols(): Promise<Array<[string, Uint8Array]>>;
+    importSols(sols: Array<[string, Uint8Array | number[]]>): Promise<void>;
+    renderFrameRgba(): Promise<FrameRgbaResult>;
+    releaseAllInputs(): void;
+    getHeldInputs(): HeldInputsSnapshot;
+    rewindFrames(frames: number): Promise<number>;
+    seekLiveFrame(targetFrame: number): Promise<number>;
+    on<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): () => void;
+    off<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): void;
 }

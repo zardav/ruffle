@@ -36,6 +36,8 @@ struct JsReplayHeader {
     seed_hi: u32,
     start_epoch_ms: f64,
     fixed_fps: f64,
+    timezone_offset_secs: Option<i32>,
+    parameters: Vec<(String, String)>,
     total_frames: u32,
     event_count: usize,
     checkpoint_count: usize,
@@ -58,6 +60,8 @@ struct JsSaveStateHeader {
     seed_hi: u32,
     start_epoch_ms: f64,
     fixed_fps: f64,
+    timezone_offset_secs: Option<i32>,
+    parameters: Vec<(String, String)>,
     raw_mem_len: u32,
     state_hash: String,
     has_canonical_recipe: bool,
@@ -113,11 +117,45 @@ impl WasmDeterministicVm {
         initial_sols_json: &str,
         assets_bin: &[u8],
     ) -> Result<WasmDeterministicVm, JsValue> {
+        Self::new_with_options(
+            swf_bytes,
+            swf_url,
+            seed_lo,
+            seed_hi,
+            start_epoch_ms,
+            fixed_fps,
+            0,
+            wasm_build_id,
+            ruffle_commit,
+            initial_sols_json,
+            assets_bin,
+            "",
+        )
+    }
+
+    /// Boots a deterministic VM with virtual assets, explicit `timezone_offset_secs`,
+    /// and JSON-encoded FlashVars (`parameters_json` as `Array<[string, string]>`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        seed_lo: u32,
+        seed_hi: u32,
+        start_epoch_ms: f64,
+        fixed_fps: f64,
+        timezone_offset_secs: i32,
+        wasm_build_id: &str,
+        ruffle_commit: &str,
+        initial_sols_json: &str,
+        assets_bin: &[u8],
+        parameters_json: &str,
+    ) -> Result<WasmDeterministicVm, JsValue> {
         console_error_panic_hook::set_once();
 
         let seed = (u64::from(seed_hi) << 32) | u64::from(seed_lo);
         seed_det_entropy(seed);
-        let mut cfg = DeterministicConfig::new(seed, start_epoch_ms.round() as i64);
+        let mut cfg = DeterministicConfig::new(seed, start_epoch_ms.round() as i64)
+            .with_timezone_offset_secs(timezone_offset_secs);
         if fixed_fps.is_finite() && fixed_fps > 0.0 {
             cfg = cfg.with_fixed_fps(Some(fixed_fps));
         }
@@ -129,6 +167,13 @@ impl WasmDeterministicVm {
                 .map_err(|e| JsValue::from_str(&format!("Invalid initial_sols_json: {e}")))?
         };
 
+        let parameters: Vec<(String, String)> = if parameters_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(parameters_json)
+                .map_err(|e| JsValue::from_str(&format!("Invalid parameters_json: {e}")))?
+        };
+
         let virtual_assets = parse_assets_bin(assets_bin).map_err(|e| JsValue::from_str(&e))?;
 
         let build_id = if wasm_build_id.is_empty() {
@@ -137,12 +182,13 @@ impl WasmDeterministicVm {
             wasm_build_id.to_string()
         };
 
-        let mut inner = DeterministicVm::new_with_assets(
+        let mut inner = DeterministicVm::new_with_options(
             swf_bytes,
             swf_url,
             cfg,
             initial_sols,
             virtual_assets,
+            parameters,
             build_id,
             ruffle_commit.to_string(),
         )
@@ -343,6 +389,42 @@ impl WasmDeterministicVm {
         self.inner.import_sols(&sols);
         Ok(())
     }
+
+    pub fn movie_metadata_json(&self) -> Result<String, JsValue> {
+        self.inner
+            .movie_metadata_json()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Deterministically rasterizes the current frame on CPU (`SoftCanvas`) and returns
+    /// flat straight-RGBA8 bytes (`stage_width * stage_height * 4`).
+    pub fn render_frame_rgba(&mut self) -> Vec<u8> {
+        self.inner.render_frame_rgba().2
+    }
+
+    pub fn set_capture_traces(&mut self, enabled: bool) {
+        self.inner.set_capture_traces(enabled);
+    }
+
+    pub fn drain_traces_json(&mut self) -> Result<String, JsValue> {
+        let traces = self.inner.drain_traces();
+        if traces.is_empty() {
+            return Ok(String::new());
+        }
+        serde_json::to_string(&traces).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn set_capture_fscommands(&mut self, enabled: bool) {
+        self.inner.set_capture_fscommands(enabled);
+    }
+
+    pub fn drain_fscommands_json(&mut self) -> Result<String, JsValue> {
+        let cmds = self.inner.drain_fscommands();
+        if cmds.is_empty() {
+            return Ok(String::new());
+        }
+        serde_json::to_string(&cmds).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
 }
 
 /// Decodes a compressed `RFRP` v1 replay blob into a structured JSON object for the JS controller.
@@ -367,6 +449,8 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
         .collect();
     let asset_manifest_sha256 = env.asset_manifest_sha256().map(|h| format_hex_bytes(&h));
     let metadata_json = env.replay_metadata_json().map(ToString::to_string);
+    let timezone_offset_secs = env.timezone_offset_secs();
+    let parameters = env.parameters();
     let event_count = env.events.len();
     let checkpoint_count = env.checkpoints.len();
     let header = JsReplayHeader {
@@ -380,6 +464,8 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
         seed_hi: (env.seed >> 32) as u32,
         start_epoch_ms: env.start_epoch_ms as f64,
         fixed_fps: env.fixed_fps,
+        timezone_offset_secs,
+        parameters,
         total_frames: env.total_frames,
         event_count,
         checkpoint_count,
@@ -407,6 +493,8 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
     let env = SaveStateEnvelope::decode(bytes).map_err(|e| JsValue::from_str(&e))?;
     let asset_manifest_sha256 = env.asset_manifest_sha256().map(|h| format_hex_bytes(&h));
     let baseline_t0_hash = env.baseline_t0_hash().map(format_hex_u64);
+    let timezone_offset_secs = env.timezone_offset_secs();
+    let parameters = env.parameters();
     let sol_count = env.sols.len();
     let header = JsSaveStateHeader {
         format_version: env.format_version,
@@ -420,6 +508,8 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
         seed_hi: (env.seed >> 32) as u32,
         start_epoch_ms: env.start_epoch_ms as f64,
         fixed_fps: env.fixed_fps,
+        timezone_offset_secs,
+        parameters,
         raw_mem_len: env.raw_mem_len,
         state_hash: format_hex_u64(env.state_hash),
         has_canonical_recipe: !env.canonical_recipe.is_empty(),

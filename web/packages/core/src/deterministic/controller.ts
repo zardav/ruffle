@@ -11,6 +11,7 @@ import {
     CanvasAudioBridge,
     type BridgeResourceSnapshot,
 } from "./canvas-bridge.js";
+import type { MovieMetadata } from "../public/player/movie-metadata.js";
 import {
     applyPageDeltaToWasmMemory,
     encodeInputBatch,
@@ -22,7 +23,9 @@ import {
     gzipDecompress,
     hashBaselineT0,
     hashDirtyPages,
+    normalizeFlashParameters,
     packAssetsBundle,
+    parametersEqual,
     parseReplayEnvelope,
     parseSaveStateEnvelope,
     xxHash64,
@@ -30,7 +33,12 @@ import {
 import type {
     DetVmWasmBinding,
     DeterminismConfig,
+    DeterministicEventListener,
+    DeterministicEventMap,
+    DeterministicEventName,
     DeterministicPlayerAPI,
+    FrameRgbaResult,
+    HeldInputsSnapshot,
     LoadStateResult,
     ReplayHeader,
     ReplayInputEvent,
@@ -252,7 +260,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #jsModuleSlot: { url: string; mod: DetVmJsModule } | null = null;
     #vm: WasmDetVmInstance | null = null;
     #swfBytes: Uint8Array | null = null;
-    #swfUrl = "movie.swf";
+    #swfUrl = "";
+    #parameters: Array<[string, string]> = [];
+    #movieMetadata: MovieMetadata | null = null;
     #wasmBuildId = "";
     #swfSha256Hex = "";
     #assetManifestSha256Hex = "";
@@ -268,6 +278,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #recordedInputsByFrame: Map<number, ReplayInputEvent[]> = new Map();
     #recordedCheckpoints: RecordedCheckpoint[] = [];
     #checkpointIntervalFrames = 0;
+    #suppressAutoCheckpointUntilFrame = -1;
 
     // Replay playback state
     #loadedReplay: ReplayHeader | null = null;
@@ -275,7 +286,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #replayEventsMap: Map<number, ReplayInputEvent[]> = new Map();
     #replayPlaying = false;
     #replayTakenOver = false;
-    #replaySpeed: 1 | 2 | 4 = 1;
+    #replaySpeed = 1;
     #lastSeekUsedCheckpoint = false;
 
     // Rollback ring buffer (in JS heap, outside WASM RAM)
@@ -287,6 +298,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #rafId: number | null = null;
     #lastRafMs = 0;
     #accumulatorMs = 0;
+
+    // Opt-in trace/fscommand hooks & typed lifecycle events
+    #traceObserver: ((message: string) => void) | null = null;
+    #fsCommandHandlers: Array<(command: string, args: string) => void> = [];
+    #listeners: Map<DeterministicEventName, Set<(payload: never) => void>> =
+        new Map();
 
     // Async lifecycle serialization & rAF gating
     #opQueue: Promise<void> = Promise.resolve();
@@ -320,12 +337,21 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     configureDeterminism(config: DeterminismConfig): void {
+        const normalizedTz =
+            config.timezoneOffsetSecs !== undefined &&
+            Number.isFinite(config.timezoneOffsetSecs)
+                ? Math.trunc(config.timezoneOffsetSecs)
+                : 0;
+        const normalizedParams = normalizeFlashParameters(config.parameters);
         this.#config = {
             ...config,
             startEpochMs: Number.isFinite(config.startEpochMs)
                 ? Math.round(config.startEpochMs)
                 : 0,
+            timezoneOffsetSecs: normalizedTz,
+            parameters: normalizedParams,
         };
+        this.#parameters = normalizedParams;
         this.#checkpointIntervalFrames = Math.max(
             0,
             Math.floor(config.checkpointIntervalFrames ?? 0),
@@ -334,6 +360,67 @@ export class DeterministicController implements DeterministicPlayerAPI {
             1,
             Math.floor(config.rollbackSnapshotInterval ?? 1),
         );
+    }
+
+    get metadata(): MovieMetadata | null {
+        return this.#movieMetadata;
+    }
+
+    setTraceObserver(observer: ((message: string) => void) | null): void {
+        this.#traceObserver = observer;
+        this.#vm?.set_capture_traces?.(observer !== null);
+    }
+
+    addFSCommandHandler(handler: (command: string, args: string) => void): void {
+        this.#fsCommandHandlers.push(handler);
+        this.#vm?.set_capture_fscommands?.(this.#fsCommandHandlers.length > 0);
+    }
+
+    removeFSCommandHandler(
+        handler: (command: string, args: string) => void,
+    ): void {
+        const idx = this.#fsCommandHandlers.indexOf(handler);
+        if (idx >= 0) {
+            this.#fsCommandHandlers.splice(idx, 1);
+        }
+        this.#vm?.set_capture_fscommands?.(this.#fsCommandHandlers.length > 0);
+    }
+
+    on<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): () => void {
+        let set = this.#listeners.get(event);
+        if (!set) {
+            set = new Set();
+            this.#listeners.set(event, set);
+        }
+        set.add(listener as (payload: never) => void);
+        return () => this.off(event, listener);
+    }
+
+    off<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): void {
+        this.#listeners.get(event)?.delete(listener as (payload: never) => void);
+    }
+
+    #emit<K extends DeterministicEventName>(
+        event: K,
+        payload: DeterministicEventMap[K],
+    ): void {
+        const set = this.#listeners.get(event);
+        if (!set || set.size === 0) {
+            return;
+        }
+        for (const fn of Array.from(set)) {
+            try {
+                (fn as DeterministicEventListener<K>)(payload);
+            } catch {
+                // Isolate user listener exceptions from deterministic VM execution
+            }
+        }
     }
 
     get isConfigured(): boolean {
@@ -374,20 +461,37 @@ export class DeterministicController implements DeterministicPlayerAPI {
      */
     async loadSwf(
         swfBytes: Uint8Array,
-        swfUrl: string = "movie.swf",
+        swfUrl: string = "",
         initialSols: Array<[string, number[]]> = [],
+        parameters?:
+            | Array<[string, string]>
+            | Record<string, string>
+            | URLSearchParams
+            | string
+            | null,
     ): Promise<void> {
         const bytesCopy = new Uint8Array(swfBytes);
         const solsCopy = initialSols.map(([k, v]): [string, number[]] => [
             k,
             [...v],
         ]);
+        const loadParams = normalizeFlashParameters(parameters);
         return this.#runExclusive(async () => {
             if (!this.#config) {
                 throw new Error(
                     "Deterministic mode not configured. Call configureDeterminism() before load().",
                 );
             }
+            const cfgParams = normalizeFlashParameters(this.#config.parameters);
+            const mergedParams =
+                loadParams.length > 0
+                    ? [...cfgParams, ...loadParams]
+                    : cfgParams;
+            this.#config = {
+                ...this.#config,
+                parameters: mergedParams,
+            };
+            this.#parameters = mergedParams;
             this.#swfBytes = bytesCopy;
             this.#swfUrl = swfUrl;
             this.#initialSols = solsCopy;
@@ -433,15 +537,42 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const solsJson =
             initialSols.length > 0 ? JSON.stringify(initialSols) : "";
         const assetsBin = packAssetsBundle(cfg.virtualAssets);
+        const effectiveSwfUrl = cfg.swfUrl ?? this.#swfUrl;
+        const timezoneOffsetSecs =
+            cfg.timezoneOffsetSecs !== undefined &&
+            Number.isFinite(cfg.timezoneOffsetSecs)
+                ? Math.trunc(cfg.timezoneOffsetSecs)
+                : 0;
+        const params = normalizeFlashParameters(cfg.parameters);
+        this.#parameters = params;
+        const paramsJson = params.length > 0 ? JSON.stringify(params) : "";
 
         if (
+            typeof this.#binding.WasmDeterministicVm.new_with_options ===
+            "function"
+        ) {
+            this.#vm = this.#binding.WasmDeterministicVm.new_with_options(
+                this.#swfBytes,
+                effectiveSwfUrl,
+                seedLo,
+                seedHi,
+                cfg.startEpochMs,
+                fixedFps,
+                timezoneOffsetSecs,
+                wasmBuildId,
+                ruffleCommit,
+                solsJson,
+                assetsBin,
+                paramsJson,
+            );
+        } else if (
             assetsBin.byteLength > 0 &&
             typeof this.#binding.WasmDeterministicVm.new_with_assets ===
                 "function"
         ) {
             this.#vm = this.#binding.WasmDeterministicVm.new_with_assets(
                 this.#swfBytes,
-                this.#swfUrl,
+                effectiveSwfUrl,
                 seedLo,
                 seedHi,
                 cfg.startEpochMs,
@@ -454,7 +585,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         } else {
             this.#vm = new this.#binding.WasmDeterministicVm(
                 this.#swfBytes,
-                this.#swfUrl,
+                effectiveSwfUrl,
                 seedLo,
                 seedHi,
                 cfg.startEpochMs,
@@ -470,6 +601,32 @@ export class DeterministicController implements DeterministicPlayerAPI {
             typeof this.#vm.asset_manifest_sha256_hex === "function"
                 ? this.#vm.asset_manifest_sha256_hex()
                 : "";
+        if (typeof this.#vm.movie_metadata_json === "function") {
+            try {
+                this.#movieMetadata = JSON.parse(
+                    this.#vm.movie_metadata_json(),
+                ) as MovieMetadata;
+            } catch {
+                this.#movieMetadata = null;
+            }
+        } else {
+            this.#movieMetadata = {
+                width: this.#vm.stage_width(),
+                height: this.#vm.stage_height(),
+                frameRate: this.#vm.effective_fps(),
+                numFrames: 1,
+                swfVersion: 10,
+                backgroundColor: null,
+                isActionScript3: false,
+                uncompressedLength: this.#swfBytes.byteLength,
+            };
+        }
+        if (this.#traceObserver !== null) {
+            this.#vm.set_capture_traces?.(true);
+        }
+        if (this.#fsCommandHandlers.length > 0) {
+            this.#vm.set_capture_fscommands?.(true);
+        }
     }
 
     #releaseJsModuleSlot(): void {
@@ -616,6 +773,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#recordedCheckpoints.push(entry);
             this.#recordedCheckpoints.sort((a, b) => a.frameIndex - b.frameIndex);
         }
+        this.#emit("checkpoint", {
+            frameIndex,
+            stateHash: formatHex64(stateHash),
+        });
     }
 
     /**
@@ -675,21 +836,60 @@ export class DeterministicController implements DeterministicPlayerAPI {
             packet = vm.step_frame(inputsJson, render);
         }
 
+        if (
+            this.#traceObserver !== null &&
+            typeof vm.drain_traces_json === "function"
+        ) {
+            const rawTraces = vm.drain_traces_json();
+            if (rawTraces.length > 0) {
+                try {
+                    const messages = JSON.parse(rawTraces) as string[];
+                    for (const msg of messages) {
+                        this.#traceObserver(msg);
+                    }
+                } catch {
+                    // Ignore malformed trace JSON
+                }
+            }
+        }
+        if (
+            this.#fsCommandHandlers.length > 0 &&
+            typeof vm.drain_fscommands_json === "function"
+        ) {
+            const rawCmds = vm.drain_fscommands_json();
+            if (rawCmds.length > 0) {
+                try {
+                    const cmds = JSON.parse(rawCmds) as Array<[string, string]>;
+                    for (const [command, args] of cmds) {
+                        for (const handler of this.#fsCommandHandlers) {
+                            handler(command, args);
+                        }
+                    }
+                } catch {
+                    // Ignore malformed fscommand JSON
+                }
+            }
+        }
+
         const frameAfter = vm.frame_index();
         if (
             this.#checkpointIntervalFrames > 0 &&
             this.#baselineT0 &&
             frameAfter > 0 &&
+            frameAfter > this.#suppressAutoCheckpointUntilFrame &&
             frameAfter % this.#checkpointIntervalFrames === 0
         ) {
             this.captureReplayCheckpoint();
         }
 
-        if (render && packet.byteLength > 0) {
-            this.#bridge.presentPacket(packet);
-            return packet;
+        const presented = render && packet.byteLength > 0;
+        if (presented) {
+            this.#bridge.presentPacket(packet, {
+                playAudio: options?.playAudio ?? true,
+            });
         }
-        return null;
+        this.#emit("frame", { frameIndex: frameAfter, rendered: presented });
+        return presented ? packet : null;
     }
 
     #collectHostEvents(upToFrame?: number): StampedReplayEvent[] {
@@ -787,6 +987,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
             events: this.#collectHostEvents(frameIndex),
             assetManifestSha256Hex: this.#assetManifestSha256Hex,
             metadataJson: this.#serializeMetadataJson(),
+            timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
+            parameters: this.#parameters,
         });
         this.#assertNotDestroyed();
         return encodeSaveStateEnvelope({
@@ -804,6 +1006,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
             sols,
             assetManifestSha256Hex: this.#assetManifestSha256Hex,
             baselineT0Hash: this.#baselineT0Hash ?? undefined,
+            timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
+            parameters: this.#parameters,
         });
         });
     }
@@ -854,11 +1058,22 @@ export class DeterministicController implements DeterministicPlayerAPI {
                       ([k, v]): [string, number[]] => [k, [...v]],
                   )
                 : this.#initialSols;
+            const desiredTz =
+                header.timezone_offset_secs ??
+                recipeHeader?.timezone_offset_secs ??
+                0;
+            const desiredParams = normalizeFlashParameters(
+                header.parameters && header.parameters.length > 0
+                    ? header.parameters
+                    : recipeHeader?.parameters,
+            );
             const t0ConfigMismatch =
                 !this.#config ||
                 this.#config.seed !== saveSeed ||
                 this.#config.startEpochMs !== header.start_epoch_ms ||
                 Math.abs(currentEffectiveFps - header.fixed_fps) > 1e-9 ||
+                (this.#config.timezoneOffsetSecs ?? 0) !== desiredTz ||
+                !parametersEqual(this.#parameters, desiredParams) ||
                 !solsEqual(this.#initialSols, desiredInitialSols);
 
             const currentBuildId = this.#wasmBuildId;
@@ -908,6 +1123,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             seed: saveSeed,
                             startEpochMs: header.start_epoch_ms,
                             fixedFps: header.fixed_fps,
+                            timezoneOffsetSecs: desiredTz,
+                            parameters: desiredParams,
                         };
                         if (recipeHeader?.metadata_json) {
                             try {
@@ -1135,6 +1352,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
             events: this.#collectHostEvents(frameIndex),
             assetManifestSha256Hex: this.#assetManifestSha256Hex,
             metadataJson: this.#serializeMetadataJson(),
+            timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
+            parameters: this.#parameters,
         });
         });
     }
@@ -1195,6 +1414,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
         restore: (forceReboot: boolean) => Promise<void>;
     } {
         const prevConfig = this.#config ? { ...this.#config } : null;
+        const prevParameters = this.#parameters.map(
+            ([k, v]): [string, string] => [k, v],
+        );
+        const prevMetadata = this.#movieMetadata;
         const prevInitialSols = this.#initialSols.map(
             ([k, v]): [string, number[]] => [k, [...v]],
         );
@@ -1230,6 +1453,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     return;
                 }
                 this.#config = prevConfig;
+                this.#parameters = prevParameters;
+                this.#movieMetadata = prevMetadata;
                 this.#initialSols = prevInitialSols;
                 this.#recordedInputsByFrame = prevRecordedInputs;
                 this.#recordedCheckpoints = prevRecordedCheckpoints;
@@ -1365,8 +1590,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#replayPlaying = false;
     }
 
-    setReplaySpeed(speed: 1 | 2 | 4): void {
-        this.#replaySpeed = speed;
+    setReplaySpeed(speed: number): void {
+        if (!Number.isFinite(speed) || speed <= 0) {
+            throw new Error(`Invalid replay speed: ${speed}`);
+        }
+        this.#replaySpeed = Math.max(0.1, Math.min(16, speed));
     }
 
     /**
@@ -1399,24 +1627,21 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     checkpoints.length &&
                 this.#baselineT0
             ) {
-                let bestIdx = -1;
-                let bestFrame = -1;
+                const candidates: Array<{ idx: number; frame: number }> = [];
                 for (let i = 0; i < checkpoints.length; i++) {
                     const cp = checkpoints[i]!;
-                    if (
-                        cp.frame_index <= clamped &&
-                        cp.frame_index > bestFrame
-                    ) {
-                        bestFrame = cp.frame_index;
-                        bestIdx = i;
+                    if (cp.frame_index <= clamped) {
+                        candidates.push({ idx: i, frame: cp.frame_index });
                     }
                 }
+                candidates.sort((a, b) => b.frame - a.frame);
 
-                if (bestIdx >= 0) {
-                    const cp = checkpoints[bestIdx]!;
+                for (const cand of candidates) {
+                    const cp = checkpoints[cand.idx]!;
+                    const bestFrame = cand.frame;
                     try {
                         const deltaGz =
-                            this.#loadedReplayCheckpointDeltas[bestIdx]!;
+                            this.#loadedReplayCheckpointDeltas[cand.idx]!;
                         const deltaRaw = await gzipDecompress(deltaGz);
                         this.#assertNotDestroyed();
                         if (deltaRaw.byteLength < 8) {
@@ -1486,7 +1711,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         for (let f = bestFrame; f < clamped; f++) {
                             const inputs = this.#replayEventsMap.get(f) ?? [];
                             const isLast = f + 1 === clamped;
-                            this.stepFrame(inputs, { render: isLast });
+                            this.stepFrame(inputs, {
+                                render: isLast,
+                                playAudio: false,
+                            });
                         }
                         this.#lastSeekUsedCheckpoint = true;
                         return;
@@ -1494,7 +1722,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         if (this.#destroyed) {
                             throw err;
                         }
-                        // Corrupt/truncated or hash-mismatched checkpoint -> transparent Layer 1 rebuild!
+                        // Corrupt/truncated or hash-mismatched checkpoint -> try next earlier checkpoint!
                     }
                 }
             }
@@ -1512,6 +1740,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#replayPlaying = false;
         this.#replayTakenOver = true;
         this.#pendingLiveInputs = [];
+        this.#bridge.releaseAllInputs();
     }
 
     getReplayState(): ReplayPlaybackState {
@@ -1563,125 +1792,428 @@ export class DeterministicController implements DeterministicPlayerAPI {
         options?: RollbackOptions,
     ): Promise<void> {
         return this.#runExclusive(async () => {
-        let { vm, binding } = this.#requireReady();
-        const currentFrame = vm.frame_index();
-        const normalizedTarget = Math.floor(targetFrame);
-        if (
-            !Number.isFinite(normalizedTarget) ||
-            normalizedTarget < 0 ||
-            normalizedTarget > currentFrame
-        ) {
-            throw new Error(
-                `Invalid rollback targetFrame=${targetFrame} (currentFrame=${currentFrame})`,
-            );
-        }
-
-        const correctedMap = new Map<number, ReplayInputEvent[]>();
-        if (correctedInputs instanceof Map) {
-            for (const [f, evs] of correctedInputs.entries()) {
-                correctedMap.set(f, evs);
-            }
-        } else {
-            for (const [k, evs] of Object.entries(correctedInputs)) {
-                correctedMap.set(Number(k), evs);
-            }
-        }
-
-        // Update recorded inputs for frames >= normalizedTarget
-        for (let f = normalizedTarget; f < currentFrame; f++) {
-            const replacement = correctedMap.get(f);
-            if (replacement && replacement.length > 0) {
-                this.#recordedInputsByFrame.set(f, [...replacement]);
-            } else if (correctedMap.has(f)) {
-                this.#recordedInputsByFrame.delete(f);
-            }
-        }
-
-        // Prune checkpoints after normalizedTarget since timeline changed
-        this.#recordedCheckpoints = this.#recordedCheckpoints.filter(
-            (cp) => cp.frameIndex <= normalizedTarget,
-        );
-
-        // Find exact or nearest earlier ring-buffer snapshot
-        let slot: RollbackSlot | undefined;
-        for (let i = this.#rollbackRing.length - 1; i >= 0; i--) {
-            const candidate = this.#rollbackRing[i];
-            if (candidate && candidate.frameIndex <= normalizedTarget) {
-                slot = candidate;
-                break;
-            }
-        }
-
-        if (slot && this.#baselineT0) {
-            const alignedSlotTargetLen = Math.max(
-                this.#baselineT0.byteLength,
-                alignWasmMemoryBytes(slot.targetLen),
-            );
+            let { vm, binding } = this.#requireReady();
+            const currentFrame = vm.frame_index();
+            const normalizedTarget = Math.floor(targetFrame);
             if (
-                binding.memory.buffer.byteLength > alignedSlotTargetLen &&
-                this.#config
+                !Number.isFinite(normalizedTarget) ||
+                normalizedTarget < 0 ||
+                normalizedTarget > currentFrame
             ) {
-                await this.#bootFreshVm(this.#config, this.#initialSols);
-                this.#captureMemoryBaseline();
-                ({ vm, binding } = this.#requireReady());
+                throw new Error(
+                    `Invalid rollback targetFrame=${targetFrame} (currentFrame=${currentFrame})`,
+                );
             }
-            applyPageDeltaToWasmMemory(
-                this.#baselineT0,
-                slot.deltaRaw,
-                binding.memory,
-            );
-            // Restore the exact host Canvas2D resource map from this rollback slot
-            // without mutating WASM linear memory (preserving bit-for-bit `getStateHash()`
-            // lockstep parity while evicting any mispredicted shapes/BitmapData).
-            this.#bridge.restoreResources(slot.bridgeResources);
-            // Keep `slot` itself when `slot.frameIndex >= currentFrame` because no
-            // `stepFrame()` will re-record it; otherwise drop `>= slot.frameIndex` so
-            // resimulation cleanly re-populates slots from `slot.frameIndex` forward.
-            this.#rollbackRing = this.#rollbackRing.filter((s) =>
-                slot!.frameIndex >= currentFrame
-                    ? s.frameIndex <= slot!.frameIndex
-                    : s.frameIndex < slot!.frameIndex,
-            );
-        } else if (this.#baselineT0) {
-            if (
-                binding.memory.buffer.byteLength > this.#baselineT0.byteLength &&
-                this.#config
-            ) {
-                await this.#bootFreshVm(this.#config, this.#initialSols);
-                this.#captureMemoryBaseline();
-                ({ vm, binding } = this.#requireReady());
+            if (!this.#baselineT0) {
+                throw new Error("Baseline T0 required for rollbackAndResimulate");
+            }
+            // Nothing in `[targetFrame..currentFrame)` can change when target === currentFrame.
+            if (normalizedTarget === currentFrame) {
+                return;
+            }
+
+            const correctedMap = new Map<number, ReplayInputEvent[]>();
+            if (correctedInputs instanceof Map) {
+                for (const [f, evs] of correctedInputs.entries()) {
+                    correctedMap.set(f, evs);
+                }
             } else {
-                const mem = new Uint8Array(binding.memory.buffer);
-                const copyLen = Math.min(this.#baselineT0.length, mem.length);
-                mem.set(this.#baselineT0.subarray(0, copyLen), 0);
-                if (mem.length > copyLen) {
-                    mem.fill(0, copyLen, mem.length);
+                for (const [k, evs] of Object.entries(correctedInputs)) {
+                    correctedMap.set(Number(k), evs);
                 }
             }
-            if (this.#bridgeResourcesT0) {
-                this.#bridge.restoreResources(this.#bridgeResourcesT0);
-            } else {
-                this.#bridge.clearResources();
-            }
-            this.#rollbackRing = [];
-        } else {
-            throw new Error("Baseline T0 required for rollbackAndResimulate");
-        }
 
-        // Headless resimulation back to currentFrame; render only the final frame unless
-        // `options.renderIntermediate` is set for exact live `render: true` RAM cadence.
-        const startFrame = vm.frame_index();
-        if (startFrame >= currentFrame) {
-            this.#bridge.rePresentLastPacket();
-            return;
-        }
-        const renderIntermediate = options?.renderIntermediate ?? false;
-        for (let f = startFrame; f < currentFrame; f++) {
-            const frameInputs = this.#recordedInputsByFrame.get(f) ?? [];
-            const isFinal = f + 1 === currentFrame;
-            this.stepFrame(frameInputs, { render: isFinal || renderIntermediate });
-        }
+            // Capture atomic live rollback snapshot before any mutation so a reboot
+            // or restore error never leaves `#recordedInputsByFrame`, checkpoints,
+            // rollback ring, or WASM RAM partially mutated.
+            const liveRollback = this.#captureLiveRollbackSnapshot(binding);
+            let rebootedDuringRollback = false;
+
+            try {
+                // Update recorded inputs for frames >= normalizedTarget
+                for (let f = normalizedTarget; f < currentFrame; f++) {
+                    const replacement = correctedMap.get(f);
+                    if (replacement && replacement.length > 0) {
+                        this.#recordedInputsByFrame.set(f, [...replacement]);
+                    } else if (correctedMap.has(f)) {
+                        this.#recordedInputsByFrame.delete(f);
+                    }
+                }
+
+                // Prune checkpoints after normalizedTarget since timeline changed
+                this.#recordedCheckpoints = this.#recordedCheckpoints.filter(
+                    (cp) => cp.frameIndex <= normalizedTarget,
+                );
+
+                // Find exact or nearest earlier ring-buffer snapshot
+                let slot: RollbackSlot | undefined;
+                for (let i = this.#rollbackRing.length - 1; i >= 0; i--) {
+                    const candidate = this.#rollbackRing[i];
+                    if (candidate && candidate.frameIndex <= normalizedTarget) {
+                        slot = candidate;
+                        break;
+                    }
+                }
+
+                if (slot) {
+                    const alignedSlotTargetLen = Math.max(
+                        this.#baselineT0.byteLength,
+                        alignWasmMemoryBytes(slot.targetLen),
+                    );
+                    if (
+                        binding.memory.buffer.byteLength > alignedSlotTargetLen &&
+                        this.#config
+                    ) {
+                        rebootedDuringRollback = true;
+                        await this.#bootFreshVm(this.#config, this.#initialSols);
+                        this.#captureMemoryBaseline();
+                        ({ vm, binding } = this.#requireReady());
+                    }
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0,
+                        slot.deltaRaw,
+                        binding.memory,
+                    );
+                    // Restore the exact host Canvas2D resource map from this rollback slot
+                    // without mutating WASM linear memory (preserving bit-for-bit `getStateHash()`
+                    // lockstep parity while evicting any mispredicted shapes/BitmapData).
+                    this.#bridge.restoreResources(slot.bridgeResources);
+                    this.#rollbackRing = this.#rollbackRing.filter(
+                        (s) => s.frameIndex < slot!.frameIndex,
+                    );
+                } else {
+                    if (
+                        binding.memory.buffer.byteLength >
+                            this.#baselineT0.byteLength &&
+                        this.#config
+                    ) {
+                        rebootedDuringRollback = true;
+                        await this.#bootFreshVm(this.#config, this.#initialSols);
+                        this.#captureMemoryBaseline();
+                        ({ vm, binding } = this.#requireReady());
+                    } else {
+                        const mem = new Uint8Array(binding.memory.buffer);
+                        const copyLen = Math.min(
+                            this.#baselineT0.length,
+                            mem.length,
+                        );
+                        mem.set(this.#baselineT0.subarray(0, copyLen), 0);
+                        if (mem.length > copyLen) {
+                            mem.fill(0, copyLen, mem.length);
+                        }
+                    }
+                    if (this.#bridgeResourcesT0) {
+                        this.#bridge.restoreResources(this.#bridgeResourcesT0);
+                    } else {
+                        this.#bridge.clearResources();
+                    }
+                    this.#rollbackRing = [];
+                }
+
+                // Headless resimulation back to currentFrame; render only the final frame unless
+                // `options.renderIntermediate` is set for exact live `render: true` RAM cadence.
+                // Suppress auto-checkpoint overwrites for frames `<= normalizedTarget` whose
+                // existing checkpoints were already preserved above.
+                const startFrame = vm.frame_index();
+                const renderIntermediate = options?.renderIntermediate ?? false;
+                this.#suppressAutoCheckpointUntilFrame = normalizedTarget;
+                try {
+                    for (let f = startFrame; f < currentFrame; f++) {
+                        const frameInputs =
+                            this.#recordedInputsByFrame.get(f) ?? [];
+                        const isFinal = f + 1 === currentFrame;
+                        this.stepFrame(frameInputs, {
+                            render: isFinal || renderIntermediate,
+                        });
+                    }
+                } finally {
+                    this.#suppressAutoCheckpointUntilFrame = -1;
+                }
+            } catch (err) {
+                try {
+                    await liveRollback.restore(rebootedDuringRollback);
+                } catch {
+                    // Preserve the original rollback failure
+                }
+                throw err;
+            }
         });
+    }
+
+    /**
+     * Rewinds live gameplay backwards by `frames` frames using the rollback ring buffer
+     * (or T0 baseline) and truncates future recorded inputs/checkpoints from the new frame.
+     * Returns the new current frame index.
+     */
+    async rewindFrames(frames: number): Promise<number> {
+        const current = this.frameIndex;
+        const delta = Math.max(0, Math.floor(frames));
+        return await this.seekLiveFrame(Math.max(0, current - delta));
+    }
+
+    /**
+     * Seeks an active live session backwards to `targetFrame` (`0 <= targetFrame <= currentFrame`),
+     * truncating future recorded inputs/checkpoints so gameplay resumes cleanly from `targetFrame`.
+     */
+    async seekLiveFrame(targetFrame: number): Promise<number> {
+        return this.#runExclusive(async () => {
+            let { vm, binding } = this.#requireReady();
+            const currentFrame = vm.frame_index();
+            const clamped = Math.max(
+                0,
+                Math.min(Math.floor(targetFrame), currentFrame),
+            );
+            if (clamped === currentFrame) {
+                return currentFrame;
+            }
+            if (!this.#baselineT0) {
+                throw new Error("Baseline T0 required for seekLiveFrame");
+            }
+
+            const liveRollback = this.#captureLiveRollbackSnapshot(binding);
+            let rebooted = false;
+
+            try {
+                // Truncate future inputs & checkpoints beyond `clamped`
+                for (const frame of Array.from(
+                    this.#recordedInputsByFrame.keys(),
+                )) {
+                    if (frame >= clamped) {
+                        this.#recordedInputsByFrame.delete(frame);
+                    }
+                }
+                this.#recordedCheckpoints = this.#recordedCheckpoints.filter(
+                    (cp) => cp.frameIndex <= clamped,
+                );
+                this.#pendingLiveInputs = [];
+                this.#bridge.releaseAllInputs();
+
+                // Find exact or nearest earlier ring-buffer snapshot <= clamped
+                let slot: RollbackSlot | undefined;
+                for (let i = this.#rollbackRing.length - 1; i >= 0; i--) {
+                    const candidate = this.#rollbackRing[i];
+                    if (candidate && candidate.frameIndex <= clamped) {
+                        slot = candidate;
+                        break;
+                    }
+                }
+
+                if (slot) {
+                    const alignedSlotTargetLen = Math.max(
+                        this.#baselineT0.byteLength,
+                        alignWasmMemoryBytes(slot.targetLen),
+                    );
+                    if (
+                        binding.memory.buffer.byteLength > alignedSlotTargetLen &&
+                        this.#config
+                    ) {
+                        rebooted = true;
+                        await this.#bootFreshVm(this.#config, this.#initialSols);
+                        this.#captureMemoryBaseline();
+                        ({ vm, binding } = this.#requireReady());
+                    }
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0,
+                        slot.deltaRaw,
+                        binding.memory,
+                    );
+                    this.#bridge.restoreResources(slot.bridgeResources);
+                    this.#rollbackRing = this.#rollbackRing.filter((s) =>
+                        slot!.frameIndex === clamped
+                            ? s.frameIndex <= slot!.frameIndex
+                            : s.frameIndex < slot!.frameIndex,
+                    );
+                } else {
+                    if (
+                        binding.memory.buffer.byteLength >
+                            this.#baselineT0.byteLength &&
+                        this.#config
+                    ) {
+                        rebooted = true;
+                        await this.#bootFreshVm(this.#config, this.#initialSols);
+                        this.#captureMemoryBaseline();
+                        ({ vm, binding } = this.#requireReady());
+                    } else {
+                        const mem = new Uint8Array(binding.memory.buffer);
+                        const copyLen = Math.min(
+                            this.#baselineT0.length,
+                            mem.length,
+                        );
+                        mem.set(this.#baselineT0.subarray(0, copyLen), 0);
+                        if (mem.length > copyLen) {
+                            mem.fill(0, copyLen, mem.length);
+                        }
+                    }
+                    if (this.#bridgeResourcesT0) {
+                        this.#bridge.restoreResources(this.#bridgeResourcesT0);
+                    } else {
+                        this.#bridge.clearResources();
+                    }
+                    this.#rollbackRing = [];
+                }
+
+                const startFrame = vm.frame_index();
+                if (startFrame === clamped) {
+                    if (clamped === 0) {
+                        const preLen = binding.memory.buffer.byteLength;
+                        const pkt = vm.render_current_frame();
+                        if (pkt.byteLength > 0) {
+                            this.#bridge.presentPacket(pkt, {
+                                playAudio: false,
+                            });
+                        }
+                        if (binding.memory.buffer.byteLength === preLen) {
+                            const mem = new Uint8Array(binding.memory.buffer);
+                            mem.set(this.#baselineT0, 0);
+                        } else if (this.#config) {
+                            await this.#bootFreshVm(
+                                this.#config,
+                                this.#initialSols,
+                            );
+                            this.#captureMemoryBaseline();
+                        }
+                    } else {
+                        this.#bridge.rePresentLastPacket();
+                    }
+                } else {
+                    this.#suppressAutoCheckpointUntilFrame = clamped;
+                    try {
+                        for (let f = startFrame; f < clamped; f++) {
+                            const frameInputs =
+                                this.#recordedInputsByFrame.get(f) ?? [];
+                            const isFinal = f + 1 === clamped;
+                            this.stepFrame(frameInputs, {
+                                render: isFinal,
+                                playAudio: false,
+                            });
+                        }
+                    } finally {
+                        this.#suppressAutoCheckpointUntilFrame = -1;
+                    }
+                }
+                return this.frameIndex;
+            } catch (err) {
+                try {
+                    await liveRollback.restore(rebooted);
+                } catch {
+                    // Preserve original error
+                }
+                throw err;
+            }
+        });
+    }
+
+    /**
+     * Exports all flushed Flash SharedObjects (`.sol` files) without perturbing
+     * WASM linear memory or `getStateHash()`.
+     */
+    async exportSols(): Promise<Array<[string, Uint8Array]>> {
+        return this.#runExclusive(async () => {
+            const { vm, binding } = this.#requireReady();
+            const preMemLen = binding.memory.buffer.byteLength;
+            const preDelta = this.#baselineT0
+                ? encodePageDeltaRaw(
+                      this.#baselineT0,
+                      new Uint8Array(binding.memory.buffer),
+                  ).raw
+                : null;
+            const raw = JSON.parse(vm.export_sols_json()) as Array<
+                [string, number[]]
+            >;
+            if (preDelta && this.#baselineT0) {
+                if (binding.memory.buffer.byteLength === preMemLen) {
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0,
+                        preDelta,
+                        binding.memory,
+                    );
+                } else if (this.#config) {
+                    await this.#bootFreshVm(this.#config, this.#initialSols);
+                    this.#captureMemoryBaseline();
+                    const refreshed = this.#requireReady();
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0!,
+                        preDelta,
+                        refreshed.binding.memory,
+                    );
+                }
+            }
+            return raw.map(([name, bytes]): [string, Uint8Array] => [
+                name,
+                Uint8Array.from(bytes),
+            ]);
+        });
+    }
+
+    /**
+     * Imports Flash SharedObjects (`.sol` files) directly into the deterministic
+     * VM's in-memory storage backend.
+     */
+    async importSols(
+        sols: Array<[string, Uint8Array | number[]]>,
+    ): Promise<void> {
+        return this.#runExclusive(async () => {
+            const { vm } = this.#requireReady();
+            const normalized: Array<[string, number[]]> = sols.map(
+                ([name, data]) => [
+                    name,
+                    data instanceof Uint8Array ? Array.from(data) : [...data],
+                ],
+            );
+            vm.import_sols_json(JSON.stringify(normalized));
+        });
+    }
+
+    /**
+     * Deterministically rasterizes the current frame on CPU (`SoftCanvas`) into a
+     * browser/GPU-independent straight RGBA8 buffer without perturbing `getStateHash()`.
+     */
+    async renderFrameRgba(): Promise<FrameRgbaResult> {
+        return this.#runExclusive(async () => {
+            const { vm, binding } = this.#requireReady();
+            if (typeof vm.render_frame_rgba !== "function") {
+                throw new Error(
+                    "renderFrameRgba() is not supported by this WASM binding.",
+                );
+            }
+            const preMemLen = binding.memory.buffer.byteLength;
+            const preDelta = this.#baselineT0
+                ? encodePageDeltaRaw(
+                      this.#baselineT0,
+                      new Uint8Array(binding.memory.buffer),
+                  ).raw
+                : null;
+            const width = vm.stage_width();
+            const height = vm.stage_height();
+            const rgba = new Uint8Array(vm.render_frame_rgba());
+            if (preDelta && this.#baselineT0) {
+                if (binding.memory.buffer.byteLength === preMemLen) {
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0,
+                        preDelta,
+                        binding.memory,
+                    );
+                } else if (this.#config) {
+                    await this.#bootFreshVm(this.#config, this.#initialSols);
+                    this.#captureMemoryBaseline();
+                    const refreshed = this.#requireReady();
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0!,
+                        preDelta,
+                        refreshed.binding.memory,
+                    );
+                }
+            }
+            return { width, height, rgba };
+        });
+    }
+
+    releaseAllInputs(): void {
+        this.#bridge.releaseAllInputs();
+    }
+
+    getHeldInputs(): HeldInputsSnapshot {
+        return this.#bridge.getHeldInputs();
     }
 
     /**
@@ -1726,31 +2258,67 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#accumulatorMs += dt * speed;
 
                 let steps = 0;
-                const maxSteps = speed * 4;
-                while (this.#accumulatorMs >= frameMs && steps < maxSteps) {
-                    this.#accumulatorMs -= frameMs;
-                    steps++;
-                    const isLastStep =
-                        this.#accumulatorMs < frameMs || steps === maxSteps;
+                const maxSteps = Math.max(1, Math.ceil(speed * 4));
+                const playAudio = Math.abs(speed - 1) < 1e-6;
+                try {
+                    while (this.#accumulatorMs >= frameMs && steps < maxSteps) {
+                        this.#accumulatorMs -= frameMs;
+                        steps++;
+                        const isLastStep =
+                            this.#accumulatorMs < frameMs || steps === maxSteps;
 
-                    if (this.#loadedReplay && !this.#replayTakenOver) {
-                        if (!this.#replayPlaying) {
-                            this.#accumulatorMs = 0;
-                            break;
+                        if (this.#loadedReplay && !this.#replayTakenOver) {
+                            if (!this.#replayPlaying) {
+                                this.#accumulatorMs = 0;
+                                break;
+                            }
+                            if (
+                                this.frameIndex >=
+                                this.#loadedReplay.total_frames
+                            ) {
+                                this.#replayPlaying = false;
+                                this.#accumulatorMs = 0;
+                                this.#emit("replayEnd", {
+                                    totalFrames:
+                                        this.#loadedReplay.total_frames,
+                                });
+                                break;
+                            }
+                            const replayInputs =
+                                this.#replayEventsMap.get(this.frameIndex) ??
+                                [];
+                            this.stepFrame(replayInputs, {
+                                render: isLastStep,
+                                playAudio,
+                            });
+                            if (
+                                this.frameIndex >=
+                                this.#loadedReplay.total_frames
+                            ) {
+                                this.#replayPlaying = false;
+                                this.#accumulatorMs = 0;
+                                this.#emit("replayEnd", {
+                                    totalFrames:
+                                        this.#loadedReplay.total_frames,
+                                });
+                                break;
+                            }
+                        } else {
+                            const liveInputs = this.#pendingLiveInputs;
+                            this.#pendingLiveInputs = [];
+                            this.stepFrame(liveInputs, {
+                                render: isLastStep,
+                                playAudio,
+                            });
                         }
-                        if (this.frameIndex >= this.#loadedReplay.total_frames) {
-                            this.#replayPlaying = false;
-                            this.#accumulatorMs = 0;
-                            break;
-                        }
-                        const replayInputs =
-                            this.#replayEventsMap.get(this.frameIndex) ?? [];
-                        this.stepFrame(replayInputs, { render: isLastStep });
-                    } else {
-                        const liveInputs = this.#pendingLiveInputs;
-                        this.#pendingLiveInputs = [];
-                        this.stepFrame(liveInputs, { render: isLastStep });
                     }
+                    // Prevent accumulator spiral when falling behind at high playback speeds
+                    // or on slow devices by capping leftover debt to 1 frame.
+                    if (steps === maxSteps && this.#accumulatorMs > frameMs) {
+                        this.#accumulatorMs = frameMs;
+                    }
+                } catch (error) {
+                    this.#emit("error", { error, context: "liveLoop" });
                 }
             }
 
@@ -1765,6 +2333,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             cancelAnimationFrame(this.#rafId);
             this.#rafId = null;
         }
+        this.#bridge.releaseAllInputs();
     }
 
     #buildEventMapFromHeader(
@@ -1813,6 +2382,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
             seed,
             startEpochMs: replay.start_epoch_ms,
             fixedFps: replay.fixed_fps,
+            timezoneOffsetSecs: replay.timezone_offset_secs ?? 0,
+            parameters: normalizeFlashParameters(replay.parameters),
         };
         if (replay.metadata_json) {
             try {
@@ -1844,12 +2415,23 @@ export class DeterministicController implements DeterministicPlayerAPI {
         for (let f = 0; f < clampedTarget; f++) {
             const inputs = evMap.get(f) ?? [];
             const isLast = f + 1 === clampedTarget;
-            this.stepFrame(inputs, { render: isLast });
+            this.stepFrame(inputs, { render: isLast, playAudio: false });
         }
-        if (clampedTarget === 0 && this.#vm) {
+        if (clampedTarget === 0 && this.#vm && this.#binding && this.#baselineT0) {
+            const preLen = this.#binding.memory.buffer.byteLength;
             const pkt = this.#vm.render_current_frame();
             if (pkt.byteLength > 0) {
                 this.#bridge.presentPacket(pkt, { playAudio: false });
+            }
+            // Restore clean T0 linear memory after presenting the frame-0 preview so
+            // `getStateHash()` at frame 0 (and subsequent frame-by-frame stepping) stays
+            // bit-for-bit identical to a freshly `loadSwf()`'d VM with zero dirty pages.
+            if (this.#binding.memory.buffer.byteLength === preLen) {
+                const mem = new Uint8Array(this.#binding.memory.buffer);
+                mem.set(this.#baselineT0, 0);
+            } else {
+                await this.#bootFreshVm(cfg, this.#initialSols);
+                this.#captureMemoryBaseline();
             }
         }
     }

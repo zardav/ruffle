@@ -125,12 +125,16 @@ pub fn enumerate_fonts<'gc>(
     }
 
     // The output from Flash is sorted by font name (case insensitive).
-    // If two fonts have the same name (e.g. bold/italic variants),
-    // the order is nondeterministic.
-    fonts.sort_unstable_by(|a, b| {
-        a.descriptor()
-            .lowercase_name()
-            .cmp(b.descriptor().lowercase_name())
+    // Use stable sort with deterministic secondary keys so bold/italic variants
+    // sharing a lowercase name enumerate in identical order across runs/platforms.
+    fonts.sort_by(|a, b| {
+        let da = a.descriptor();
+        let db = b.descriptor();
+        da.lowercase_name()
+            .cmp(db.lowercase_name())
+            .then_with(|| da.bold().cmp(&db.bold()))
+            .then_with(|| da.italic().cmp(&db.italic()))
+            .then_with(|| da.name().cmp(db.name()))
     });
 
     let font_class = activation.avm2().classes().font;

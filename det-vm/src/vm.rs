@@ -1,14 +1,17 @@
 //! Core isolated deterministic VM (`DeterministicVm`) and rollback harness.
 
 use crate::backends::{
+    CaptureFsCommandHandle, CaptureFsCommandProvider, CaptureLogBackend, CaptureLogHandle,
     ProxyRenderBackend, ProxyRenderHandle, SyncAudioBackend, SyncAudioHandle,
     TrackedStorageBackend, TrackedStorageHandle, VirtualNavigatorBackend, VirtualNavigatorHandle,
 };
 use crate::format::{
     REPLAY_FORMAT_VERSION, ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent,
     SAVESTATE_FORMAT_VERSION, SaveStateEnvelope, StampedEvent, TLV_ASSET_MANIFEST_SHA256,
-    TLV_REPLAY_METADATA_JSON, decode_input_batch, format_hex_bytes, format_hex_u64, xxhash64,
+    TLV_PARAMETERS_JSON, TLV_REPLAY_METADATA_JSON, TLV_TIMEZONE_OFFSET_SECS, decode_input_batch,
+    format_hex_bytes, format_hex_u64, xxhash64,
 };
+use serde::Serialize;
 use ruffle_core::backend::ui::NullUiBackend;
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::determinism::{DeterministicScopeGuard, VirtualClock};
@@ -26,12 +29,38 @@ pub const DEFAULT_WASM_BUILD_ID: &str = concat!(
 
 /// Pure-Rust deterministic Ruffle VM instance with zero host/DOM handles inside
 /// its state or WASM linear memory.
+/// Deterministic canonical SWF URL derived solely from the SWF content hash so
+/// identical SWFs loaded from different origins/mirrors or raw bytes share identical
+/// `T0` linear memory and `.sol` SharedObject storage keys.
+pub fn canonical_swf_url(swf_bytes: &[u8]) -> String {
+    let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
+    format!(
+        "https://ruffle.det/{}/movie.swf",
+        format_hex_bytes(&swf_sha256)
+    )
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovieMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: f64,
+    pub num_frames: u16,
+    pub swf_version: u8,
+    pub background_color: Option<String>,
+    pub is_action_script_3: bool,
+    pub uncompressed_length: u32,
+}
+
 pub struct DeterministicVm {
     player: Arc<Mutex<Player>>,
     render_handle: ProxyRenderHandle,
     audio_handle: SyncAudioHandle,
     storage_handle: TrackedStorageHandle,
     navigator_handle: VirtualNavigatorHandle,
+    log_handle: CaptureLogHandle,
+    fscommand_handle: CaptureFsCommandHandle,
     virtual_clock: Option<VirtualClock>,
     config: DeterministicConfig,
     effective_fps: f64,
@@ -40,6 +69,8 @@ pub struct DeterministicVm {
     frame_index: u32,
     swf_sha256: [u8; 32],
     swf_url: String,
+    parameters: Vec<(String, String)>,
+    metadata: MovieMetadata,
     wasm_build_id: String,
     ruffle_commit: String,
     initial_sols: Vec<(String, Vec<u8>)>,
@@ -87,23 +118,67 @@ impl DeterministicVm {
         wasm_build_id: String,
         ruffle_commit: String,
     ) -> Result<Self, String> {
+        Self::new_with_options(
+            swf_bytes,
+            swf_url,
+            config,
+            initial_sols,
+            virtual_assets,
+            Vec::new(),
+            wasm_build_id,
+            ruffle_commit,
+        )
+    }
+
+    /// Boots a SWF deterministically with virtual assets and FlashVars (`parameters`).
+    /// When `swf_url` is empty, derives a canonical deterministic URL from `swf_sha256`
+    /// (`https://ruffle.det/<sha256>/movie.swf`) so cross-origin and raw-byte loads
+    /// share identical `T0` linear memory and `.sol` storage keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        config: DeterministicConfig,
+        initial_sols: Vec<(String, Vec<u8>)>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        parameters: Vec<(String, String)>,
+        wasm_build_id: String,
+        ruffle_commit: String,
+    ) -> Result<Self, String> {
         let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
-        let movie = SwfMovieData::from_data(swf_bytes, swf_url.to_string(), None, None)
-            .map_err(|e| format!("Invalid SWF data: {e}"))?;
+        let effective_swf_url = if swf_url.trim().is_empty() {
+            format!(
+                "https://ruffle.det/{}/movie.swf",
+                format_hex_bytes(&swf_sha256)
+            )
+        } else {
+            swf_url.to_string()
+        };
+
+        let mut movie =
+            SwfMovieData::from_data(swf_bytes, effective_swf_url.clone(), None, None)
+                .map_err(|e| format!("Invalid SWF data: {e}"))?;
+        if !parameters.is_empty() {
+            movie.append_parameters(parameters.clone());
+        }
 
         let stage_width = movie.width().to_pixels().round().max(1.0) as u32;
         let stage_height = movie.height().to_pixels().round().max(1.0) as u32;
+        let swf_frame_rate = movie.frame_rate().to_f64();
         let effective_fps = config
             .fixed_fps
             .filter(|fps| fps.is_finite() && *fps > 0.0)
             .unwrap_or_else(|| {
-                let swf_fps = movie.frame_rate().to_f64();
-                if swf_fps.is_finite() && swf_fps > 0.0 {
-                    swf_fps
+                if swf_frame_rate.is_finite() && swf_frame_rate > 0.0 {
+                    swf_frame_rate
                 } else {
                     30.0
                 }
             });
+        let num_frames = movie.num_frames();
+        let swf_version = movie.version();
+        let is_action_script_3 = movie.is_action_script_3();
+        let uncompressed_length = movie.uncompressed_len().max(0) as u32;
 
         let dimensions = ViewportDimensions {
             width: stage_width,
@@ -113,7 +188,10 @@ impl DeterministicVm {
         let (renderer, render_handle) = ProxyRenderBackend::new(dimensions);
         let (audio, audio_handle) = SyncAudioBackend::new();
         let (storage, storage_handle) = TrackedStorageBackend::new(&initial_sols);
-        let (navigator, navigator_handle) = VirtualNavigatorBackend::new(swf_url, virtual_assets);
+        let (navigator, navigator_handle) =
+            VirtualNavigatorBackend::new(&effective_swf_url, virtual_assets);
+        let (log_backend, log_handle) = CaptureLogBackend::new();
+        let (fscommand_provider, fscommand_handle) = CaptureFsCommandProvider::new();
 
         let player = PlayerBuilder::new()
             .with_movie(movie)
@@ -123,13 +201,15 @@ impl DeterministicVm {
             .with_audio(audio)
             .with_storage(Box::new(storage))
             .with_navigator(navigator)
+            .with_log(log_backend)
+            .with_fs_commands(Box::new(fscommand_provider))
             .with_ui(NullUiBackend::new())
             .with_autoplay(true)
             .build();
 
         let virtual_clock = player.lock().unwrap().virtual_clock();
 
-        // Reach deterministic post-preload baseline T0 and sweep dead preload garbage.
+        // Reach deterministic post-preload baseline T0, flush SharedObjects, and sweep GC.
         {
             let mut lock = player.lock().unwrap();
             lock.preload_blocking();
@@ -138,10 +218,30 @@ impl DeterministicVm {
             let _det_guard = virtual_clock.as_ref().map(DeterministicScopeGuard::enter);
             navigator_handle.poll_tasks();
         }
-        {
+        let background_color = {
             let mut lock = player.lock().unwrap();
+            let bg = lock
+                .background_color()
+                .map(|c| format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b));
+            lock.flush_shared_objects();
             lock.collect_all_gc();
-        }
+            bg
+        };
+
+        let metadata = MovieMetadata {
+            width: stage_width,
+            height: stage_height,
+            frame_rate: if swf_frame_rate.is_finite() && swf_frame_rate > 0.0 {
+                swf_frame_rate
+            } else {
+                effective_fps
+            },
+            num_frames,
+            swf_version,
+            background_color,
+            is_action_script_3,
+            uncompressed_length,
+        };
 
         let mut vm = Self {
             player,
@@ -149,6 +249,8 @@ impl DeterministicVm {
             audio_handle,
             storage_handle,
             navigator_handle,
+            log_handle,
+            fscommand_handle,
             virtual_clock,
             config: config.with_fixed_fps(Some(effective_fps)),
             effective_fps,
@@ -156,7 +258,9 @@ impl DeterministicVm {
             stage_height,
             frame_index: 0,
             swf_sha256,
-            swf_url: swf_url.to_string(),
+            swf_url: effective_swf_url,
+            parameters,
+            metadata,
             wasm_build_id,
             ruffle_commit,
             initial_sols,
@@ -410,10 +514,32 @@ impl DeterministicVm {
                 self.navigator_handle.asset_manifest_sha256().to_vec(),
             ));
         }
+        if self.config.timezone_offset_secs != 0 {
+            extensions.push((
+                TLV_TIMEZONE_OFFSET_SECS,
+                self.config.timezone_offset_secs.to_le_bytes().to_vec(),
+            ));
+        }
+        if !self.parameters.is_empty()
+            && let Ok(params_json) = serde_json::to_vec(&self.parameters)
+        {
+            extensions.push((TLV_PARAMETERS_JSON, params_json));
+        }
         if let Some(meta) = metadata_json
             && !meta.trim().is_empty()
         {
             extensions.push((TLV_REPLAY_METADATA_JSON, meta.as_bytes().to_vec()));
+        }
+        if self.config.timezone_offset_secs != 0 {
+            extensions.push((
+                TLV_TIMEZONE_OFFSET_SECS,
+                self.config.timezone_offset_secs.to_le_bytes().to_vec(),
+            ));
+        }
+        if !self.parameters.is_empty()
+            && let Ok(params_json) = serde_json::to_vec(&self.parameters)
+        {
+            extensions.push((TLV_PARAMETERS_JSON, params_json));
         }
 
         ReplayEnvelope {
@@ -558,14 +684,19 @@ impl DeterministicVm {
             _ => {}
         }
 
-        let cfg = DeterministicConfig::new(envelope.seed, envelope.start_epoch_ms)
+        let mut cfg = DeterministicConfig::new(envelope.seed, envelope.start_epoch_ms)
             .with_fixed_fps(Some(envelope.fixed_fps));
-        let mut vm = Self::new_with_assets(
+        if let Some(tz) = envelope.timezone_offset_secs() {
+            cfg = cfg.with_timezone_offset_secs(tz);
+        }
+        let parameters = envelope.parameters();
+        let mut vm = Self::new_with_options(
             swf_bytes,
             swf_url,
             cfg,
             envelope.initial_sols.clone(),
             virtual_assets,
+            parameters,
             wasm_build_id,
             ruffle_commit,
         )?;
@@ -659,6 +790,48 @@ impl DeterministicVm {
 
     pub fn swf_url(&self) -> &str {
         &self.swf_url
+    }
+
+    pub fn parameters(&self) -> &[(String, String)] {
+        &self.parameters
+    }
+
+    pub fn timezone_offset_secs(&self) -> i32 {
+        self.config.timezone_offset_secs
+    }
+
+    pub fn metadata(&self) -> &MovieMetadata {
+        &self.metadata
+    }
+
+    pub fn movie_metadata_json(&self) -> Result<String, String> {
+        serde_json::to_string(&self.metadata).map_err(|e| e.to_string())
+    }
+
+    /// Deterministically rasterizes the current frame on CPU via `SoftCanvas` into
+    /// `(width, height, straight_rgba_bytes)` — 100% browser/GPU-independent.
+    pub fn render_frame_rgba(&mut self) -> (u32, u32, Vec<u8>) {
+        if !self.render_handle.has_rendered() {
+            let mut lock = self.player.lock().unwrap();
+            lock.render();
+        }
+        self.render_handle.render_frame_rgba()
+    }
+
+    pub fn set_capture_traces(&mut self, enabled: bool) {
+        self.log_handle.set_enabled(enabled);
+    }
+
+    pub fn drain_traces(&mut self) -> Vec<String> {
+        self.log_handle.drain()
+    }
+
+    pub fn set_capture_fscommands(&mut self, enabled: bool) {
+        self.fscommand_handle.set_enabled(enabled);
+    }
+
+    pub fn drain_fscommands(&mut self) -> Vec<(String, String)> {
+        self.fscommand_handle.drain()
     }
 }
 

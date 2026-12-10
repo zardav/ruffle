@@ -6,7 +6,7 @@
  * Canvas, WebGL, AudioContext, or DOM event listener externrefs.
  */
 
-import type { ReplayInputEvent } from "./types.js";
+import type { HeldInputsSnapshot, ReplayInputEvent } from "./types.js";
 
 export interface ProxyMatrix {
     a: number;
@@ -585,6 +585,8 @@ function mapSwfBlendModeToCanvas(mode: number): GlobalCompositeOperation {
             return "difference";
         case 8:
             return "lighter";
+        case 11:
+            return "destination-in";
         case 12:
             return "destination-out";
         case 13:
@@ -619,6 +621,12 @@ export class CanvasAudioBridge {
         maskee: HTMLCanvasElement;
         mask: HTMLCanvasElement;
     }> = [];
+    #layerScratchStack: HTMLCanvasElement[] = [];
+    #onInput: ((ev: ReplayInputEvent) => void) | null = null;
+    #heldKeys: Map<string, { code: string; key: string; location: number }> =
+        new Map();
+    #heldMouseButtons: Set<number> = new Set();
+    #lastMousePos: [number, number] = [0, 0];
 
     attachCanvas(
         canvas: HTMLCanvasElement,
@@ -627,6 +635,7 @@ export class CanvasAudioBridge {
         this.detachCanvas();
         this.#canvas = canvas;
         this.#ctx = canvas.getContext("2d");
+        this.#onInput = onInput;
 
         const toLogical = (clientX: number, clientY: number): [number, number] => {
             const rect = canvas.getBoundingClientRect();
@@ -653,27 +662,62 @@ export class CanvasAudioBridge {
         add(canvas, "pointermove", (e) => {
             const pe = e as PointerEvent;
             const [x, y] = toLogical(pe.clientX, pe.clientY);
+            this.#lastMousePos = [x, y];
             onInput({ kind: "mouse_move", x, y });
         });
         add(canvas, "pointerdown", (e) => {
             const pe = e as PointerEvent;
             this.#unlockAudio();
+            try {
+                canvas.focus({ preventScroll: true });
+            } catch {
+                try {
+                    canvas.focus();
+                } catch {
+                    // Ignore focus errors in non-interactive test environments
+                }
+            }
+            if (typeof canvas.setPointerCapture === "function") {
+                try {
+                    canvas.setPointerCapture(pe.pointerId);
+                } catch {
+                    // Ignore synthetic PointerEvents without active pointerId
+                }
+            }
             const [x, y] = toLogical(pe.clientX, pe.clientY);
+            this.#lastMousePos = [x, y];
             const button =
                 pe.button === 0 || pe.button === 1 || pe.button === 2
                     ? pe.button
                     : 255;
+            this.#heldMouseButtons.add(button);
             onInput({ kind: "mouse_down", x, y, button });
         });
-        add(canvas, "pointerup", (e) => {
+        const handlePointerRelease = (e: Event): void => {
             const pe = e as PointerEvent;
+            if (
+                typeof canvas.hasPointerCapture === "function" &&
+                typeof canvas.releasePointerCapture === "function"
+            ) {
+                try {
+                    if (canvas.hasPointerCapture(pe.pointerId)) {
+                        canvas.releasePointerCapture(pe.pointerId);
+                    }
+                } catch {
+                    // Ignore release errors
+                }
+            }
             const [x, y] = toLogical(pe.clientX, pe.clientY);
+            this.#lastMousePos = [x, y];
             const button =
                 pe.button === 0 || pe.button === 1 || pe.button === 2
                     ? pe.button
                     : 255;
+            this.#heldMouseButtons.delete(button);
             onInput({ kind: "mouse_up", x, y, button });
-        });
+        };
+        add(canvas, "pointerup", handlePointerRelease);
+        add(canvas, "pointercancel", handlePointerRelease);
         add(canvas, "pointerleave", () => {
             onInput({ kind: "mouse_leave" });
         });
@@ -705,13 +749,24 @@ export class CanvasAudioBridge {
                 ke.preventDefault();
             }
             this.#unlockAudio();
+            const code = ke.code || "Unknown";
+            const key = ke.key || "Unknown";
+            const location = ke.location || 0;
+            this.#heldKeys.set(`${code}:${location}`, { code, key, location });
             onInput({
                 kind: "key_down",
-                code: ke.code || "Unknown",
-                key: ke.key || "Unknown",
-                location: ke.location || 0,
+                code,
+                key,
+                location,
             });
-            if (ke.key && ke.key.length === 1 && !ke.ctrlKey && !ke.metaKey) {
+            // Use `Array.from(ke.key).length === 1` so surrogate-pair astral Unicode
+            // characters (length 2 in UTF-16) emit their full codepoint cleanly.
+            if (
+                ke.key &&
+                Array.from(ke.key).length === 1 &&
+                !ke.ctrlKey &&
+                !ke.metaKey
+            ) {
                 const cp = ke.key.codePointAt(0);
                 if (cp !== undefined) {
                     onInput({ kind: "text_input", codepoint: cp });
@@ -720,22 +775,82 @@ export class CanvasAudioBridge {
         });
         add(canvas, "keyup", (e) => {
             const ke = e as KeyboardEvent;
+            const code = ke.code || "Unknown";
+            const key = ke.key || "Unknown";
+            const location = ke.location || 0;
+            this.#heldKeys.delete(`${code}:${location}`);
             onInput({
                 kind: "key_up",
-                code: ke.code || "Unknown",
-                key: ke.key || "Unknown",
-                location: ke.location || 0,
+                code,
+                key,
+                location,
             });
         });
         add(canvas, "focus", () => onInput({ kind: "focus_gained" }));
-        add(canvas, "blur", () => onInput({ kind: "focus_lost" }));
+        add(canvas, "blur", () => {
+            this.releaseAllInputs();
+            onInput({ kind: "focus_lost" });
+        });
+        if (typeof window !== "undefined") {
+            add(window, "blur", () => {
+                this.releaseAllInputs();
+            });
+        }
+        if (typeof document !== "undefined") {
+            add(document, "visibilitychange", () => {
+                if (document.hidden) {
+                    this.releaseAllInputs();
+                }
+            });
+        }
+    }
+
+    getHeldInputs(): HeldInputsSnapshot {
+        return {
+            keys: Array.from(this.#heldKeys.values()).map((k) => ({ ...k })),
+            mouseButtons: Array.from(this.#heldMouseButtons.values()).sort(
+                (a, b) => a - b,
+            ),
+        };
+    }
+
+    releaseAllInputs(): void {
+        const emit = this.#onInput;
+        if (this.#heldKeys.size > 0) {
+            const held = Array.from(this.#heldKeys.values());
+            this.#heldKeys.clear();
+            if (emit) {
+                for (const k of held) {
+                    emit({
+                        kind: "key_up",
+                        code: k.code,
+                        key: k.key,
+                        location: k.location,
+                    });
+                }
+            }
+        }
+        if (this.#heldMouseButtons.size > 0) {
+            const buttons = Array.from(this.#heldMouseButtons.values()).sort(
+                (a, b) => a - b,
+            );
+            this.#heldMouseButtons.clear();
+            if (emit) {
+                const [x, y] = this.#lastMousePos;
+                for (const button of buttons) {
+                    emit({ kind: "mouse_up", x, y, button });
+                }
+            }
+        }
     }
 
     detachCanvas(): void {
+        this.releaseAllInputs();
         for (const fn of this.#cleanupListeners) {
             fn();
         }
         this.#cleanupListeners = [];
+        this.#onInput = null;
         this.#canvas = null;
         this.#ctx = null;
     }
@@ -1015,6 +1130,9 @@ export class CanvasAudioBridge {
                     const m = cmd.matrix;
                     ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
                     for (const path of shape.paths) {
+                        if (capturingMask && path.kind !== "fill") {
+                            continue;
+                        }
                         if (!capturingMask) {
                             ctx.beginPath();
                         }
@@ -1084,6 +1202,57 @@ export class CanvasAudioBridge {
                 case "blend": {
                     if (isSuppressed) {
                         break;
+                    }
+                    if (
+                        cmd.mode === 2 &&
+                        typeof document !== "undefined" &&
+                        this.#stageWidth > 0 &&
+                        this.#stageHeight > 0
+                    ) {
+                        // BlendMode::Layer isolates inner Erase/Alpha blends into a transparent
+                        // offscreen layer before compositing onto the parent canvas.
+                        let layerCanvas = this.#layerScratchStack[alphaMaskDepth];
+                        if (!layerCanvas) {
+                            layerCanvas = document.createElement("canvas");
+                            this.#layerScratchStack[alphaMaskDepth] = layerCanvas;
+                        }
+                        if (
+                            layerCanvas.width !== this.#stageWidth ||
+                            layerCanvas.height !== this.#stageHeight
+                        ) {
+                            layerCanvas.width = this.#stageWidth;
+                            layerCanvas.height = this.#stageHeight;
+                        }
+                        const lctx = layerCanvas.getContext("2d");
+                        if (lctx) {
+                            const outerMatrix =
+                                typeof ctx.getTransform === "function"
+                                    ? ctx.getTransform()
+                                    : null;
+                            lctx.save();
+                            lctx.setTransform(1, 0, 0, 1, 0, 0);
+                            lctx.globalCompositeOperation = "source-over";
+                            lctx.clearRect(
+                                0,
+                                0,
+                                this.#stageWidth,
+                                this.#stageHeight,
+                            );
+                            if (outerMatrix) {
+                                lctx.setTransform(outerMatrix);
+                            }
+                            this.#execCommands(
+                                lctx,
+                                cmd.commands,
+                                alphaMaskDepth + 1,
+                            );
+                            lctx.restore();
+                            ctx.save();
+                            ctx.setTransform(1, 0, 0, 1, 0, 0);
+                            ctx.drawImage(layerCanvas, 0, 0);
+                            ctx.restore();
+                            break;
+                        }
                     }
                     ctx.save();
                     ctx.globalCompositeOperation = mapSwfBlendModeToCanvas(
@@ -1341,6 +1510,7 @@ export class CanvasAudioBridge {
         this.detachCanvas();
         this.clearResources();
         this.#alphaMaskScratchPairs = [];
+        this.#layerScratchStack = [];
         if (this.#audioCtx) {
             void this.#audioCtx.close();
             this.#audioCtx = null;

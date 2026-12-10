@@ -19,7 +19,9 @@ use ruffle_core::backend::navigator::{
     ErrorResponse, NavigationMethod, NavigatorBackend, OwnedFuture, Request, SuccessResponse,
     async_return, create_specific_fetch_error,
 };
+use ruffle_core::backend::log::LogBackend;
 use ruffle_core::backend::storage::StorageBackend;
+use ruffle_core::external::FsCommandProvider;
 use ruffle_core::impl_audio_mixer_backend;
 use ruffle_core::loader::Error as LoaderError;
 use ruffle_core::socket::{ConnectionState, SocketAction, SocketHandle};
@@ -42,6 +44,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;
@@ -674,7 +677,9 @@ pub struct ProxyRenderState {
     dirty_bitmaps: BTreeSet<u32>,
     freed_shapes: BTreeSet<u32>,
     freed_bitmaps: BTreeSet<u32>,
+    has_rendered: bool,
     last_clear: ProxyColor,
+    last_commands: Vec<ProxyCommand>,
     last_commands_bin: Vec<u8>,
     last_render_digest: u64,
 }
@@ -691,12 +696,14 @@ impl ProxyRenderState {
             dirty_bitmaps: BTreeSet::new(),
             freed_shapes: BTreeSet::new(),
             freed_bitmaps: BTreeSet::new(),
+            has_rendered: false,
             last_clear: ProxyColor {
                 r: 255,
                 g: 255,
                 b: 255,
                 a: 255,
             },
+            last_commands: Vec::new(),
             last_commands_bin: vec![0, 0, 0, 0],
             last_render_digest: 0,
         }
@@ -723,6 +730,58 @@ impl ProxyRenderHandle {
 
     pub fn last_render_digest(&self) -> u64 {
         self.state.lock().unwrap().last_render_digest
+    }
+
+    pub fn has_rendered(&self) -> bool {
+        self.state.lock().unwrap().has_rendered
+    }
+
+    pub fn last_clear_hex(&self) -> String {
+        let c = self.state.lock().unwrap().last_clear;
+        format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+    }
+
+    /// Deterministically rasterizes the latest frame on CPU via `SoftCanvas` and returns
+    /// `(width, height, straight_rgba_bytes)` — 100% browser/GPU-independent.
+    pub fn render_frame_rgba(&self) -> (u32, u32, Vec<u8>) {
+        let st = self.state.lock().unwrap();
+        let width = st.dimensions.width.max(1);
+        let height = st.dimensions.height.max(1);
+        let pixel_count = (width as usize) * (height as usize);
+        let mut rgba = vec![0u8; pixel_count * 4];
+        if st.last_clear.a > 0 {
+            let a = u16::from(st.last_clear.a);
+            let pr = ((u16::from(st.last_clear.r) * a + 127) / 255) as u8;
+            let pg = ((u16::from(st.last_clear.g) * a + 127) / 255) as u8;
+            let pb = ((u16::from(st.last_clear.b) * a + 127) / 255) as u8;
+            let px = [pr, pg, pb, st.last_clear.a];
+            for chunk in rgba.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px);
+            }
+        }
+        let bounds = PixelRegion::for_whole_size(width, height);
+        {
+            let mut canvas = SoftCanvas::new(width, height, bounds, &mut rgba);
+            rasterize_commands(
+                &mut canvas,
+                &st.last_commands,
+                &st.shapes,
+                &st.bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+            );
+        }
+        // Convert premultiplied RGBA from SoftCanvas back to straight RGBA for ImageData/PNG callers.
+        for chunk in rgba.chunks_exact_mut(4) {
+            let a = chunk[3];
+            if a > 0 && a < 255 {
+                let af = f32::from(a);
+                chunk[0] = ((f32::from(chunk[0]) * 255.0) / af).round().clamp(0.0, 255.0) as u8;
+                chunk[1] = ((f32::from(chunk[1]) * 255.0) / af).round().clamp(0.0, 255.0) as u8;
+                chunk[2] = ((f32::from(chunk[2]) * 255.0) / af).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        (width, height, rgba)
     }
 
     pub fn resource_counts(&self) -> (usize, usize) {
@@ -1067,7 +1126,7 @@ impl<'a> SoftCanvas<'a> {
         {
             return;
         }
-        if sa == 0 && mode != (BlendMode::Erase as u8) {
+        if sa == 0 && mode != (BlendMode::Alpha as u8) {
             return;
         }
         let off = pix_idx * 4;
@@ -1091,7 +1150,7 @@ impl<'a> SoftCanvas<'a> {
         {
             return;
         }
-        if pa == 0 && mode != (BlendMode::Erase as u8) {
+        if pa == 0 && mode != (BlendMode::Alpha as u8) {
             return;
         }
         let off = pix_idx * 4;
@@ -1875,12 +1934,47 @@ fn rasterize_commands(
                 }
             }
             ProxyCommand::Blend { mode, commands } => {
-                let sub_mode = if *mode == BlendMode::Layer as u8 {
-                    blend_mode
+                if *mode == BlendMode::Layer as u8 {
+                    let len = (canvas.width * canvas.height * 4) as usize;
+                    let bounds =
+                        PixelRegion::for_whole_size(canvas.width as u32, canvas.height as u32);
+                    let mut layer_buf = vec![0u8; len];
+                    {
+                        let mut layer_canvas = SoftCanvas::new(
+                            canvas.width as u32,
+                            canvas.height as u32,
+                            bounds,
+                            &mut layer_buf,
+                        );
+                        rasterize_commands(
+                            &mut layer_canvas,
+                            commands,
+                            shapes,
+                            bitmaps,
+                            parent_matrix,
+                            BlendMode::Normal as u8,
+                        );
+                    }
+                    for y in canvas.clip_y0..canvas.clip_y1 {
+                        for x in canvas.clip_x0..canvas.clip_x1 {
+                            let off = ((y * canvas.width + x) as usize) * 4;
+                            let a = layer_buf[off + 3];
+                            if a > 0 || blend_mode == BlendMode::Alpha as u8 {
+                                canvas.blend_premul(
+                                    x,
+                                    y,
+                                    layer_buf[off],
+                                    layer_buf[off + 1],
+                                    layer_buf[off + 2],
+                                    a,
+                                    blend_mode,
+                                );
+                            }
+                        }
+                    }
                 } else {
-                    *mode
-                };
-                rasterize_commands(canvas, commands, shapes, bitmaps, parent_matrix, sub_mode);
+                    rasterize_commands(canvas, commands, shapes, bitmaps, parent_matrix, *mode);
+                }
             }
             ProxyCommand::RenderAlphaMask { maskee, mask } => {
                 let len = (canvas.width * canvas.height * 4) as usize;
@@ -2076,7 +2170,7 @@ impl RenderBackend for ProxyRenderBackend {
                     let pg = ((u16::from(entry.clear.g) * a + 127) / 255) as u8;
                     let pb = ((u16::from(entry.clear.b) * a + 127) / 255) as u8;
                     let px = [pr, pg, pb, entry.clear.a];
-                    for chunk in dst_rgba.as_chunks_mut::<4>().0 {
+                    for chunk in dst_rgba.chunks_exact_mut(4) {
                         chunk.copy_from_slice(&px);
                     }
                 }
@@ -2117,7 +2211,9 @@ impl RenderBackend for ProxyRenderBackend {
         let digest = xxhash64(&digest_buf, 0x5246_5244);
 
         let mut st = self.state.lock().unwrap();
+        st.has_rendered = true;
         st.last_clear = clear_proxy;
+        st.last_commands = converted;
         st.last_commands_bin = cmd_bin;
         st.last_render_digest = digest;
     }
@@ -2609,6 +2705,15 @@ impl VirtualNavigatorBackend {
             if let Some(bytes) = self.assets.get(rel_path) {
                 return Some((full.to_string(), bytes.clone()));
             }
+            if let Some((base_dir, _)) = self.base_url.path().rsplit_once('/') {
+                let trimmed_dir = base_dir.trim_start_matches('/');
+                if !trimmed_dir.is_empty()
+                    && let Some(dir_rel) = rel_path.strip_prefix(&format!("{trimmed_dir}/"))
+                    && let Some(bytes) = self.assets.get(dir_rel)
+                {
+                    return Some((full.to_string(), bytes.clone()));
+                }
+            }
             if let Some(file_name) = rel_path.rsplit('/').next()
                 && !file_name.is_empty()
             {
@@ -2690,6 +2795,115 @@ impl NavigatorBackend for VirtualNavigatorBackend {
     }
 }
 
+
+
+/// Opt-in zero-overhead AVM `trace()` capture backend. When disabled (default),
+/// `avm_trace()` performs zero heap allocations inside WASM linear memory.
+#[derive(Clone)]
+pub struct CaptureLogHandle {
+    enabled: Arc<AtomicBool>,
+    entries: Arc<Mutex<Vec<String>>>,
+}
+
+impl CaptureLogHandle {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.entries.lock().unwrap().clear();
+        }
+    }
+
+    pub fn drain(&self) -> Vec<String> {
+        let mut lock = self.entries.lock().unwrap();
+        std::mem::take(&mut *lock)
+    }
+}
+
+pub struct CaptureLogBackend {
+    enabled: Arc<AtomicBool>,
+    entries: Arc<Mutex<Vec<String>>>,
+}
+
+impl CaptureLogBackend {
+    pub fn new() -> (Self, CaptureLogHandle) {
+        let enabled = Arc::new(AtomicBool::new(false));
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                enabled: Arc::clone(&enabled),
+                entries: Arc::clone(&entries),
+            },
+            CaptureLogHandle { enabled, entries },
+        )
+    }
+}
+
+impl LogBackend for CaptureLogBackend {
+    fn avm_trace(&self, message: &str) {
+        if self.enabled.load(Ordering::Relaxed) {
+            let mut lock = self.entries.lock().unwrap();
+            if lock.len() < 4096 {
+                lock.push(message.to_string());
+            }
+        }
+    }
+
+    fn avm_warning(&self, _message: &str) {}
+}
+
+/// Opt-in zero-overhead `fscommand()` capture provider.
+#[derive(Clone)]
+pub struct CaptureFsCommandHandle {
+    enabled: Arc<AtomicBool>,
+    entries: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl CaptureFsCommandHandle {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.entries.lock().unwrap().clear();
+        }
+    }
+
+    pub fn drain(&self) -> Vec<(String, String)> {
+        let mut lock = self.entries.lock().unwrap();
+        std::mem::take(&mut *lock)
+    }
+}
+
+pub struct CaptureFsCommandProvider {
+    enabled: Arc<AtomicBool>,
+    entries: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl CaptureFsCommandProvider {
+    pub fn new() -> (Self, CaptureFsCommandHandle) {
+        let enabled = Arc::new(AtomicBool::new(false));
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                enabled: Arc::clone(&enabled),
+                entries: Arc::clone(&entries),
+            },
+            CaptureFsCommandHandle { enabled, entries },
+        )
+    }
+}
+
+impl FsCommandProvider for CaptureFsCommandProvider {
+    fn on_fs_command(&self, command: &str, args: &str) -> bool {
+        if self.enabled.load(Ordering::Relaxed) {
+            let mut lock = self.entries.lock().unwrap();
+            if lock.len() < 1024 {
+                lock.push((command.to_string(), args.to_string()));
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2988,5 +3202,94 @@ mod tests {
             "premultiplied stroke bitmap must not be double-premultiplied, got {:?}",
             &dst[off..off + 4]
         );
+    }
+
+    #[test]
+    fn soft_canvas_alpha_and_erase_zero_source_alpha_semantics() {
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        for px in dst.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 100, 50, 255]);
+        }
+        let bounds = PixelRegion::for_whole_size(4, 4);
+        {
+            let mut canvas = SoftCanvas::new(4, 4, bounds, &mut dst);
+            // BlendMode::Alpha with sa=0 must clear destination alpha & RGB to 0
+            canvas.blend_straight(0, 0, 255, 255, 255, 0, BlendMode::Alpha as u8);
+            canvas.blend_premul(1, 0, 0, 0, 0, 0, BlendMode::Alpha as u8);
+            // BlendMode::Erase with sa=0 must leave destination intact
+            canvas.blend_straight(2, 0, 255, 255, 255, 0, BlendMode::Erase as u8);
+            canvas.blend_premul(3, 0, 0, 0, 0, 0, BlendMode::Erase as u8);
+        }
+        assert_eq!(&dst[0..4], &[0, 0, 0, 0], "Alpha sa=0 straight must clear dst");
+        assert_eq!(&dst[4..8], &[0, 0, 0, 0], "Alpha pa=0 premul must clear dst");
+        assert_eq!(&dst[8..12], &[200, 100, 50, 255], "Erase sa=0 straight must preserve dst");
+        assert_eq!(&dst[12..16], &[200, 100, 50, 255], "Erase pa=0 premul must preserve dst");
+    }
+
+    #[test]
+    fn soft_canvas_layer_blend_isolates_inner_erase_from_background() {
+        let mut dst = vec![0u8; 8 * 8 * 4];
+        let bounds = PixelRegion::for_whole_size(8, 8);
+        let shapes = BTreeMap::new();
+        let bitmaps = BTreeMap::new();
+        let full = ProxyMatrix { a: 8.0, b: 0.0, c: 0.0, d: 8.0, tx: 0.0, ty: 0.0 };
+        let hole = ProxyMatrix { a: 4.0, b: 0.0, c: 0.0, d: 4.0, tx: 2.0, ty: 2.0 };
+        let cmds = vec![
+            // Opaque green background
+            ProxyCommand::DrawRect {
+                color: ProxyColor { r: 0, g: 200, b: 0, a: 255 },
+                matrix: full,
+            },
+            // Isolated BlendMode::Layer: red fill with an Erase hole in the center
+            ProxyCommand::Blend {
+                mode: BlendMode::Layer as u8,
+                commands: vec![
+                    ProxyCommand::DrawRect {
+                        color: ProxyColor { r: 220, g: 0, b: 0, a: 255 },
+                        matrix: full,
+                    },
+                    ProxyCommand::Blend {
+                        mode: BlendMode::Erase as u8,
+                        commands: vec![ProxyCommand::DrawRect {
+                            color: ProxyColor { r: 255, g: 255, b: 255, a: 255 },
+                            matrix: hole,
+                        }],
+                    },
+                ],
+            },
+        ];
+        {
+            let mut canvas = SoftCanvas::new(8, 8, bounds, &mut dst);
+            rasterize_commands(
+                &mut canvas,
+                &cmds,
+                &shapes,
+                &bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+            );
+        }
+        // Corner (0,0): red layer sits on top of green
+        assert_eq!(&dst[0..4], &[220, 0, 0, 255]);
+        // Center (4,4): inner Erase punched through red layer only, revealing green background!
+        let center = (4 * 8 + 4) * 4;
+        assert_eq!(
+            &dst[center..center + 4],
+            &[0, 200, 0, 255],
+            "BlendMode::Layer must isolate inner Erase from background"
+        );
+    }
+
+    #[test]
+    fn virtual_navigator_resolves_relative_paths_under_canonical_sha_url() {
+        let mut assets = BTreeMap::new();
+        assets.insert("sub/data.txt".to_string(), b"hello-det".to_vec());
+        let (nav, _handle) = VirtualNavigatorBackend::new(
+            "https://ruffle.det/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/movie.swf",
+            assets,
+        );
+        let found = nav.lookup_asset("./sub/data.txt?v=1");
+        assert!(found.is_some(), "relative path under canonical SHA URL must resolve");
+        assert_eq!(found.unwrap().1, b"hello-det");
     }
 }

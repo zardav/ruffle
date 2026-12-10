@@ -20,6 +20,7 @@ import {
     gzipDecompress,
     hashBaselineT0,
     hashDirtyPages,
+    normalizeFlashParameters,
     parseReplayEnvelope,
     parseSaveStateEnvelope,
     unpremultiplyRgba,
@@ -2969,4 +2970,366 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         ctrl.destroy();
     });
 
+    it("handles unaligned subarray byteOffsets in encodePageDeltaRaw and hashDirtyPages", () => {
+        const backingA = new Uint8Array(4096 * 2 + 5);
+        const backingB = new Uint8Array(4096 * 2 + 7);
+        const baseline = backingA.subarray(1, 1 + 4096 * 2);
+        const current = backingB.subarray(3, 3 + 4096 * 2);
+        baseline.fill(0x11);
+        current.fill(0x11);
+        current[4096 + 42] = 0x99;
+
+        const { raw, dirtyPages, stateHash } = encodePageDeltaRaw(baseline, current);
+        assert.strictEqual(dirtyPages, 1);
+        assert.strictEqual(hashDirtyPages(baseline, current), stateHash);
+        assert.ok(raw.byteLength > 8);
+    });
+
+    it("round-trips timezoneOffsetSecs and FlashVars parameters TLVs in JS codec", async () => {
+        const params = normalizeFlashParameters("level=3&mode=hard&tag=a+b");
+        assert.deepStrictEqual(params, [
+            ["level", "3"],
+            ["mode", "hard"],
+            ["tag", "a b"],
+        ]);
+        const fromUsp = normalizeFlashParameters(new URLSearchParams("k=v&x=1"));
+        assert.deepStrictEqual(fromUsp, [
+            ["k", "v"],
+            ["x", "1"],
+        ]);
+
+        const repBytes = await encodeReplayEnvelope({
+            wasmBuildId: "build-tlv",
+            ruffleCommit: "abc",
+            swfSha256Hex: "aa".repeat(32),
+            seed: 42n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            totalFrames: 5,
+            initialSols: [],
+            checkpoints: [],
+            events: [],
+            timezoneOffsetSecs: -18000,
+            parameters: params,
+        });
+        const parsedRep = await parseReplayEnvelope(repBytes);
+        assert.strictEqual(parsedRep.header.timezone_offset_secs, -18000);
+        assert.deepStrictEqual(parsedRep.header.parameters, params);
+
+        const saveBytes = await encodeSaveStateEnvelope({
+            wasmBuildId: "build-tlv",
+            ruffleCommit: "abc",
+            swfSha256Hex: "aa".repeat(32),
+            frameIndex: 5,
+            seed: 42n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            rawMemLen: 65536,
+            stateHash: 0x1234n,
+            canonicalRecipe: repBytes,
+            pageDeltaGz: null,
+            sols: [],
+            timezoneOffsetSecs: 32400,
+            parameters: params,
+        });
+        const parsedSave = parseSaveStateEnvelope(saveBytes);
+        assert.strictEqual(parsedSave.header.timezone_offset_secs, 32400);
+        assert.deepStrictEqual(parsedSave.header.parameters, params);
+    });
+
+    it("P0 #1 & #2: canonical URL gives identical T0 across loads and loadReplay() leaves clean frame-0 baseline", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/date/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrlA = new DeterministicController();
+        const ctrlB = new DeterministicController();
+        const cfg = {
+            seed: 2026n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            timezoneOffsetSecs: -18000,
+            parameters: { level: "2", diff: "hard" },
+            wasmLoader: baseLoader,
+        };
+        ctrlA.configureDeterminism(cfg);
+        ctrlB.configureDeterminism(cfg);
+        await ctrlA.loadSwf(swfBytes);
+        await ctrlB.loadSwf(swfBytes, "");
+
+        assert.ok(ctrlA.metadata !== null);
+        assert.ok((ctrlA.metadata?.width ?? 0) > 0);
+        assert.strictEqual(ctrlA.getStateHash(), ctrlB.getStateHash());
+
+        const freshFrame0Hash = ctrlA.getStateHash();
+        for (let f = 0; f < 6; f++) {
+            ctrlA.stepFrame([], { render: true });
+        }
+        const freshFrame6Hash = ctrlA.getStateHash();
+        const replayBlob = await ctrlA.exportReplay();
+        const saveBlob = await ctrlA.saveStateDelta();
+
+        const loadRes = await ctrlB.loadStateDelta(saveBlob);
+        assert.strictEqual(loadRes.mode, "fast-delta");
+        assert.strictEqual(ctrlB.getStateHash(), freshFrame6Hash);
+
+        await ctrlB.loadReplay(replayBlob);
+        assert.strictEqual(ctrlB.getFrameIndex(), 0);
+        assert.strictEqual(
+            ctrlB.getStateHash(),
+            freshFrame0Hash,
+            "loadReplay() frame 0 must have zero dirty pages vs fresh loadSwf()",
+        );
+        for (let f = 0; f < 6; f++) {
+            ctrlB.stepFrame([], { render: true });
+        }
+        assert.strictEqual(
+            ctrlB.getStateHash(),
+            freshFrame6Hash,
+            "Stepping after loadReplay() must match fresh live run bit-for-bit",
+        );
+
+        ctrlA.destroy();
+        ctrlB.destroy();
+    });
+
+    it("P1 #4 & P2: rollbackAndResimulate atomicity/short-circuit/checkpoint-hygiene and multi-checkpoint seekReplay fallback", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/movieclip_state_values/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 4444n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            checkpointIntervalFrames: 4,
+            rollbackSnapshotInterval: 4,
+            wasmLoader: baseLoader,
+        });
+        await ctrl.loadSwf(swfBytes);
+        ctrl.enableRollbackBuffer(20, 4);
+
+        const cpFrames: number[] = [];
+        const unsubCp = ctrl.on("checkpoint", ({ frameIndex }) => {
+            cpFrames.push(frameIndex);
+        });
+        for (let f = 0; f < 10; f++) {
+            ctrl.stepFrame([], { render: true });
+        }
+        unsubCp();
+        assert.deepStrictEqual(cpFrames, [4, 8]);
+
+        const hashAt10 = ctrl.getStateHash();
+        await ctrl.rollbackAndResimulate(10, {});
+        assert.strictEqual(ctrl.getFrameIndex(), 10);
+        assert.strictEqual(ctrl.getStateHash(), hashAt10);
+
+        const cpDuringRollback: number[] = [];
+        ctrl.on("checkpoint", ({ frameIndex }) => cpDuringRollback.push(frameIndex));
+        await ctrl.rollbackAndResimulate(6, {
+            6: [{ kind: "mouse_move", x: 40, y: 50 }],
+        });
+        assert.ok(
+            !cpDuringRollback.includes(4),
+            "Rollback resimulation must not re-capture checkpoints <= targetFrame",
+        );
+        assert.ok(
+            cpDuringRollback.includes(8),
+            "Rollback resimulation should still capture new checkpoints > targetFrame",
+        );
+
+        const replayBlob = await ctrl.exportReplay();
+        const parsed = await parseReplayEnvelope(replayBlob);
+        assert.ok(
+            (parsed.header.checkpoints?.length ?? 0) >= 2,
+            "Expected at least 2 checkpoints at frames 4 and 8",
+        );
+        const rebuiltWithBadLatestCp = await encodeReplayEnvelope({
+            wasmBuildId: parsed.header.wasm_build_id,
+            ruffleCommit: parsed.header.ruffle_commit,
+            swfSha256Hex: parsed.header.swf_sha256,
+            seed: 4444n,
+            startEpochMs: parsed.header.start_epoch_ms,
+            fixedFps: parsed.header.fixed_fps,
+            totalFrames: parsed.header.total_frames,
+            initialSols: parsed.header.initial_sols,
+            checkpoints: [
+                {
+                    frameIndex: parsed.header.checkpoints![0]!.frame_index,
+                    stateHash: BigInt("0x" + parsed.header.checkpoints![0]!.state_hash),
+                    pageDeltaGz: parsed.checkpointDeltasGz[0]!,
+                },
+                {
+                    frameIndex: parsed.header.checkpoints![1]!.frame_index,
+                    stateHash: BigInt("0x" + parsed.header.checkpoints![1]!.state_hash),
+                    pageDeltaGz: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+                },
+            ],
+            events: parsed.header.stamped_events ?? [],
+        });
+        await ctrl.loadReplay(rebuiltWithBadLatestCp);
+        await ctrl.seekReplay(10);
+        assert.strictEqual(ctrl.getFrameIndex(), 10);
+        assert.strictEqual(
+            ctrl.getReplayState().lastSeekUsedCheckpoint,
+            true,
+            "seekReplay must fall back to earlier valid checkpoint (frame 4) when frame 8 is corrupt",
+        );
+
+        ctrl.destroy();
+    });
+
+    it("Part 4 quick wins: exportSols, renderFrameRgba, rewindFrames/seekLiveFrame, traceObserver, speeds, and held-input release", async function () {
+        this.timeout(60_000);
+        const baseLoader = makeNodeWasmLoader();
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/date/test.swf");
+        if (!baseLoader || !fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 7777n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: baseLoader,
+        });
+        const traces: string[] = [];
+        ctrl.setTraceObserver((m) => traces.push(m));
+        await ctrl.loadSwf(swfBytes);
+        ctrl.enableRollbackBuffer(20, 1);
+
+        ctrl.setReplaySpeed(0.25);
+        assert.strictEqual(ctrl.getReplayState().speed, 0.25);
+        ctrl.setReplaySpeed(8);
+        assert.strictEqual(ctrl.getReplayState().speed, 8);
+        assert.throws(() => ctrl.setReplaySpeed(0));
+        assert.throws(() => ctrl.setReplaySpeed(-2));
+
+        const seenFrames: number[] = [];
+        const offFrame = ctrl.on("frame", ({ frameIndex }) => {
+            seenFrames.push(frameIndex);
+        });
+        for (let f = 0; f < 8; f++) {
+            ctrl.stepFrame([], { render: true });
+        }
+        offFrame();
+        assert.deepStrictEqual(seenFrames, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert.ok(traces.length > 0, "traceObserver should capture AVM trace() messages");
+
+        const hashBeforeHelpers = ctrl.getStateHash();
+        const frameRgba = await ctrl.renderFrameRgba();
+        assert.strictEqual(
+            frameRgba.rgba.byteLength,
+            frameRgba.width * frameRgba.height * 4,
+        );
+        assert.strictEqual(
+            ctrl.getStateHash(),
+            hashBeforeHelpers,
+            "renderFrameRgba() must not perturb getStateHash()",
+        );
+
+        const sols0 = await ctrl.exportSols();
+        assert.strictEqual(ctrl.getStateHash(), hashBeforeHelpers);
+        assert.ok(Array.isArray(sols0));
+        await ctrl.importSols([["custom/slot", new Uint8Array([1, 2, 3, 4])]]);
+        const sols1 = await ctrl.exportSols();
+        const found = sols1.find(([k]) => k === "custom/slot");
+        assert.ok(found !== undefined);
+        assert.deepStrictEqual(Array.from(found?.[1] ?? []), [1, 2, 3, 4]);
+
+        const rewound = await ctrl.rewindFrames(3);
+        assert.strictEqual(rewound, 5);
+        assert.strictEqual(ctrl.getFrameIndex(), 5);
+        const rewound0 = await ctrl.seekLiveFrame(0);
+        assert.strictEqual(rewound0, 0);
+        assert.strictEqual(ctrl.getFrameIndex(), 0);
+
+        ctrl.destroy();
+    });
+
+    it("P1 #6 & #9: CanvasAudioBridge focuses/captures pointer, handles surrogate-pair key, auto-releases held inputs on blur", () => {
+        const listeners = new Map<string, EventListener[]>();
+        let focused = false;
+        let capturedPointerId: number | null = null;
+        let releasedPointerId: number | null = null;
+        const fakeCanvas = {
+            width: 64,
+            height: 64,
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 64, height: 64 }),
+            getContext: () => null,
+            focus: () => {
+                focused = true;
+            },
+            setPointerCapture: (id: number) => {
+                capturedPointerId = id;
+            },
+            hasPointerCapture: (id: number) => capturedPointerId === id,
+            releasePointerCapture: (id: number) => {
+                releasedPointerId = id;
+            },
+            addEventListener: (type: string, fn: EventListener) => {
+                const list = listeners.get(type) ?? [];
+                list.push(fn);
+                listeners.set(type, list);
+            },
+            removeEventListener: (type: string, fn: EventListener) => {
+                const list = listeners.get(type) ?? [];
+                const idx = list.indexOf(fn);
+                if (idx >= 0) list.splice(idx, 1);
+            },
+        } as unknown as HTMLCanvasElement;
+
+        const emitted: ReplayInputEvent[] = [];
+        const bridge = new CanvasAudioBridge();
+        bridge.attachCanvas(fakeCanvas, (ev) => emitted.push(ev));
+
+        for (const fn of listeners.get("pointerdown") ?? []) {
+            fn({ clientX: 10, clientY: 20, button: 0, pointerId: 7 } as unknown as Event);
+        }
+        assert.strictEqual(focused, true);
+        assert.strictEqual(capturedPointerId, 7);
+        assert.deepStrictEqual(bridge.getHeldInputs().mouseButtons, [0]);
+
+        for (const fn of listeners.get("keydown") ?? []) {
+            fn({
+                code: "KeyE",
+                key: "\u{1F600}",
+                location: 0,
+                ctrlKey: false,
+                metaKey: false,
+                preventDefault: () => {},
+            } as unknown as Event);
+        }
+        assert.ok(
+            emitted.some((e) => e.kind === "text_input" && e.codepoint === 0x1f600),
+            "Surrogate-pair emoji must emit text_input with full Unicode codepoint",
+        );
+        assert.strictEqual(bridge.getHeldInputs().keys.length, 1);
+
+        for (const fn of listeners.get("blur") ?? []) {
+            fn({} as Event);
+        }
+        assert.strictEqual(bridge.getHeldInputs().keys.length, 0);
+        assert.strictEqual(bridge.getHeldInputs().mouseButtons.length, 0);
+        assert.ok(emitted.some((e) => e.kind === "key_up" && e.code === "KeyE"));
+        assert.ok(emitted.some((e) => e.kind === "mouse_up" && e.button === 0));
+
+        for (const fn of listeners.get("pointerup") ?? []) {
+            fn({ clientX: 10, clientY: 20, button: 0, pointerId: 7 } as unknown as Event);
+        }
+        assert.strictEqual(releasedPointerId, 7);
+
+        bridge.destroy();
+    });
 });

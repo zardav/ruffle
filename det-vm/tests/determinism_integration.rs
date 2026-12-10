@@ -1078,3 +1078,113 @@ fn envelope_decoders_reject_corrupt_and_fuzzed_inputs_without_panicking() {
         }
     }
 }
+
+
+#[test]
+fn canonical_url_options_tlvs_render_rgba_and_trace_capture() {
+    let swf_bytes = repo_swf("avm1/date/test.swf");
+    let expected_url = ruffle_det_vm::vm::canonical_swf_url(&swf_bytes);
+    let params = vec![
+        ("level".to_string(), "4".to_string()),
+        ("player".to_string(), "alice".to_string()),
+    ];
+    let cfg = DeterministicConfig::new(0xCAFE_1234, 1_700_000_000_000)
+        .with_fixed_fps(Some(60.0))
+        .with_timezone_offset_secs(-18_000);
+
+    // Passing empty swf_url must derive the exact canonical SHA-256 URL
+    let mut vm_a = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        params.clone(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_a");
+    let mut vm_b = DeterministicVm::new_with_options(
+        &swf_bytes,
+        &expected_url,
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        params.clone(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_b");
+
+    assert_eq!(vm_a.swf_url(), expected_url);
+    assert_eq!(vm_a.swf_url(), vm_b.swf_url());
+    assert_eq!(vm_a.timezone_offset_secs(), -18_000);
+    assert_eq!(vm_a.parameters(), params.as_slice());
+
+    let meta_json = vm_a.movie_metadata_json().expect("metadata json");
+    assert!(meta_json.contains(""width""));
+    assert!(meta_json.contains(""swfVersion""));
+
+    // Opt-in trace capture: disabled by default, captures when enabled
+    vm_a.set_capture_traces(true);
+    for f in 0..5 {
+        vm_a.step_frame(&[], f == 4);
+        vm_b.step_frame(&[], f == 4);
+    }
+    assert_eq!(vm_a.logical_state_hash(), vm_b.logical_state_hash());
+    let traces_a = vm_a.drain_traces();
+    assert!(
+        !traces_a.is_empty(),
+        "avm1/date/test.swf should emit trace() output when capture is enabled"
+    );
+    assert!(
+        vm_b.drain_traces().is_empty(),
+        "trace capture must remain zero-overhead / empty when disabled"
+    );
+
+    // Bit-identical CPU RGBA rasterization
+    let (wa, ha, rgba_a) = vm_a.render_frame_rgba();
+    let (wb, hb, rgba_b) = vm_b.render_frame_rgba();
+    assert_eq!((wa, ha), (wb, hb));
+    assert_eq!(rgba_a.len(), (wa as usize) * (ha as usize) * 4);
+    assert_eq!(rgba_a, rgba_b);
+
+    // Replay & SaveState TLV round-trip preserves timezoneOffsetSecs & parameters
+    let replay_bytes = vm_a.export_replay_bytes().expect("export replay");
+    let replay_env = ReplayEnvelope::decode(&replay_bytes).expect("decode replay");
+    assert_eq!(replay_env.timezone_offset_secs(), Some(-18_000));
+    assert_eq!(replay_env.parameters(), params);
+
+    let rebuilt = DeterministicVm::rebuild_from_replay(
+        &swf_bytes,
+        "",
+        &replay_env,
+        5,
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("rebuild from replay");
+    assert_eq!(rebuilt.timezone_offset_secs(), -18_000);
+    assert_eq!(rebuilt.parameters(), params.as_slice());
+    assert_eq!(rebuilt.logical_state_hash(), vm_a.logical_state_hash());
+
+    let save_env = vm_a
+        .export_save_state_envelope(None, 0, None)
+        .expect("export save state");
+    let save_bytes = save_env.encode().expect("encode save state");
+    let save_decoded = SaveStateEnvelope::decode(&save_bytes).expect("decode save state");
+    assert_eq!(save_decoded.timezone_offset_secs(), Some(-18_000));
+    assert_eq!(save_decoded.parameters(), params);
+
+    let rebuilt_save = DeterministicVm::rebuild_from_save_state_recipe(
+        &swf_bytes,
+        "",
+        &save_decoded,
+        "test-build-v2".into(),
+        "def456".into(),
+    )
+    .expect("rebuild from save recipe");
+    assert_eq!(rebuilt_save.timezone_offset_secs(), -18_000);
+    assert_eq!(rebuilt_save.parameters(), params.as_slice());
+    assert_eq!(rebuilt_save.logical_state_hash(), vm_a.logical_state_hash());
+}

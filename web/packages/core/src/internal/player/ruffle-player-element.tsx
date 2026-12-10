@@ -13,6 +13,10 @@ import { PlayerV1Impl } from "./impl_v1.js";
 import { DeterministicController } from "../../deterministic/controller.js";
 import type {
     DeterminismConfig,
+    DeterministicEventListener,
+    DeterministicEventName,
+    FrameRgbaResult,
+    HeldInputsSnapshot,
     LoadStateResult,
     ReplayHeader,
     ReplayInputEvent,
@@ -33,6 +37,10 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     #detController: DeterministicController | null = null;
     #detCanvas: HTMLCanvasElement | null = null;
     #detLoadGeneration = 0;
+    #detReadyState: ReadyState = ReadyState.HaveNothing;
+    #detLoadedConfig: URLLoadOptions | DataLoadOptions | null = null;
+    #detTraceObserver: ((message: string) => void) | null = null;
+    #detFsCommandHandlers: Array<(command: string, args: string) => void> = [];
     #lastDetLoadOptions: string | URLLoadOptions | DataLoadOptions | null =
         null;
 
@@ -41,14 +49,36 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     set onFSCommand(value: ((command: string, args: string) => void) | null) {
+        if (this.#legacyFSCommandHandler) {
+            this.#detController?.removeFSCommandHandler(
+                this.#legacyFSCommandHandler,
+            );
+        }
         this.#legacyFSCommandHandler = value;
+        if (value) {
+            this.#detController?.addFSCommandHandler(value);
+        }
+    }
+
+    addFSCommandHandler(
+        handler: (command: string, args: string) => void,
+    ): void {
+        this.#detFsCommandHandlers.push(handler);
+        this.#detController?.addFSCommandHandler(handler);
+        this.#inner.addFSCommandHandler(handler);
     }
 
     get readyState(): ReadyState {
+        if (this.#detController) {
+            return this.#detReadyState;
+        }
         return this.#inner._readyState;
     }
 
     get metadata(): MovieMetadata | null {
+        if (this.#detController) {
+            return this.#detController.metadata;
+        }
         return this.#inner.metadata;
     }
 
@@ -90,6 +120,9 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     get loadedConfig(): URLLoadOptions | DataLoadOptions | null {
+        if (this.#detController) {
+            return this.#detLoadedConfig;
+        }
         return this.#inner.loadedConfig ?? null;
     }
 
@@ -113,6 +146,8 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
 
     disconnectedCallback(): void {
         this.#detLoadGeneration++;
+        this.#detReadyState = ReadyState.HaveNothing;
+        this.#detLoadedConfig = null;
         this.#lastDetLoadOptions = null;
         this.#detController?.destroy();
         this.#detController = null;
@@ -147,92 +182,119 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     ): Promise<void> {
         const controller = this.#requireDetController();
         this.#lastDetLoadOptions = options;
+        this.#detReadyState = ReadyState.Loading;
+        const normalizedLoadedConfig: URLLoadOptions | DataLoadOptions =
+            typeof options === "string" ? { url: options } : options;
+        const loadParams =
+            typeof options !== "string" && "parameters" in options
+                ? options.parameters
+                : undefined;
         const loadGen = ++this.#detLoadGeneration;
         const isStale = (): boolean =>
             loadGen !== this.#detLoadGeneration ||
             this.#detController !== controller;
 
-        let swfBytes: Uint8Array;
-        let swfUrl = "file:///movie.swf";
-        if (typeof options === "string") {
-            swfUrl = options;
-            const resp = await fetch(options);
-            if (isStale()) {
-                return;
-            }
-            if (!resp.ok) {
-                throw new Error(`Failed to fetch SWF (${resp.status}): ${options}`);
-            }
-            swfBytes = new Uint8Array(await resp.arrayBuffer());
-        } else if ("data" in options && options.data !== undefined) {
-            const raw = options.data;
-            if (raw instanceof Uint8Array) {
-                swfBytes = raw;
-            } else if (raw instanceof ArrayBuffer) {
-                swfBytes = new Uint8Array(raw);
-            } else if (ArrayBuffer.isView(raw)) {
-                swfBytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-            } else {
-                swfBytes = new Uint8Array(raw);
-            }
-            if (options.swfFileName) {
-                swfUrl = options.swfFileName;
-            }
-        } else if ("url" in options && options.url) {
-            swfUrl = options.url;
-            const resp = await fetch(options.url);
-            if (isStale()) {
-                return;
-            }
-            if (!resp.ok) {
-                throw new Error(`Failed to fetch SWF (${resp.status}): ${options.url}`);
-            }
-            swfBytes = new Uint8Array(await resp.arrayBuffer());
-        } else {
-            throw new Error("Deterministic load requires a SWF URL or data bytes");
-        }
-
-        if (isStale()) {
-            return;
-        }
-
-        if (typeof document !== "undefined") {
-            if (!this.#detCanvas) {
-                const canvas = document.createElement("canvas");
-                canvas.tabIndex = 0;
-                canvas.style.width = "100%";
-                canvas.style.height = "100%";
-                canvas.style.display = "block";
-                canvas.style.position = "relative";
-                canvas.style.zIndex = "1";
-                const shadowContainer =
-                    this.shadowRoot?.querySelector("#container") ?? null;
-                if (shadowContainer) {
-                    const playBtn = shadowContainer.querySelector("#play-button");
-                    if (playBtn instanceof HTMLElement) {
-                        playBtn.style.display = "none";
-                    }
-                    const unmute = shadowContainer.querySelector("#unmute-overlay");
-                    if (unmute instanceof HTMLElement) {
-                        unmute.style.display = "none";
-                    }
-                    shadowContainer.appendChild(canvas);
-                } else {
-                    this.appendChild(canvas);
+        try {
+            let swfBytes: Uint8Array;
+            if (typeof options === "string") {
+                const resp = await fetch(options);
+                if (isStale()) {
+                    return;
                 }
-                this.#detCanvas = canvas;
+                if (!resp.ok) {
+                    throw new Error(
+                        `Failed to fetch SWF (${resp.status}): ${options}`,
+                    );
+                }
+                swfBytes = new Uint8Array(await resp.arrayBuffer());
+            } else if ("data" in options && options.data !== undefined) {
+                const raw = options.data;
+                if (raw instanceof Uint8Array) {
+                    swfBytes = raw;
+                } else if (raw instanceof ArrayBuffer) {
+                    swfBytes = new Uint8Array(raw);
+                } else if (ArrayBuffer.isView(raw)) {
+                    swfBytes = new Uint8Array(
+                        raw.buffer,
+                        raw.byteOffset,
+                        raw.byteLength,
+                    );
+                } else {
+                    swfBytes = new Uint8Array(raw);
+                }
+            } else if ("url" in options && options.url) {
+                const resp = await fetch(options.url);
+                if (isStale()) {
+                    return;
+                }
+                if (!resp.ok) {
+                    throw new Error(
+                        `Failed to fetch SWF (${resp.status}): ${options.url}`,
+                    );
+                }
+                swfBytes = new Uint8Array(await resp.arrayBuffer());
+            } else {
+                throw new Error(
+                    "Deterministic load requires a SWF URL or data bytes",
+                );
             }
-            controller.attachCanvas(this.#detCanvas);
-        }
 
-        if (isStale()) {
-            return;
-        }
-        await controller.loadSwf(swfBytes, swfUrl);
-        // Only destroy if the element disconnected or replaced `#detController`;
-        // an overlapping newer `load()` shares the same active controller instance.
-        if (this.#detController !== controller) {
-            controller.destroy();
+            if (isStale()) {
+                return;
+            }
+
+            if (typeof document !== "undefined") {
+                if (!this.#detCanvas) {
+                    const canvas = document.createElement("canvas");
+                    canvas.tabIndex = 0;
+                    canvas.style.width = "100%";
+                    canvas.style.height = "100%";
+                    canvas.style.display = "block";
+                    canvas.style.position = "relative";
+                    canvas.style.zIndex = "1";
+                    const shadowContainer =
+                        this.shadowRoot?.querySelector("#container") ?? null;
+                    if (shadowContainer) {
+                        const playBtn =
+                            shadowContainer.querySelector("#play-button");
+                        if (playBtn instanceof HTMLElement) {
+                            playBtn.style.display = "none";
+                        }
+                        const unmute =
+                            shadowContainer.querySelector("#unmute-overlay");
+                        if (unmute instanceof HTMLElement) {
+                            unmute.style.display = "none";
+                        }
+                        shadowContainer.appendChild(canvas);
+                    } else {
+                        this.appendChild(canvas);
+                    }
+                    this.#detCanvas = canvas;
+                }
+                controller.attachCanvas(this.#detCanvas);
+            }
+
+            if (isStale()) {
+                return;
+            }
+            // Pass empty `swfUrl` so the deterministic VM uses `config.swfUrl` if explicitly
+            // configured or derives the canonical content-addressed URL
+            // `https://ruffle.det/<swf_sha256>/movie.swf` for cross-origin / `data:` parity.
+            await controller.loadSwf(swfBytes, "", [], loadParams);
+            if (!isStale()) {
+                this.#detLoadedConfig = normalizedLoadedConfig;
+                this.#detReadyState = ReadyState.Loaded;
+            }
+            // Only destroy if the element disconnected or replaced `#detController`;
+            // an overlapping newer `load()` shares the same active controller instance.
+            if (this.#detController !== controller) {
+                controller.destroy();
+            }
+        } catch (err) {
+            if (!isStale()) {
+                this.#detReadyState = ReadyState.HaveNothing;
+            }
+            throw err;
         }
     }
 
@@ -248,6 +310,17 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     configureDeterminism(config: DeterminismConfig): void {
         if (!this.#detController) {
             this.#detController = new DeterministicController();
+            if (this.#detTraceObserver !== null) {
+                this.#detController.setTraceObserver(this.#detTraceObserver);
+            }
+            if (this.#legacyFSCommandHandler !== null) {
+                this.#detController.addFSCommandHandler(
+                    this.#legacyFSCommandHandler,
+                );
+            }
+            for (const handler of this.#detFsCommandHandlers) {
+                this.#detController.addFSCommandHandler(handler);
+            }
         }
         this.#detController.configureDeterminism(config);
     }
@@ -299,7 +372,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         this.#requireDetController().pauseReplay();
     }
 
-    setReplaySpeed(speed: 1 | 2 | 4): void {
+    setReplaySpeed(speed: number): void {
         this.#requireDetController().setReplaySpeed(speed);
     }
 
@@ -349,6 +422,50 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
             correctedInputs,
             options,
         );
+    }
+
+    async exportSols(): Promise<Array<[string, Uint8Array]>> {
+        return await this.#requireDetController().exportSols();
+    }
+
+    async importSols(
+        sols: Array<[string, Uint8Array | number[]]>,
+    ): Promise<void> {
+        await this.#requireDetController().importSols(sols);
+    }
+
+    async renderFrameRgba(): Promise<FrameRgbaResult> {
+        return await this.#requireDetController().renderFrameRgba();
+    }
+
+    releaseAllInputs(): void {
+        this.#requireDetController().releaseAllInputs();
+    }
+
+    getHeldInputs(): HeldInputsSnapshot {
+        return this.#requireDetController().getHeldInputs();
+    }
+
+    async rewindFrames(frames: number): Promise<number> {
+        return await this.#requireDetController().rewindFrames(frames);
+    }
+
+    async seekLiveFrame(targetFrame: number): Promise<number> {
+        return await this.#requireDetController().seekLiveFrame(targetFrame);
+    }
+
+    on<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): () => void {
+        return this.#requireDetController().on(event, listener);
+    }
+
+    off<K extends DeterministicEventName>(
+        event: K,
+        listener: DeterministicEventListener<K>,
+    ): void {
+        this.#requireDetController().off(event, listener);
     }
 
     play(): void {
@@ -414,6 +531,8 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     set traceObserver(observer: ((message: string) => void) | null) {
+        this.#detTraceObserver = observer;
+        this.#detController?.setTraceObserver(observer);
         this.#inner.traceObserver = observer;
     }
 
@@ -422,6 +541,9 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     public PercentLoaded(): number {
+        if (this.#detController) {
+            return this.#detReadyState === ReadyState.Loaded ? 100 : 0;
+        }
         // [NA] This is a stub - we need to research how this is actually implemented (is it just base swf loadedBytes?)
         if (this.#inner._readyState === ReadyState.Loaded) {
             return 100;

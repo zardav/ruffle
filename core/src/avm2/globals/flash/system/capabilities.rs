@@ -59,7 +59,10 @@ pub fn get_player_type<'gc>(
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     // TODO: When should "External" be returned?
-    let player_type = if cfg!(target_family = "wasm") {
+    #[cfg(target_family = "wasm")]
+    let player_type = "PlugIn";
+    #[cfg(not(target_family = "wasm"))]
+    let player_type = if activation.context.deterministic {
         "PlugIn"
     } else {
         match activation.context.avm2.player_runtime {
