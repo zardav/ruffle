@@ -14,6 +14,7 @@ import {
 import type { MovieMetadata } from "../public/player/movie-metadata.js";
 import {
     applyPageDeltaToWasmMemory,
+    countDirtyPages,
     encodeInputBatch,
     encodePageDeltaRaw,
     encodeReplayEnvelope,
@@ -54,6 +55,8 @@ import type {
     StampedReplayEvent,
     StepFrameOptions,
     StepFramesOptions,
+    StepUntilOptions,
+    StepUntilPredicate,
     VirtualTimeSnapshot,
     WasmDetVmInstance,
 } from "./types.js";
@@ -459,6 +462,25 @@ export class DeterministicController implements DeterministicPlayerAPI {
         if (!hasOobHostCallbacks()) {
             this.#vm?.set_capture_fscommands?.(
                 this.#fsCommandHandlers.length > 0,
+            );
+        }
+    }
+
+    #withHostObserverCallbacksSuppressed<T>(fn: () => T): T {
+        const g = globalThis as Record<symbol, unknown>;
+        const prev = g[DET_HOST_CALLBACKS_SYM];
+        g[DET_HOST_CALLBACKS_SYM] = null;
+        try {
+            return fn();
+        } finally {
+            g[DET_HOST_CALLBACKS_SYM] = prev;
+        }
+    }
+
+    #assertNoInFlightOp(method: string): void {
+        if (this.#inFlightOps > 0) {
+            throw new Error(
+                `Cannot call ${method}() while an async deterministic VM operation is in progress.`,
             );
         }
     }
@@ -899,6 +921,15 @@ export class DeterministicController implements DeterministicPlayerAPI {
         inputs?: ReplayInputEvent[],
         options?: StepFrameOptions,
     ): Uint8Array | null {
+        this.#assertNoInFlightOp("stepFrame");
+        return this.#stepFrameInternal(inputs, options, false);
+    }
+
+    #stepFrameInternal(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+        internalResim: boolean = false,
+    ): Uint8Array | null {
         const { vm, binding } = this.#requireReady();
         const render = options?.render ?? true;
         const frameBefore = vm.frame_index();
@@ -927,9 +958,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
         if (effectiveInputs.length > 0) {
             this.#recordedInputsByFrame.set(frameBefore, [...effectiveInputs]);
+        } else {
+            this.#recordedInputsByFrame.delete(frameBefore);
         }
 
-        const packet = this.#withHostObserverCallbacks(() => {
+        const execStep = (): Uint8Array => {
             if (
                 effectiveInputs.length === 0 &&
                 typeof vm.step_frame_empty === "function"
@@ -950,10 +983,13 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         : "[]";
                 return vm.step_frame(inputsJson, render);
             }
-        });
+        };
+        const packet = internalResim
+            ? this.#withHostObserverCallbacksSuppressed(execStep)
+            : this.#withHostObserverCallbacks(execStep);
 
         // Legacy fallback only for older WASM bindings lacking out-of-band symbol callbacks.
-        if (!hasOobHostCallbacks()) {
+        if (!internalResim && !hasOobHostCallbacks()) {
             if (
                 this.#traceObserver !== null &&
                 typeof vm.drain_traces_json === "function"
@@ -1010,7 +1046,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
             });
             this.#lastPresentedFrame = frameAfter;
         }
-        this.#emit("frame", { frameIndex: frameAfter, rendered: presented });
+        if (!internalResim) {
+            this.#emit("frame", { frameIndex: frameAfter, rendered: presented });
+        }
         return presented ? packet : null;
     }
 
@@ -1075,21 +1113,28 @@ export class DeterministicController implements DeterministicPlayerAPI {
             typeof vm.sol_count === "function" ? vm.sol_count() : -1;
         let sols: Array<[string, number[]]> = [];
         if (solCount !== 0) {
-            sols = JSON.parse(vm.export_sols_json()) as Array<
-                [string, number[]]
-            >;
-            // Scrub any WASM heap/shadow-stack allocations caused by `export_sols_json()`.
-            if (binding.memory.buffer.byteLength === rawMemLen) {
-                applyPageDeltaToWasmMemory(this.#baselineT0, raw, binding.memory);
-            } else {
-                await this.#bootFreshVm(this.#config, this.#initialSols);
-                this.#captureMemoryBaseline();
-                const refreshed = this.#requireReady();
-                applyPageDeltaToWasmMemory(
-                    this.#baselineT0!,
-                    raw,
-                    refreshed.binding.memory,
-                );
+            try {
+                sols = JSON.parse(vm.export_sols_json()) as Array<
+                    [string, number[]]
+                >;
+            } finally {
+                // Scrub any WASM heap/shadow-stack allocations caused by `export_sols_json()`.
+                if (binding.memory.buffer.byteLength === rawMemLen) {
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0,
+                        raw,
+                        binding.memory,
+                    );
+                } else {
+                    await this.#bootFreshVm(this.#config, this.#initialSols);
+                    this.#captureMemoryBaseline();
+                    const refreshed = this.#requireReady();
+                    applyPageDeltaToWasmMemory(
+                        this.#baselineT0!,
+                        raw,
+                        refreshed.binding.memory,
+                    );
+                }
             }
         }
 
@@ -1350,6 +1395,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             recipeHeader,
                             vm.frame_index(),
                         );
+                    } else {
+                        this.#recordedInputsByFrame.clear();
                     }
                     this.#clearReplayState();
                     this.#recordedCheckpoints = [];
@@ -1552,6 +1599,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const prevBaselineT0Hash = this.#baselineT0Hash;
         const prevBaselineT0HashHex = this.#baselineT0HashHex;
         const prevBridgeResourcesT0 = this.#bridgeResourcesT0;
+        const prevLastPresentedFrame = this.#lastPresentedFrame;
         const prevMemView = new Uint8Array(binding.memory.buffer);
         const prevMemLen = prevMemView.byteLength;
         const prevDelta = prevBaselineT0
@@ -1619,6 +1667,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 );
                 this.#bridge.restoreResources(prevBridgeResources);
                 this.#bridge.rePresentLastPacket();
+                this.#lastPresentedFrame = prevLastPresentedFrame;
             },
         };
     }
@@ -1838,10 +1887,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         for (let f = bestFrame; f < clamped; f++) {
                             const inputs = this.#replayEventsMap.get(f) ?? [];
                             const isLast = f + 1 === clamped;
-                            this.stepFrame(inputs, {
-                                render: isLast,
-                                playAudio: false,
-                            });
+                            this.#stepFrameInternal(
+                                inputs,
+                                {
+                                    render: isLast,
+                                    playAudio: false,
+                                },
+                                true,
+                            );
                         }
                         this.#lastSeekUsedCheckpoint = true;
                         return;
@@ -2049,9 +2102,13 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         const frameInputs =
                             this.#recordedInputsByFrame.get(f) ?? [];
                         const isFinal = f + 1 === currentFrame;
-                        this.stepFrame(frameInputs, {
-                            render: isFinal || renderIntermediate,
-                        });
+                        this.#stepFrameInternal(
+                            frameInputs,
+                            {
+                                render: isFinal || renderIntermediate,
+                            },
+                            true,
+                        );
                     }
                 } finally {
                     this.#suppressAutoCheckpointUntilFrame = -1;
@@ -2234,10 +2291,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             const frameInputs =
                                 this.#recordedInputsByFrame.get(f) ?? [];
                             const isFinal = f + 1 === clamped;
-                            this.stepFrame(frameInputs, {
-                                render: isFinal,
-                                playAudio: false,
-                            });
+                            this.#stepFrameInternal(
+                                frameInputs,
+                                {
+                                    render: isFinal,
+                                    playAudio: false,
+                                },
+                                true,
+                            );
                         }
                     } finally {
                         this.#suppressAutoCheckpointUntilFrame = -1;
@@ -2317,19 +2378,53 @@ export class DeterministicController implements DeterministicPlayerAPI {
         sols: Array<[string, Uint8Array | number[]]>,
     ): Promise<void> {
         return this.#runExclusive(async () => {
-            const { vm } = this.#requireReady();
+            const { vm, binding } = this.#requireReady();
             const normalized = normalizeSolsList(sols);
             if (vm.frame_index() === 0 && this.#config) {
-                this.#initialSols = mergeSolsLists(
-                    this.#initialSols,
-                    normalized,
-                );
-                await this.#bootFreshVm(this.#config, this.#initialSols);
-                this.#captureMemoryBaseline();
-                this.#bridgeResourcesT0 = null;
-                this.#recordedCheckpoints = [];
-                this.#rollbackRing = [];
-                return;
+                const liveRollback = this.#captureLiveRollbackSnapshot(binding);
+                try {
+                    const mergedInitialSols = mergeSolsLists(
+                        this.#initialSols,
+                        normalized,
+                    );
+                    this.#initialSols = mergedInitialSols;
+                    this.#clearReplayState();
+                    this.#recordedCheckpoints = [];
+                    this.#rollbackRing = [];
+                    this.#bridge.clearResources();
+                    await this.#bootFreshVm(this.#config, this.#initialSols);
+                    this.captureBaseline();
+                    if (this.#vm && this.#binding && this.#baselineT0) {
+                        const preLen = this.#binding.memory.buffer.byteLength;
+                        const pkt = this.#vm.render_current_frame();
+                        if (pkt.byteLength > 0) {
+                            this.#bridge.presentPacket(pkt, {
+                                playAudio: false,
+                            });
+                            this.#lastPresentedFrame = 0;
+                        }
+                        if (this.#binding.memory.buffer.byteLength === preLen) {
+                            new Uint8Array(this.#binding.memory.buffer).set(
+                                this.#baselineT0,
+                                0,
+                            );
+                        } else {
+                            await this.#bootFreshVm(
+                                this.#config,
+                                this.#initialSols,
+                            );
+                            this.#captureMemoryBaseline();
+                        }
+                    }
+                    return;
+                } catch (err) {
+                    try {
+                        await liveRollback.restore(true);
+                    } catch {
+                        // Preserve original importSols failure
+                    }
+                    throw err;
+                }
             }
             vm.import_sols_json(JSON.stringify(normalized));
         });
@@ -2392,27 +2487,72 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * headless stepping, QA sweeps, or RL rollouts. Returns the new `frameIndex`.
      */
     stepFrames(count: number, options?: StepFramesOptions): number {
+        this.#assertNoInFlightOp("stepFrames");
         const steps = Math.max(0, Math.floor(count));
         const renderLastOnly = options?.renderLastOnly ?? true;
         const playAudio = options?.playAudio ?? false;
         for (let i = 0; i < steps; i++) {
             const render = renderLastOnly ? i === steps - 1 : true;
-            this.stepFrame([], { render, playAudio });
+            this.#stepFrameInternal([], { render, playAudio }, false);
         }
         return this.frameIndex;
     }
 
     /**
-     * Advances the VM forward until `frameIndex >= targetFrame`.
-     * No-op if already at or past `targetFrame`. Returns the resulting `frameIndex`.
+     * Advances the VM forward until `frameIndex >= targetFrame` (when given a number)
+     * or until `predicate(ctx)` returns `true` (bounded by `options.maxFrames`, default `60_000`).
+     * No-op if the target/predicate is already satisfied. Returns the resulting `frameIndex`.
      */
-    stepUntil(targetFrame: number, options?: StepFramesOptions): number {
-        const target = Math.max(0, Math.floor(targetFrame));
-        const current = this.frameIndex;
-        if (target <= current) {
-            return current;
+    stepUntil(
+        targetOrPredicate: number | StepUntilPredicate,
+        options?: StepUntilOptions,
+    ): number {
+        this.#assertNoInFlightOp("stepUntil");
+        if (typeof targetOrPredicate === "number") {
+            const target = Math.max(0, Math.floor(targetOrPredicate));
+            const current = this.frameIndex;
+            if (target <= current) {
+                return current;
+            }
+            return this.stepFrames(target - current, options);
         }
-        return this.stepFrames(target - current, options);
+        const renderLastOnly = options?.renderLastOnly ?? true;
+        const playAudio = options?.playAudio ?? false;
+        const maxFrames = Math.max(
+            0,
+            Math.floor(options?.maxFrames ?? 60_000),
+        );
+        const makeCtx = () => {
+            const vt = this.getVirtualTimeMs();
+            return {
+                frameIndex: vt.frameIndex,
+                elapsedMs: vt.elapsedMs,
+                epochMs: vt.epochMs,
+            };
+        };
+        if (targetOrPredicate(makeCtx())) {
+            return this.frameIndex;
+        }
+        let stepped = 0;
+        while (stepped < maxFrames) {
+            this.#stepFrameInternal(
+                [],
+                { render: !renderLastOnly, playAudio },
+                false,
+            );
+            stepped++;
+            if (targetOrPredicate(makeCtx())) {
+                break;
+            }
+        }
+        if (renderLastOnly && stepped > 0 && this.#vm) {
+            const pkt = this.#vm.render_current_frame();
+            if (pkt.byteLength > 0) {
+                this.#bridge.presentPacket(pkt, { playAudio });
+                this.#lastPresentedFrame = this.frameIndex;
+            }
+        }
+        return this.frameIndex;
     }
 
     /**
@@ -2458,32 +2598,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         let dirtyPageCount = 0;
         if (this.#baselineT0 && this.#binding) {
             const mem = new Uint8Array(this.#binding.memory.buffer);
-            const pages = Math.ceil(mem.byteLength / 4096);
-            const baseLen = this.#baselineT0.byteLength;
-            for (let p = 0; p < pages; p++) {
-                const off = p * 4096;
-                const end = Math.min(off + 4096, mem.byteLength);
-                let dirty = false;
-                if (end <= baseLen) {
-                    for (let i = off; i < end; i++) {
-                        if (mem[i] !== this.#baselineT0[i]) {
-                            dirty = true;
-                            break;
-                        }
-                    }
-                } else {
-                    for (let i = off; i < end; i++) {
-                        const baseByte = i < baseLen ? this.#baselineT0[i] : 0;
-                        if (mem[i] !== baseByte) {
-                            dirty = true;
-                            break;
-                        }
-                    }
-                }
-                if (dirty) {
-                    dirtyPageCount++;
-                }
-            }
+            dirtyPageCount = countDirtyPages(this.#baselineT0, mem);
         }
         let rollbackRingBytes = 0;
         for (const slot of this.#rollbackRing) {
@@ -2747,7 +2862,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
         for (let f = 0; f < clampedTarget; f++) {
             const inputs = evMap.get(f) ?? [];
             const isLast = f + 1 === clampedTarget;
-            this.stepFrame(inputs, { render: isLast, playAudio: false });
+            this.#stepFrameInternal(
+                inputs,
+                { render: isLast, playAudio: false },
+                true,
+            );
         }
         if (clampedTarget === 0 && this.#vm && this.#binding && this.#baselineT0) {
             const preLen = this.#binding.memory.buffer.byteLength;

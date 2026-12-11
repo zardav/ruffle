@@ -303,6 +303,27 @@ export function encodePageDeltaRaw(
 /**
  * Fast xxHash64 over only dirty 4 KB pages vs `baseline` without allocating a delta buffer.
  */
+/**
+ * Counts how many 4 KB pages in `current` differ from `baseline` using the
+ * 32-bit word-aligned `pagesEqual` fast path (zero allocations).
+ */
+export function countDirtyPages(
+    baseline: Uint8Array,
+    current: Uint8Array,
+): number {
+    const effLen = effectiveMemoryLength(baseline, current);
+    const totalPages = Math.ceil(effLen / PAGE_SIZE);
+    let dirty = 0;
+    for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
+        const start = pageIdx * PAGE_SIZE;
+        const end = Math.min(start + PAGE_SIZE, effLen);
+        if (!pagesEqual(baseline, current, start, end)) {
+            dirty++;
+        }
+    }
+    return dirty;
+}
+
 export function hashDirtyPages(
     baseline: Uint8Array,
     current: Uint8Array,

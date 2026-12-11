@@ -203,6 +203,19 @@ export interface StepFramesOptions {
     playAudio?: boolean;
 }
 
+export interface StepUntilContext {
+    frameIndex: number;
+    elapsedMs: number;
+    epochMs: number;
+}
+
+export type StepUntilPredicate = (ctx: StepUntilContext) => boolean;
+
+export interface StepUntilOptions extends StepFramesOptions {
+    /** Safety ceiling on frames executed when stepping with a predicate (defaults to `60_000`). */
+    maxFrames?: number;
+}
+
 export interface DeterministicMemoryStats {
     wasmBytes: number;
     baselineT0Bytes: number;
@@ -411,7 +424,10 @@ export interface DeterministicPlayerAPI {
         listener: DeterministicEventListener<K>,
     ): void;
     stepFrames(count: number, options?: StepFramesOptions): number;
-    stepUntil(targetFrame: number, options?: StepFramesOptions): number;
+    stepUntil(
+        targetOrPredicate: number | StepUntilPredicate,
+        options?: StepUntilOptions,
+    ): number;
     getRecordedEvents(fromFrame?: number, toFrame?: number): StampedReplayEvent[];
     getMemoryStats(): DeterministicMemoryStats;
     getVirtualTimeMs(): VirtualTimeSnapshot;

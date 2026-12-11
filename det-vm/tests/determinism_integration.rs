@@ -1304,3 +1304,62 @@ fn virtual_time_and_resource_counts_match_across_peers() {
         "bitmap_data_copypixels should register live render resources"
     );
 }
+
+
+#[test]
+fn render_frame_rgba_is_observation_pure_on_native() {
+    let swf_bytes = repo_swf("avm1/bitmap_data_copypixels/test.swf");
+    let cfg = DeterministicConfig::new(0x99AA_BBCC, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    let mut vm_a = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_a");
+    let mut vm_b = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm_b");
+
+    // Render frame 1, then advance frame 2 headlessly (render = false) so live display list
+    // differs from the last rendered frame's cached digest.
+    vm_a.step_frame(&[], true);
+    vm_b.step_frame(&[], true);
+    vm_a.step_frame(&[], false);
+    vm_b.step_frame(&[], false);
+    assert_eq!(vm_a.logical_state_hash(), vm_b.logical_state_hash());
+
+    // Calling render_frame_rgba() ONLY on vm_a must return fresh pixels without mutating
+    // last_clear / last_commands_bin / last_render_digest or subsequent logical_state_hash().
+    let (w, h, rgba) = vm_a.render_frame_rgba();
+    assert!(w > 0 && h > 0);
+    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    assert_eq!(
+        vm_a.logical_state_hash(),
+        vm_b.logical_state_hash(),
+        "render_frame_rgba() must not perturb logical_state_hash immediately"
+    );
+
+    // Stepping another headless frame recomputes logical_state_hash from last_render_digest;
+    // vm_a and vm_b must remain identical.
+    vm_a.step_frame(&[], false);
+    vm_b.step_frame(&[], false);
+    assert_eq!(
+        vm_a.logical_state_hash(),
+        vm_b.logical_state_hash(),
+        "render_frame_rgba() must not mutate last_render_digest on native"
+    );
+}

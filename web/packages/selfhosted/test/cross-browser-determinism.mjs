@@ -954,7 +954,7 @@ try {
                     frameEvents++;
                 });
                 pUrl.stepFrames(4, { renderLastOnly: false });
-                pUrl.stepUntil(6, { renderLastOnly: false });
+                pUrl.stepUntil((ctx) => ctx.frameIndex === 6, { renderLastOnly: false });
                 pData.stepFrames(6, { renderLastOnly: false });
                 off();
 
@@ -963,9 +963,11 @@ try {
                 const vtime = pUrl.getVirtualTimeMs();
                 const memStats = pUrl.getMemoryStats();
 
-                // Cross-load fast-delta save state transfer (delta-only RFSS from URL -> Data player!)
+                // Record a stray future input on pData, then load delta-only save from pUrl -> must clear stale events!
+                pData.stepFrame([{ kind: "mouse_move", x: 11, y: 22 }], { render: true });
                 const saveBlob = await pUrl.saveStateDelta({ includeRecipe: false });
                 const loadRes = await pData.loadStateDelta(saveBlob);
+                const eventsAfterDeltaOnly = pData.getRecordedEvents().length;
 
                 // Advance pUrl with render:false and pData with render:true, then verify renderFrameRgba() matches bit-for-bit!
                 pUrl.stepFrame([], { render: false });
@@ -1009,6 +1011,7 @@ try {
                     vtimeEpoch: vtime.epochMs,
                     wasmMemBytes: memStats.wasmBytes,
                     loadMode: loadRes.mode,
+                    eventsAfterDeltaOnly,
                     rgbaLen: rgbaRes.rgba.length,
                     expectedRgbaLen: rgbaRes.width * rgbaRes.height * 4,
                     rgbaMatchesPeer,
@@ -1034,6 +1037,7 @@ try {
         assert.ok(qw.wasmMemBytes > 0, `[${engine}] getMemoryStats() invalid`);
         assert.strictEqual(qw.rgbaMatchesPeer, true, `[${engine}] renderFrameRgba() after render:false diverged from rendered peer!`);
         assert.strictEqual(qw.loadMode, "fast-delta", `[${engine}] URL -> data save transfer did not use fast-delta!`);
+        assert.strictEqual(qw.eventsAfterDeltaOnly, 0, `[${engine}] delta-only loadStateDelta retained stale recorded events!`);
         assert.strictEqual(qw.rgbaLen, qw.expectedRgbaLen, `[${engine}] renderFrameRgba size mismatch`);
         assert.strictEqual(qw.hashAfterRgba, qw.hashBeforeRgba, `[${engine}] renderFrameRgba perturbed getStateHash!`);
         assert.strictEqual(qw.solsIsArray, true, `[${engine}] exportSols failed`);

@@ -679,6 +679,7 @@ pub struct ProxyRenderState {
     freed_shapes: BTreeSet<u32>,
     freed_bitmaps: BTreeSet<u32>,
     capture_rgba_commands: bool,
+    captured_rgba_clear: Option<ProxyColor>,
     captured_rgba_commands: Vec<ProxyCommand>,
     last_clear: ProxyColor,
     last_commands_bin: Vec<u8>,
@@ -698,6 +699,7 @@ impl ProxyRenderState {
             freed_shapes: BTreeSet::new(),
             freed_bitmaps: BTreeSet::new(),
             capture_rgba_commands: false,
+            captured_rgba_clear: None,
             captured_rgba_commands: Vec::new(),
             last_clear: ProxyColor {
                 r: 255,
@@ -743,6 +745,7 @@ impl ProxyRenderHandle {
     pub fn begin_rgba_capture(&self) {
         let mut st = self.state.lock().unwrap();
         st.capture_rgba_commands = true;
+        st.captured_rgba_clear = None;
         st.captured_rgba_commands.clear();
     }
 
@@ -751,17 +754,18 @@ impl ProxyRenderHandle {
     pub fn finish_rgba_capture_and_rasterize(&self) -> (u32, u32, Vec<u8>) {
         let mut st = self.state.lock().unwrap();
         st.capture_rgba_commands = false;
+        let clear = st.captured_rgba_clear.take().unwrap_or(st.last_clear);
         let commands = std::mem::take(&mut st.captured_rgba_commands);
         let width = st.dimensions.width.max(1);
         let height = st.dimensions.height.max(1);
         let pixel_count = (width as usize) * (height as usize);
         let mut rgba = vec![0u8; pixel_count * 4];
-        if st.last_clear.a > 0 {
-            let a = u16::from(st.last_clear.a);
-            let pr = ((u16::from(st.last_clear.r) * a + 127) / 255) as u8;
-            let pg = ((u16::from(st.last_clear.g) * a + 127) / 255) as u8;
-            let pb = ((u16::from(st.last_clear.b) * a + 127) / 255) as u8;
-            let px = [pr, pg, pb, st.last_clear.a];
+        if clear.a > 0 {
+            let a = u16::from(clear.a);
+            let pr = ((u16::from(clear.r) * a + 127) / 255) as u8;
+            let pg = ((u16::from(clear.g) * a + 127) / 255) as u8;
+            let pb = ((u16::from(clear.b) * a + 127) / 255) as u8;
+            let px = [pr, pg, pb, clear.a];
             for chunk in rgba.as_chunks_mut::<4>().0 {
                 chunk.copy_from_slice(&px);
             }
@@ -2213,6 +2217,14 @@ impl RenderBackend for ProxyRenderBackend {
 
         let converted = convert_command_list(&commands);
         let clear_proxy: ProxyColor = clear.into();
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.capture_rgba_commands {
+                st.captured_rgba_clear = Some(clear_proxy);
+                st.captured_rgba_commands = converted;
+                return;
+            }
+        }
         let mut cmd_bin = Vec::with_capacity(converted.len() * 48 + 4);
         encode_commands_binary(&converted, &mut cmd_bin);
 
@@ -2223,9 +2235,6 @@ impl RenderBackend for ProxyRenderBackend {
 
         let mut st = self.state.lock().unwrap();
         st.last_clear = clear_proxy;
-        if st.capture_rgba_commands {
-            st.captured_rgba_commands = converted;
-        }
         st.last_commands_bin = cmd_bin;
         st.last_render_digest = digest;
     }
@@ -2879,7 +2888,9 @@ impl LogBackend for CaptureLogBackend {
     fn avm_trace(&self, message: &str) {
         #[cfg(target_family = "wasm")]
         {
-            crate::wasm_api::det_emit_trace(message);
+            if crate::wasm_api::det_has_trace_observer() {
+                crate::wasm_api::det_emit_trace(message);
+            }
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -2964,7 +2975,9 @@ impl FsCommandProvider for CaptureFsCommandProvider {
     fn on_fs_command(&self, command: &str, args: &str) -> bool {
         #[cfg(target_family = "wasm")]
         {
-            crate::wasm_api::det_emit_fscommand(command, args);
+            if crate::wasm_api::det_has_fscommand_handler() {
+                crate::wasm_api::det_emit_fscommand(command, args);
+            }
         }
         #[cfg(not(target_family = "wasm"))]
         {

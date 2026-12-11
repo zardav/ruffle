@@ -22,6 +22,8 @@ import type {
     StampedReplayEvent,
     StepFrameOptions,
     StepFramesOptions,
+    StepUntilOptions,
+    StepUntilPredicate,
     VirtualTimeSnapshot,
 } from "../../deterministic/types.js";
 
@@ -294,8 +296,11 @@ export class PlayerV1Impl implements PlayerV1 {
         return this.#detHost.stepFrames(count, options);
     }
 
-    stepUntil(targetFrame: number, options?: StepFramesOptions): number {
-        return this.#detHost.stepUntil(targetFrame, options);
+    stepUntil(
+        targetOrPredicate: number | StepUntilPredicate,
+        options?: StepUntilOptions,
+    ): number {
+        return this.#detHost.stepUntil(targetOrPredicate, options);
     }
 
     getRecordedEvents(

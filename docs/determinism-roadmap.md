@@ -82,3 +82,26 @@ For the current architecture, binary formats (`RFRP` / `RFSS` / `RFD2`), and imp
 ### Browser Extension Bundle Support
 - **Current State**: Deterministic mode targets `@ruffle-rs/ruffle` (`web/packages/core` and `web/packages/selfhosted`); `web/packages/extension` is intentionally out of scope.
 - **Next Step**: Wire `det-vm` WASM/JS assets and CSP-compatible module instantiation into the browser extension packaging pipeline if extension-hosted deterministic playback is needed.
+
+---
+
+## 7. Additional Ergonomics, Debugging & Creator Tooling
+
+### Embedded Save-State Thumbnails (`TLV_THUMBNAIL`)
+- Reuse `renderFrameRgba()` to embed an optional downscaled PNG/WebP preview inside an `RFSS` TLV trailer so save-slot pickers can display thumbnails straight from pure-JS `inspectSaveState(blob)` without booting WASM.
+
+### Desync History Ring & Rollback Netcode Floor
+- `getStateHashHistory()` ring buffer capturing `{ frame, stateHash, logicalHash, renderDigest, audioDigest }`.
+- `diffPageDeltas(a, b)` + logical-state diff helper to pinpoint the exact diverging frame and Flash subsystem.
+- `confirmFrame(frame)` to advance the verified rollback floor and prune unneeded ring slots in long netplay matches.
+
+### Replay Editing, Splicing & `rerecordCount` Metadata
+- `trimReplay(blob, startFrame, endFrame)` for highlight clips anchored at an earlier checkpoint.
+- `setInputsForFrame(frame, inputs)` for TAS editors, plus automatic `rerecordCount` tracking on `seekLiveFrame()` / `rewindFrames()`.
+
+### Deterministic Audio PCM Tap & Headless WAV Export
+- Expose an opt-in `onAudioFrame` PCM callback or `exportReplayWav()` helper on top of the exact 44.1 kHz stereo `Float32Array` PCM already carried in `RFD2` packets for audio regression tests, soundtrack ripping, and WebCodecs muxing.
+
+### Ghost Replay Overlay & Scrubbable `RFD2` Visual Timeline
+- Lightweight "Ghost Overlay" mode rendering a saved `RFRP` replay's input overlay or semi-transparent second `CanvasAudioBridge` / `SoftCanvas` layer alongside live play for speedrunning platforms.
+- Rolling `RFD2` packet ring buffer allowing dev/TAS debuggers to scrub recent frames and inspect per-frame draw commands and display-list diffs without re-running WASM.

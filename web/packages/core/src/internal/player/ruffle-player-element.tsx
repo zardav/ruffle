@@ -27,6 +27,8 @@ import type {
     StampedReplayEvent,
     StepFrameOptions,
     StepFramesOptions,
+    StepUntilOptions,
+    StepUntilPredicate,
     VirtualTimeSnapshot,
 } from "../../deterministic/types.js";
 
@@ -477,8 +479,11 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         return this.#requireDetController().stepFrames(count, options);
     }
 
-    stepUntil(targetFrame: number, options?: StepFramesOptions): number {
-        return this.#requireDetController().stepUntil(targetFrame, options);
+    stepUntil(
+        targetOrPredicate: number | StepUntilPredicate,
+        options?: StepUntilOptions,
+    ): number {
+        return this.#requireDetController().stepUntil(targetOrPredicate, options);
     }
 
     getRecordedEvents(

@@ -21,6 +21,14 @@ use wasm_bindgen::prelude::*;
 const SLOT_SYM = Symbol.for('ruffle.det.hostCallbacks');
 const OOB_SYM = Symbol.for('ruffle.det.oobCallbacks');
 globalThis[OOB_SYM] = true;
+export function det_has_trace_observer_js() {
+    const slot = globalThis[SLOT_SYM];
+    return Boolean(slot && typeof slot.onTrace === 'function');
+}
+export function det_has_fscommand_handler_js() {
+    const slot = globalThis[SLOT_SYM];
+    return Boolean(slot && typeof slot.onFsCommand === 'function');
+}
 export function det_emit_trace_js(msg) {
     const slot = globalThis[SLOT_SYM];
     if (slot && typeof slot.onTrace === 'function') {
@@ -39,6 +47,12 @@ export function det_emit_fscommand_js(cmd, args) {
 }
 ")]
 extern "C" {
+    #[wasm_bindgen(js_name = det_has_trace_observer_js)]
+    pub(crate) fn det_has_trace_observer() -> bool;
+
+    #[wasm_bindgen(js_name = det_has_fscommand_handler_js)]
+    pub(crate) fn det_has_fscommand_handler() -> bool;
+
     #[wasm_bindgen(js_name = det_emit_trace_js)]
     pub(crate) fn det_emit_trace(msg: &str);
 

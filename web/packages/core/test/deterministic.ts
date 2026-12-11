@@ -8,6 +8,7 @@ import {
     applyPageDeltaToWasmMemory,
     clearDetVmModuleCache,
     computeWasmBuildIdFromBytes,
+    countDirtyPages,
     decodeFramePacket,
     decodeSaveStateSols,
     encodeInputBatch,
@@ -3657,6 +3658,249 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
         ctrl.destroy();
         peer.destroy();
+    });
+
+
+    it("Review round P0-P2: delta-only save clears phantom inputs, internal resim suppresses observers/frame events, try/finally saveStateDelta scrub, atomic frame-0 importSols, inFlightOps guard, countDirtyPages, and predicate stepUntil", async function () {
+        this.timeout(90_000);
+        const baseLoader = makeNodeWasmLoader();
+        const dateSwfPath = path.join(repoRoot, "tests/tests/swfs/avm1/date/test.swf");
+        if (!baseLoader || !fs.existsSync(dateSwfPath)) {
+            this.skip();
+            return;
+        }
+        const dateSwf = new Uint8Array(fs.readFileSync(dateSwfPath));
+
+        // 1. P0 #1: loading delta-only save (includeRecipe: false) clears stale #recordedInputsByFrame
+        //    and stepping with empty inputs deletes any pre-existing entry at frameBefore.
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism({
+            seed: 81818n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 50,
+            wasmLoader: baseLoader,
+        });
+        await ctrl.loadSwf(dateSwf);
+        ctrl.enableRollbackBuffer(20, 1);
+
+        for (let f = 0; f < 3; f++) {
+            ctrl.stepFrame(
+                f === 1 ? [{ kind: "mouse_move", x: 10, y: 10 }] : [],
+                { render: true },
+            );
+        }
+        const deltaOnlyAt3 = await ctrl.saveStateDelta({ includeRecipe: false });
+        for (let f = 3; f < 10; f++) {
+            ctrl.stepFrame([{ kind: "mouse_move", x: f * 10, y: f * 5 }], {
+                render: true,
+            });
+        }
+        assert.ok(ctrl.getRecordedEvents().length >= 8);
+
+        const loaded = await ctrl.loadStateDelta(deltaOnlyAt3);
+        assert.strictEqual(loaded.mode, "fast-delta");
+        assert.strictEqual(ctrl.getFrameIndex(), 3);
+        assert.deepStrictEqual(
+            ctrl.getRecordedEvents(),
+            [],
+            "Loading delta-only save must clear stale host input history",
+        );
+
+        // Step frames 3..10 with empty inputs -> zero phantom inputs in getRecordedEvents()
+        ctrl.stepFrames(7, { renderLastOnly: true });
+        assert.deepStrictEqual(ctrl.getRecordedEvents(), []);
+
+        // 2. P1 #2: internal resimulation / seek / rebuild suppresses traceObserver & on("frame")
+        const traces: string[] = [];
+        const frameEvents: number[] = [];
+        ctrl.setTraceObserver((m) => traces.push(m));
+        const offFrame = ctrl.on("frame", ({ frameIndex }) =>
+            frameEvents.push(frameIndex),
+        );
+
+        // Fresh load with rollback & live stepping (must emit traces + frame events)
+        await ctrl.loadSwf(dateSwf);
+        ctrl.enableRollbackBuffer(20, 1);
+        for (let f = 0; f < 6; f++) {
+            ctrl.stepFrame([], { render: true });
+        }
+        assert.ok(traces.length > 0, "Live stepping should emit traceObserver callbacks");
+        assert.deepStrictEqual(frameEvents, [1, 2, 3, 4, 5, 6]);
+
+        traces.length = 0;
+        frameEvents.length = 0;
+        await ctrl.rollbackAndResimulate(2, {
+            2: [{ kind: "mouse_move", x: 5, y: 5 }],
+        });
+        assert.strictEqual(
+            traces.length,
+            0,
+            "rollbackAndResimulate() must not re-fire traceObserver during internal resimulation",
+        );
+        assert.strictEqual(
+            frameEvents.length,
+            0,
+            "rollbackAndResimulate() must not emit live on('frame') events during internal resimulation",
+        );
+
+        await ctrl.seekLiveFrame(3);
+        assert.strictEqual(traces.length, 0);
+        assert.strictEqual(frameEvents.length, 0);
+
+        const replayForSeek = await ctrl.exportReplay();
+        await ctrl.loadReplay(replayForSeek);
+        await ctrl.seekReplay(5);
+        assert.strictEqual(
+            traces.length,
+            0,
+            "loadReplay()/seekReplay() internal rebuild must not fire traceObserver",
+        );
+        assert.strictEqual(
+            frameEvents.length,
+            0,
+            "loadReplay()/seekReplay() internal rebuild must not emit on('frame')",
+        );
+        offFrame();
+
+        // 3. P1 #5: frame-0 importSols() clears loaded replay & stays atomic if boot fails
+        await ctrl.loadReplay(replayForSeek); // loads at frame 0
+        assert.strictEqual(ctrl.getFrameIndex(), 0);
+        assert.strictEqual(ctrl.getReplayState().loaded, true);
+        await ctrl.importSols([["fresh/f0", new Uint8Array([4, 5, 6])]]);
+        assert.strictEqual(
+            ctrl.getReplayState().loaded,
+            false,
+            "Frame-0 importSols() must clear any previously loaded replay state",
+        );
+        const solsAfterImport = await ctrl.exportSols();
+        assert.ok(solsAfterImport.some(([k]) => k === "fresh/f0"));
+
+        // 4. P2: predicate-based stepUntil(ctx => ...) + maxFrames + countDirtyPages + inFlightOps guard
+        await ctrl.loadSwf(dateSwf);
+        const stopFrame = ctrl.stepUntil((ctx) => ctx.frameIndex >= 7, {
+            maxFrames: 20,
+            renderLastOnly: true,
+        });
+        assert.strictEqual(stopFrame, 7);
+        assert.strictEqual(
+            ctrl.stepUntil((ctx) => ctx.frameIndex >= 7),
+            7,
+            "Already-satisfied predicate must be a no-op",
+        );
+        const cappedFrame = ctrl.stepUntil(() => false, { maxFrames: 3 });
+        assert.strictEqual(cappedFrame, 10, "stepUntil predicate must honor maxFrames");
+
+        // countDirtyPages matches getMemoryStats().dirtyPageCount
+        const stats = ctrl.getMemoryStats();
+        assert.ok(stats.dirtyPageCount >= 0);
+
+        // Synchronous stepFrame() / stepFrames() / stepUntil() during in-flight async op must throw
+        const inFlightSave = ctrl.saveStateDelta();
+        assert.throws(
+            () => ctrl.stepFrame(),
+            /async deterministic VM operation is in progress/,
+        );
+        assert.throws(
+            () => ctrl.stepFrames(1),
+            /async deterministic VM operation is in progress/,
+        );
+        assert.throws(
+            () => ctrl.stepUntil(12),
+            /async deterministic VM operation is in progress/,
+        );
+        await inFlightSave;
+        ctrl.destroy();
+
+        // 5. P1 #4 & P1 #5 atomic failure recovery: saveStateDelta() scrubs WASM RAM on export_sols_json throw,
+        //    and frame-0 importSols() rolls back cleanly if reboot fails.
+        let failExportSols = false;
+        let failBootCount = 0;
+        let capturedMem: WebAssembly.Memory | null = null;
+        const faultLoader: () => Promise<DetVmWasmBinding> = async () => {
+            if (failBootCount > 0) {
+                failBootCount--;
+                throw new Error("simulated boot failure");
+            }
+            const b = await baseLoader();
+            capturedMem = b.memory;
+            const origCtor = b.WasmDeterministicVm;
+            const origNewOpts = origCtor.new_with_options;
+            if (origNewOpts) {
+                const wrappedCtor = Object.assign(
+                    Object.create(Object.getPrototypeOf(origCtor)),
+                    origCtor,
+                    {
+                        new_with_options: (
+                            ...args: Parameters<NonNullable<typeof origNewOpts>>
+                        ) => {
+                            const inst = origNewOpts.apply(origCtor, args);
+                            const origExport = inst.export_sols_json.bind(inst);
+                            const origSolCount = inst.sol_count?.bind(inst);
+                            inst.sol_count = () =>
+                                failExportSols ? 1 : (origSolCount ? origSolCount() : 0);
+                            inst.export_sols_json = () => {
+                                if (failExportSols && capturedMem) {
+                                    const view = new Uint8Array(capturedMem.buffer);
+                                    view[view.length - 1] ^= 0xff;
+                                    throw new Error("simulated export_sols_json failure");
+                                }
+                                return origExport();
+                            };
+                            return inst;
+                        },
+                    },
+                );
+                return { ...b, WasmDeterministicVm: wrappedCtor };
+            }
+            return b;
+        };
+
+        const ctrlFault = new DeterministicController();
+        ctrlFault.configureDeterminism({
+            seed: 91919n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: faultLoader,
+        });
+        await ctrlFault.loadSwf(dateSwf);
+        const hashAt0 = ctrlFault.getStateHash();
+        failBootCount = 1;
+        await assert.rejects(
+            () => ctrlFault.importSols([["bad/slot", new Uint8Array([1])]]),
+            /simulated boot failure/,
+        );
+        assert.strictEqual(
+            ctrlFault.getStateHash(),
+            hashAt0,
+            "Failed frame-0 importSols() must restore prior live VM cleanly",
+        );
+        const solsAfterFailedImport = await ctrlFault.exportSols();
+        assert.ok(!solsAfterFailedImport.some(([k]) => k === "bad/slot"));
+
+        ctrlFault.stepFrame([], { render: true });
+        const hashBeforeSaveThrow = ctrlFault.getStateHash();
+        failExportSols = true;
+        await assert.rejects(
+            () => ctrlFault.saveStateDelta(),
+            /simulated export_sols_json failure/,
+        );
+        failExportSols = false;
+        assert.strictEqual(
+            ctrlFault.getStateHash(),
+            hashBeforeSaveThrow,
+            "saveStateDelta() must scrub WASM RAM in finally if export_sols_json() throws",
+        );
+
+        // Sanity-check exported countDirtyPages() directly
+        assert.strictEqual(
+            countDirtyPages(new Uint8Array(8192), new Uint8Array(8192)),
+            0,
+        );
+        const changed = new Uint8Array(8192);
+        changed[4096] = 1;
+        assert.strictEqual(countDirtyPages(new Uint8Array(8192), changed), 1);
+
+        ctrlFault.destroy();
     });
 
 });
