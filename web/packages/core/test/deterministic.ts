@@ -3878,6 +3878,9 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         assert.ok(!solsAfterFailedImport.some(([k]) => k === "bad/slot"));
 
         ctrlFault.stepFrame([], { render: true });
+        // Run one clean saveStateDelta() first so `prepare_for_snapshot()` GC settles;
+        // then verify a throwing `export_sols_json()` restores exact post-GC WASM RAM in finally.
+        await ctrlFault.saveStateDelta();
         const hashBeforeSaveThrow = ctrlFault.getStateHash();
         failExportSols = true;
         await assert.rejects(
