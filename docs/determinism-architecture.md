@@ -109,3 +109,7 @@ await player.rollbackAndResimulate(114, { 114: [{ kind: "mouse_down", x: 64, y: 
 4. **Native-vs-WASM Core Parity & Packaging Scope**:
    - `System.exit()`, `file://` loader error URL handling, synchronous AVM1 `Sound.loadSound("file://...")`, `Capabilities.playerType` / `os` / `version`, and `Font.enumerateFonts()` tie-breaking behave deterministically and identically across native and `wasm32` builds.
    - Deterministic mode targets `@ruffle-rs/ruffle` (`web/packages/core` and `web/packages/selfhosted`); the browser extension package is intentionally out of scope.
+
+## Future Roadmap
+
+See [`docs/determinism-roadmap.md`](./determinism-roadmap.md) for deferred architectural enhancements and next-phase ideas.

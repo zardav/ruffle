@@ -1,0 +1,84 @@
+# Deterministic Ruffle Web — Deferred Suggestions & Next Ideas
+
+This document tracks architectural enhancements, visual fidelity upgrades, tooling ideas, and edge-case improvements intentionally deferred from the initial `det-web` hardening rounds so they can be prioritized cleanly in follow-up milestones.
+
+For the current architecture, binary formats (`RFRP` / `RFSS` / `RFD2`), and implemented APIs, see [`docs/determinism-architecture.md`](./determinism-architecture.md).
+
+---
+
+## 1. Execution Offloading & Main-Thread Responsiveness
+
+### `WorkerDeterministicController` + `OffscreenCanvas` / `AudioWorklet`
+- **Motivation**: Heavy headless fast-forwards, multi-frame rollback resimulations, `renderFrameRgba()`, and `gzip` compression/decompression during `saveStateDelta()` / `exportReplay()` currently execute on the browser main thread.
+- **Proposed Design**:
+  - Run `WasmDeterministicVm`, `T0` linear-memory diff/patch, rollback ring storage, and compression inside a dedicated Web Worker.
+  - Expose an async RPC facade implementing `DeterministicPlayerAPI` on the main thread.
+  - Present frames either by transferring `OffscreenCanvas` into the worker or transferring `RFD2` / `ImageBitmap` frames back to the UI thread, paired with an `AudioWorklet` PCM ring buffer for jitter-free audio.
+
+---
+
+## 2. Deterministic Media & Video Export
+
+### Offline `WebCodecs` Replay-to-Video Pipeline
+- **Motivation**: Creators, TAS runners, and QA suites need frame-perfect MP4/WebM recordings without real-time frame drops or GPU driver differences.
+- **Proposed Design**:
+  - Combine `renderFrameRgba()` (100% deterministic CPU rasterization) with the deterministic 44.1 kHz stereo PCM audio from `RFD2` packets.
+  - Feed frames and PCM chunks into browser `WebCodecs` (`VideoEncoder` / `AudioEncoder`) and a lightweight container muxer (MP4/WebM) running as fast as CPU allows (faster or slower than real time).
+
+---
+
+## 3. Native CLI & Server-Side Tooling
+
+### Standalone `det-vm-cli` Binary
+- **Motivation**: Server-side leaderboard/anti-cheat verification, CI regression suites, and TAS workflows benefit from a native Rust CLI over `ruffle_det_vm` without launching a browser.
+- **Proposed Subcommands**:
+  - `verify <swf> <replay.rfrp>` — headless replay verification against expected checkpoints / final state hash.
+  - `inspect <blob.rfrp|blob.rfss>` — print headers, TLV extensions, duration, FlashVars, `.sol` keys, and checkpoint table.
+  - `render <swf> <replay.rfrp> --frames ...` — export deterministic CPU PNG frames and/or WAV audio.
+  - `bisect <swf> <log-a> <log-b>` — binary-search desync frame between two state-hash logs.
+  - `upgrade-save <swf> <old.rfss> -o <new.rfss>` — rebuild a Layer-1 recipe on a newer Ruffle build and re-emit a fresh Layer-2 fast-delta save state.
+
+---
+
+## 4. Visual Fidelity & Presentation Parity
+
+### Deterministic CPU Flash Bitmap Filters (`BitmapCacheEntry.filters`)
+- **Current State**: `ProxyRenderBackend::submit_frame` rasterizes `cacheAsBitmap` shapes deterministically on CPU `SoftCanvas`, while Flash display filters (`BlurFilter`, `GlowFilter`, `DropShadowFilter`, `ColorMatrixFilter`, `BevelFilter`, `ConvolutionFilter`) on cached DisplayObjects are intentionally deferred and rendered unfiltered deterministically across all browsers.
+- **Next Step**: Implement deterministic fixed-point / IEEE-754 CPU filter kernels on `SoftCanvas` so filtered DisplayObjects render both visually faithfully and bit-identically across native and all browsers.
+
+### Canvas2D Advanced Blend Modes & Edge-Clamped Bitmap Sampling
+- **Current State**: `CanvasAudioBridge` avoids costly GPU readbacks, so `BlendMode::Subtract`, `BlendMode::Invert`, and non-repeating edge-clamped bitmap fills are approximate on the live Canvas2D presentation layer (while CPU `SoftCanvas` / `renderFrameRgba()` remains exact).
+- **Next Step**: Add an optional presentation-only WebGL2/WebGPU renderer for `RFD2` packets (or opt-in CPU composite fallback for `Subtract`/`Invert` regions) with zero readbacks into WASM VM state.
+
+---
+
+## 5. Expanded Deterministic Inputs, Host Interop & Netplay
+
+### Gamepad / Controller Input Events
+- Add canonical `gamepad_button` and quantized `gamepad_axis` variants to `ReplayInputEvent` (with `player_id` tagging) for multi-player arcade/console Flash games.
+
+### Recorded Deterministic `ExternalInterface` Bridge
+- Capture host-to-SWF and SWF-to-host `ExternalInterface` calls and return values as frame-stamped entries in `RFRP` so SWFs relying on JS host RPC stay deterministically replayable and rollback-safe.
+
+### Higher-Level Netplay / Rollback Transport & Desync Diagnostics
+- Build an optional lockstep / GGPO-style session coordinator on top of `getRecordedEvents(fromFrame, toFrame)`, `rollbackAndResimulate()`, and `getStateHash()`.
+- Add a desync-inspection helper that compares dirty 4 KB WASM memory pages and logical subsystem digests (AVM globals, display list, RNG, SharedObjects) between two diverging peers.
+
+---
+
+## 6. Snapshots, Storage, Virtual Assets & Packaging
+
+### Mid-Session `importSols()` Layer-1 Replay Persistence
+- **Current State**: `DeterminismConfig.initialSols` and frame-0 `importSols()` bake `.sol` data into the canonical `T0` baseline (persisting across Layer-1 `RFRP`/`RFSS` rebuilds), while mid-session `importSols()` mutates live VM storage directly (captured by Layer-2 page deltas only).
+- **Next Step**: Add an optional frame-stamped `sol_import` event variant (or TLV extension) so mid-session `.sol` injections also survive cross-version Layer-1 rebuilds.
+
+### Incremental / Keyframe-Delta Compression for Long Sessions
+- Store XOR/page-diff chains or faster compression (e.g., LZ4/zstd when available) for large rollback rings and multi-hour TAS checkpoint sets to reduce JS heap overhead.
+
+### Content-Addressed Lazy Virtual Asset Loading
+- **Current State**: `virtualAssets` is registered as an immutable upfront bundle validated by `asset_manifest_sha256`.
+- **Next Step**: Support manifest-declared, content-addressed (SHA-256) lazy chunk fetching for very large multi-SWF or episodic Flash titles so assets load on demand while preserving full replay verifiability.
+
+### Browser Extension Bundle Support
+- **Current State**: Deterministic mode targets `@ruffle-rs/ruffle` (`web/packages/core` and `web/packages/selfhosted`); `web/packages/extension` is intentionally out of scope.
+- **Next Step**: Wire `det-vm` WASM/JS assets and CSP-compatible module instantiation into the browser extension packaging pipeline if extension-hosted deterministic playback is needed.
