@@ -3790,9 +3790,17 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const cappedFrame = ctrl.stepUntil(() => false, { maxFrames: 3 });
         assert.strictEqual(cappedFrame, 10, "stepUntil predicate must honor maxFrames");
 
-        // countDirtyPages matches getMemoryStats().dirtyPageCount
+        // Observation purity: getVirtualTimeMs() and getMemoryStats() must never perturb getStateHash()
+        const hashBeforeObs = ctrl.getStateHash();
+        const vtObs = ctrl.getVirtualTimeMs();
         const stats = ctrl.getMemoryStats();
+        assert.ok(vtObs.elapsedMs > 0);
         assert.ok(stats.dirtyPageCount >= 0);
+        assert.strictEqual(
+            ctrl.getStateHash(),
+            hashBeforeObs,
+            "getVirtualTimeMs() / getMemoryStats() must touch zero WASM linear memory / shadow stack",
+        );
 
         // Synchronous stepFrame() / stepFrames() / stepUntil() during in-flight async op must throw
         const inFlightSave = ctrl.saveStateDelta();

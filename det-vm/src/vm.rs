@@ -81,6 +81,10 @@ pub struct DeterministicVm {
     checkpoints: Vec<ReplayCheckpoint>,
     prepared_snapshot_frame: Option<u32>,
     last_logical_state_hash: u64,
+    last_virtual_elapsed_ms: f64,
+    last_virtual_epoch_ms: i64,
+    last_shape_count: usize,
+    last_bitmap_count: usize,
 }
 
 impl DeterministicVm {
@@ -269,6 +273,10 @@ impl DeterministicVm {
             checkpoints: Vec::new(),
             prepared_snapshot_frame: Some(0),
             last_logical_state_hash: 0,
+            last_virtual_elapsed_ms: 0.0,
+            last_virtual_epoch_ms: config.start_epoch_ms,
+            last_shape_count: 0,
+            last_bitmap_count: 0,
         };
         vm.refresh_logical_state_hash();
         Ok(vm)
@@ -384,10 +392,13 @@ impl DeterministicVm {
         let lock = self.player.lock().unwrap();
         let (rng_u, rng_crypto) = lock.rng_state();
         let elapsed_ms = lock.virtual_elapsed_ms().unwrap_or(0.0);
-        let epoch_ms = lock.virtual_epoch_ms().unwrap_or(0);
+        let epoch_ms = lock
+            .virtual_epoch_ms()
+            .unwrap_or(self.config.start_epoch_ms);
         drop(lock);
 
         let render_digest = self.render_handle.last_render_digest();
+        let (shape_count, bitmap_count) = self.render_handle.resource_counts();
         let audio_digest = self.audio_handle.last_audio_digest();
         let (sol_count, sols_digest) = self.storage_handle.hash_sols(self.config.seed);
 
@@ -402,6 +413,10 @@ impl DeterministicVm {
         buf[48..56].copy_from_slice(&audio_digest.to_le_bytes());
         buf[56..64].copy_from_slice(&sols_digest.to_le_bytes());
         self.last_logical_state_hash = xxhash64(&buf, self.config.seed ^ 0x5246_4C53);
+        self.last_virtual_elapsed_ms = elapsed_ms;
+        self.last_virtual_epoch_ms = epoch_ms;
+        self.last_shape_count = shape_count;
+        self.last_bitmap_count = bitmap_count;
     }
 
     /// Returns the cached deterministic 64-bit logical state digest over frame index,
@@ -823,24 +838,24 @@ impl DeterministicVm {
         self.render_handle.finish_rgba_capture_and_rasterize()
     }
 
+    /// Returns the cached `(shape_count, bitmap_count)` without locking or touching
+    /// WASM shadow stack so `getMemoryStats()` never perturbs raw `getStateHash()`.
     pub fn resource_counts(&self) -> (usize, usize) {
-        self.render_handle.resource_counts()
+        (self.last_shape_count, self.last_bitmap_count)
     }
 
+    /// Returns the cached virtual elapsed milliseconds without locking or touching
+    /// WASM shadow stack so `getVirtualTimeMs()` / predicate `stepUntil()` never
+    /// perturb raw `getStateHash()`.
     pub fn virtual_elapsed_ms(&self) -> f64 {
-        self.player
-            .lock()
-            .unwrap()
-            .virtual_elapsed_ms()
-            .unwrap_or(0.0)
+        self.last_virtual_elapsed_ms
     }
 
+    /// Returns the cached virtual Unix epoch milliseconds without locking or touching
+    /// WASM shadow stack so `getVirtualTimeMs()` / predicate `stepUntil()` never
+    /// perturb raw `getStateHash()`.
     pub fn virtual_epoch_ms(&self) -> i64 {
-        self.player
-            .lock()
-            .unwrap()
-            .virtual_epoch_ms()
-            .unwrap_or(self.config.start_epoch_ms)
+        self.last_virtual_epoch_ms
     }
 
     pub fn set_capture_traces(&mut self, enabled: bool) {
