@@ -55,6 +55,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         null;
     #detSwfBytes: Uint8Array | null = null;
     #detSwfFilename = "movie.swf";
+    #detPendingVolume: number | null = null;
 
     get onFSCommand(): ((command: string, args: string) => void) | null {
         return this.#legacyFSCommandHandler;
@@ -349,7 +350,10 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     configureDeterminism(config: DeterminismConfig): void {
         if (!this.#detController) {
             this.#detController = new DeterministicController();
-            this.#detController.volume = this.#inner.volume;
+            this.#detController.volume =
+                this.#detPendingVolume !== null
+                    ? this.#detPendingVolume
+                    : this.#inner.volume;
             if (this.#detTraceObserver !== null) {
                 this.#detController.setTraceObserver(this.#detTraceObserver);
             }
@@ -583,6 +587,9 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     set volume(value: number) {
+        if (Number.isFinite(value)) {
+            this.#detPendingVolume = Math.max(0, Math.min(1, value));
+        }
         if (this.#detController) {
             this.#detController.volume = value;
             return;

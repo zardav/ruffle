@@ -1024,7 +1024,8 @@ try {
 
                 // Round 5 checks: volume carry-over, playbackSpeed, getLastFrameDigests,
                 // preserveLiveState save, and stepUntilAsync
-                const pVol = ruffle.createPlayer();
+                const pVol = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(pVol);
                 pVol.volume = 0.25;
                 pVol.configureDeterminism({
                     seed: 777n,
@@ -1034,7 +1035,7 @@ try {
                 const carriedVolume = pVol.volume;
                 pVol.setPlaybackSpeed(0.5);
                 const liveSpeed = pVol.getPlaybackSpeed();
-                await pVol.load({ data: swfBytes });
+                await pVol.load({ data: rawBytes });
                 const asyncFrame = await pVol.stepUntilAsync((ctx) => ctx.frameIndex >= 3);
                 const lastDigests = pVol.getLastFrameDigests();
                 const prePureSaveHash = pVol.getStateHash();
