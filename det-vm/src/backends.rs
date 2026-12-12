@@ -3335,7 +3335,7 @@ mod tests {
             Color::WHITE,
             CommandList::new(),
             vec![BitmapCacheEntry {
-                handle: cache_bmp.clone(),
+                handle: cache_bmp,
                 commands: cache_cmds,
                 clear: Color::from_rgba(0),
                 filters: Vec::new(),
