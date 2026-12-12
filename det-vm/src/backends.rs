@@ -3299,23 +3299,6 @@ mod tests {
             "cache-only render_no_draw pass must preserve last_render_digest"
         );
 
-        // Conversely, a real render: true empty-stage frame with cache_entries MUST clear & update digest
-        backend.submit_frame(
-            Color::WHITE,
-            CommandList::new(),
-            vec![BitmapCacheEntry {
-                handle: cache_bmp.clone(),
-                commands: cache_cmds,
-                clear: Color::from_rgba(0),
-                filters: Vec::new(),
-            }],
-        );
-        assert_ne!(
-            handle.last_render_digest(),
-            real_digest,
-            "real render: true empty-stage frame with cache_entries must update last_render_digest"
-        );
-
         {
             let st = backend.state.lock().unwrap();
             assert!(
@@ -3333,6 +3316,7 @@ mod tests {
         let transient_bmp = backend
             .create_empty_texture(NonZeroU32::new(4).unwrap(), NonZeroU32::new(4).unwrap())
             .unwrap();
+        handle.set_suppress_frame_submit(true);
         backend.submit_frame(
             Color::WHITE,
             CommandList::new(),
@@ -3343,7 +3327,25 @@ mod tests {
                 filters: Vec::new(),
             }],
         );
+        handle.set_suppress_frame_submit(false);
         assert_eq!(handle.last_render_digest(), real_digest);
+
+        // Conversely, a real render: true empty-stage frame with cache_entries MUST clear & update digest
+        backend.submit_frame(
+            Color::WHITE,
+            CommandList::new(),
+            vec![BitmapCacheEntry {
+                handle: cache_bmp.clone(),
+                commands: cache_cmds,
+                clear: Color::from_rgba(0),
+                filters: Vec::new(),
+            }],
+        );
+        assert_ne!(
+            handle.last_render_digest(),
+            real_digest,
+            "real render: true empty-stage frame with cache_entries must update last_render_digest"
+        );
     }
 
     #[test]
