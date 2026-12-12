@@ -74,7 +74,7 @@ use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::rc::{Rc, Weak as RcWeak};
@@ -201,9 +201,9 @@ struct GcRootData<'gc> {
     /// data in the GC arena.
     load_manager: LoadManager<'gc>,
 
-    avm1_shared_objects: HashMap<String, Object<'gc>>,
+    avm1_shared_objects: BTreeMap<String, Object<'gc>>,
 
-    avm2_shared_objects: HashMap<String, SharedObjectObject<'gc>>,
+    avm2_shared_objects: BTreeMap<String, SharedObjectObject<'gc>>,
 
     /// Text fields with unbound variable bindings.
     unbound_text_fields: Vec<EditText<'gc>>,
@@ -262,8 +262,8 @@ impl<'gc> GcRootData<'gc> {
         &mut Avm2<'gc>,
         &mut Option<DragObject<'gc>>,
         &mut LoadManager<'gc>,
-        &mut HashMap<String, Object<'gc>>,
-        &mut HashMap<String, SharedObjectObject<'gc>>,
+        &mut BTreeMap<String, Object<'gc>>,
+        &mut BTreeMap<String, SharedObjectObject<'gc>>,
         &mut Vec<EditText<'gc>>,
         &mut Timers<'gc>,
         &mut Option<ContextMenuState<'gc>>,
@@ -3150,8 +3150,8 @@ impl PlayerBuilder {
                 forced_cursor: None,
                 updating_drop_target: false,
             },
-            avm1_shared_objects: HashMap::new(),
-            avm2_shared_objects: HashMap::new(),
+            avm1_shared_objects: BTreeMap::new(),
+            avm2_shared_objects: BTreeMap::new(),
             stage: Stage::empty(gc_context, fullscreen, fake_movie),
             root_swf: fake_movie,
             timers: Timers::new(),

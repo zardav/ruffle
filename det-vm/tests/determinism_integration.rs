@@ -1363,3 +1363,114 @@ fn render_frame_rgba_is_observation_pure_on_native() {
         "render_frame_rgba() must not mutate last_render_digest on native"
     );
 }
+
+#[test]
+fn custom_swf_url_persists_in_rfrp_and_rfss_while_canonical_omits_tlv() {
+    let swf_bytes = repo_swf("avm1/date/test.swf");
+    let cfg = DeterministicConfig::new(0x4242_1111, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    // Default canonical URL must omit TLV_SWF_URL so canonical replays stay byte-compact
+    let mut vm_default = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot default vm");
+    vm_default.step_frame(&[], true);
+    let rep_default = ReplayEnvelope::decode(&vm_default.export_replay_bytes().unwrap()).unwrap();
+    assert_eq!(rep_default.swf_url(), None);
+    let save_default = SaveStateEnvelope::decode(
+        &vm_default
+            .export_save_state_envelope(None, 0, None)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(save_default.swf_url(), None);
+
+    // Custom swfUrl must persist via TLV 0x0008 and restore cleanly when caller passes ""
+    let custom_url = "https://custom.example.org/app/custom_game.swf";
+    let mut vm_custom = DeterministicVm::new_with_options(
+        &swf_bytes,
+        custom_url,
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot custom vm");
+    vm_custom.step_frame(&[], true);
+    vm_custom.step_frame(&[], true);
+    let expected_hash = vm_custom.logical_state_hash();
+
+    let rep_custom = ReplayEnvelope::decode(&vm_custom.export_replay_bytes().unwrap()).unwrap();
+    assert_eq!(rep_custom.swf_url(), Some(custom_url));
+    let rebuilt_from_rep = DeterministicVm::rebuild_from_replay(
+        &swf_bytes,
+        "",
+        &rep_custom,
+        2,
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("rebuild from custom replay");
+    assert_eq!(rebuilt_from_rep.swf_url(), custom_url);
+    assert_eq!(rebuilt_from_rep.logical_state_hash(), expected_hash);
+
+    let save_custom = SaveStateEnvelope::decode(
+        &vm_custom
+            .export_save_state_envelope(None, 0, None)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(save_custom.swf_url(), Some(custom_url));
+    let rebuilt_from_save = DeterministicVm::rebuild_from_save_state_recipe(
+        &swf_bytes,
+        "",
+        &save_custom,
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("rebuild from custom save");
+    assert_eq!(rebuilt_from_save.swf_url(), custom_url);
+    assert_eq!(rebuilt_from_save.logical_state_hash(), expected_hash);
+}
+
+#[test]
+fn merge_sols_vs_import_sols_keeps_cached_sol_count_in_sync() {
+    let swf_bytes = repo_swf("avm1/date/test.swf");
+    let cfg = DeterministicConfig::new(0x5555_6666, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+    let mut vm = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        vec![("slot_a".into(), vec![1, 2, 3])],
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm");
+    assert_eq!(vm.sol_count(), 1);
+
+    vm.merge_sols(&[("slot_b".into(), vec![4, 5])]);
+    assert_eq!(vm.sol_count(), 2);
+    let exported = vm.export_sols();
+    assert!(exported.iter().any(|(k, v)| k == "slot_a" && v == &[1, 2, 3]));
+    assert!(exported.iter().any(|(k, v)| k == "slot_b" && v == &[4, 5]));
+
+    vm.import_sols(&[("slot_c".into(), vec![9])]);
+    assert_eq!(vm.sol_count(), 1);
+    let replaced = vm.export_sols();
+    assert_eq!(replaced, vec![("slot_c".to_string(), vec![9])]);
+}

@@ -935,9 +935,15 @@ try {
                 // Attach out-of-band traceObserver ONLY to pUrl; pData stays unattached to prove zero WASM RAM perturbation!
                 const capturedTraces = [];
                 pUrl.traceObserver = (m) => capturedTraces.push(m);
+                let loadedMetaEvents = 0;
+                let loadedDataEvents = 0;
+                pUrl.addEventListener("loadedmetadata", () => loadedMetaEvents++);
+                pUrl.addEventListener("loadeddata", () => loadedDataEvents++);
                 const readyBefore = pUrl.readyState;
                 const pctBefore = pUrl.PercentLoaded();
                 await pUrl.load({ url: swfPath + "?mirror=alpha", parameters: { extra: "7" } });
+                const detCanvas = pUrl.shadowRoot?.querySelector("canvas");
+                const canvasObjectFit = detCanvas ? detCanvas.style.objectFit : "";
                 const t0BeforeReload = pUrl.getStateHash();
                 await pUrl.reload();
                 const t0AfterReload = pUrl.getStateHash();
@@ -991,6 +997,32 @@ try {
                 const sols = await pUrl.exportSols();
                 const rewoundFrame = await pUrl.rewindFrames(2);
 
+                // Verify predicate stepUntil({ renderLastOnly: true }) scrubs WASM RAM cleanly
+                let predObservedHash = "";
+                pUrl.stepUntil((ctx) => {
+                    if (ctx.frameIndex === 7) {
+                        predObservedHash = pUrl.getStateHash();
+                        return true;
+                    }
+                    return false;
+                }, { renderLastOnly: true });
+                const hashAfterPredStepUntil = pUrl.getStateHash();
+
+                // Verify custom swfUrl TLV 0x0008 survives saveStateDelta -> loadStateDelta on default peer
+                const pCustom = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(pCustom);
+                pCustom.configureDeterminism({
+                    ...cfg,
+                    swfUrl: "https://custom.example.org/browser/custom.swf",
+                });
+                await pCustom.load({ data: rawBytes });
+                pCustom.stepFrames(3, { renderLastOnly: false });
+                const customSave = await pCustom.saveStateDelta();
+                const customHash = pCustom.getStateHash();
+                const customLoadRes = await pData.loadStateDelta(customSave);
+                const dataAfterCustomLoadHash = pData.getStateHash();
+
+                pCustom.remove();
                 pUrl.remove();
                 pData.remove();
                 return {
@@ -999,6 +1031,9 @@ try {
                     readyAfter,
                     v1ReadyAfter,
                     pctAfter,
+                    loadedMetaEvents,
+                    loadedDataEvents,
+                    canvasObjectFit,
                     metaWidth: meta ? meta.width : 0,
                     metaHeight: meta ? meta.height : 0,
                     frameEvents,
@@ -1020,6 +1055,11 @@ try {
                     hashAfterRgba,
                     solsIsArray: Array.isArray(sols),
                     rewoundFrame,
+                    predObservedHash,
+                    hashAfterPredStepUntil,
+                    customLoadMode: customLoadRes.mode,
+                    customHash,
+                    dataAfterCustomLoadHash,
                 };
             });
         });
@@ -1042,6 +1082,12 @@ try {
         assert.strictEqual(qw.hashAfterRgba, qw.hashBeforeRgba, `[${engine}] renderFrameRgba perturbed getStateHash!`);
         assert.strictEqual(qw.solsIsArray, true, `[${engine}] exportSols failed`);
         assert.strictEqual(qw.rewoundFrame, 5, `[${engine}] rewindFrames(2) from 7 expected 5`);
+        assert.ok(qw.loadedMetaEvents >= 2, `[${engine}] loadedmetadata event did not fire on load+reload`);
+        assert.ok(qw.loadedDataEvents >= 2, `[${engine}] loadeddata event did not fire on load+reload`);
+        assert.strictEqual(qw.canvasObjectFit, "contain", `[${engine}] deterministic canvas objectFit must be contain`);
+        assert.strictEqual(qw.hashAfterPredStepUntil, qw.predObservedHash, `[${engine}] predicate stepUntil({ renderLastOnly: true }) leaked unscrubbed RAM`);
+        assert.strictEqual(qw.customLoadMode, "fast-delta", `[${engine}] custom swfUrl save transfer did not use fast-delta`);
+        assert.strictEqual(qw.dataAfterCustomLoadHash, qw.customHash, `[${engine}] custom swfUrl save transfer hash mismatch`);
         rgbaDigestsByBrowser[engine] = qw.rgbaHash;
         console.log(
             `  [${engine}] URL-vs-data fast-delta parity + metadata + renderFrameRgba (crc=${qw.rgbaHash}) + rewindFrames OK`,

@@ -179,8 +179,22 @@ fn describe_internal_body<'gc>(
     }
 
     // FIXME - avmplus iterates over their own hashtable, so the order in the final XML
-    // is different
-    for (prop_name, ns, prop) in vtable.resolved_traits().iter() {
+    // is different. In deterministic mode, sort traits canonically by `(name, namespace_uri)`
+    // so `describeType` / `describeTypeJSON` output is identical across SIMD widths / hosts.
+    let mut resolved_traits: Vec<_> = vtable.resolved_traits().iter().collect();
+    if context.deterministic {
+        resolved_traits.sort_by(|(name_a, ns_a, _), (name_b, ns_b, _)| {
+            name_a.as_wstr().cmp(name_b.as_wstr()).then_with(|| {
+                let uri_a = ns_a.as_uri_opt();
+                let uri_b = ns_b.as_uri_opt();
+                uri_a
+                    .as_ref()
+                    .map(AvmString::as_wstr)
+                    .cmp(&uri_b.as_ref().map(AvmString::as_wstr))
+            })
+        });
+    }
+    for (prop_name, ns, prop) in resolved_traits {
         if !ns.is_public() {
             continue;
         }

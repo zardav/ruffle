@@ -301,9 +301,6 @@ export function encodePageDeltaRaw(
 }
 
 /**
- * Fast xxHash64 over only dirty 4 KB pages vs `baseline` without allocating a delta buffer.
- */
-/**
  * Counts how many 4 KB pages in `current` differ from `baseline` using the
  * 32-bit word-aligned `pagesEqual` fast path (zero allocations).
  */
@@ -324,6 +321,9 @@ export function countDirtyPages(
     return dirty;
 }
 
+/**
+ * Fast xxHash64 over only dirty 4 KB pages vs `baseline` without allocating a delta buffer.
+ */
 export function hashDirtyPages(
     baseline: Uint8Array,
     current: Uint8Array,
@@ -432,21 +432,35 @@ export function applyPageDeltaToWasmMemory(
 export async function gzipCompress(data: Uint8Array): Promise<Uint8Array> {
     const cs = new CompressionStream("gzip");
     const writer = cs.writable.getWriter();
-    const copy = new Uint8Array(data.byteLength);
-    copy.set(data);
-    const writePromise = writer.write(copy).then(() => writer.close());
+    let input: Uint8Array<ArrayBuffer>;
+    if (
+        data.buffer instanceof ArrayBuffer &&
+        data.byteOffset === 0 &&
+        data.byteLength === data.buffer.byteLength
+    ) {
+        input = data as Uint8Array<ArrayBuffer>;
+    } else {
+        input = new Uint8Array(data.byteLength);
+        input.set(data);
+    }
+    const writePromise = writer.write(input).then(() => writer.close());
     const reader = cs.readable.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-            break;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) {
+                break;
+            }
+            if (value) {
+                chunks.push(value);
+                total += value.byteLength;
+            }
         }
-        if (value) {
-            chunks.push(value);
-            total += value.byteLength;
-        }
+    } catch (err) {
+        void writePromise.catch(() => {});
+        throw err;
     }
     await writePromise;
     const out = new Uint8Array(total);
@@ -458,11 +472,11 @@ export async function gzipCompress(data: Uint8Array): Promise<Uint8Array> {
     return out;
 }
 
-export const DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 
 /**
  * Decompresses gzip bytes using Web Streams (`DecompressionStream`), zero external deps.
- * Enforces `maxBytes` (default 64 MB) to defend against malformed/gzip-bomb payloads.
+ * Enforces `maxBytes` (default 256 MB) to defend against malformed/gzip-bomb payloads.
  */
 export async function gzipDecompress(
     data: Uint8Array,
@@ -651,6 +665,9 @@ export function parseSaveStateEnvelope(
     pos += 8;
     const fixedFps = view.getFloat64(pos, true);
     pos += 8;
+    if (!Number.isFinite(fixedFps) || fixedFps < 0) {
+        throw new Error(`Invalid save state fixed_fps: ${fixedFps}`);
+    }
     const rawMemLen = view.getUint32(pos, true);
     pos += 4;
     const stateHash = formatHex64(view.getBigUint64(pos, true));
@@ -670,6 +687,7 @@ export function parseSaveStateEnvelope(
     let solCountTlv: number | null = null;
     let timezoneOffsetSecs: number | null = null;
     let parameters: Array<[string, string]> = [];
+    let swfUrl: string | null = null;
     if (pos < bytes.length) {
         const tlvCount = readVarUint();
         if (tlvCount > 1024) {
@@ -711,6 +729,8 @@ export function parseSaveStateEnvelope(
                 } catch {
                     // Ignore malformed optional TLV
                 }
+            } else if (tag === 0x0008) {
+                swfUrl = decoder.decode(val);
             }
         }
     }
@@ -730,6 +750,7 @@ export function parseSaveStateEnvelope(
             fixed_fps: fixedFps,
             timezone_offset_secs: timezoneOffsetSecs,
             parameters,
+            swf_url: swfUrl,
             raw_mem_len: rawMemLen,
             state_hash: stateHash,
             has_canonical_recipe: hasCanonicalRecipe,
@@ -1155,6 +1176,7 @@ export interface EncodeReplayEnvelopeOptions {
     metadataJson?: string;
     timezoneOffsetSecs?: number | undefined;
     parameters?: Array<[string, string]> | undefined;
+    swfUrl?: string | undefined;
 }
 
 /**
@@ -1231,6 +1253,9 @@ export async function encodeReplayEnvelope(
     }
     if (opts.parameters && opts.parameters.length > 0) {
         tlvs.push([0x0007, textEncoder.encode(JSON.stringify(opts.parameters))]);
+    }
+    if (opts.swfUrl && opts.swfUrl.length > 0) {
+        tlvs.push([0x0008, textEncoder.encode(opts.swfUrl)]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);
@@ -1375,6 +1400,9 @@ export async function parseReplayEnvelope(
     const seed = readU64();
     const startEpochMs = Number(readI64());
     const fixedFps = readF64();
+    if (!Number.isFinite(fixedFps) || fixedFps < 0) {
+        throw new Error(`Invalid replay fixed_fps: ${fixedFps}`);
+    }
     const totalFrames = readU32();
 
     const solCount = readVarUint();
@@ -1457,6 +1485,7 @@ export async function parseReplayEnvelope(
     let metadataJson: string | null = null;
     let timezoneOffsetSecs: number | null = null;
     let parameters: Array<[string, string]> = [];
+    let swfUrl: string | null = null;
     if (pos < payload.byteLength) {
         const tlvCount = readVarUint();
         if (tlvCount > 1024) {
@@ -1490,6 +1519,8 @@ export async function parseReplayEnvelope(
                 } catch {
                     // Ignore malformed optional TLV
                 }
+            } else if (tag === 0x0008) {
+                swfUrl = decoder.decode(val);
             }
         }
     }
@@ -1520,6 +1551,7 @@ export async function parseReplayEnvelope(
             fixed_fps: fixedFps,
             timezone_offset_secs: timezoneOffsetSecs,
             parameters,
+            swf_url: swfUrl,
             total_frames: totalFrames,
             event_count: stampedEvents.length,
             checkpoint_count: checkpoints.length,
@@ -1549,6 +1581,7 @@ export interface EncodeSaveStateEnvelopeOptions {
     baselineT0Hash?: bigint | undefined;
     timezoneOffsetSecs?: number | undefined;
     parameters?: Array<[string, string]> | undefined;
+    swfUrl?: string | undefined;
 }
 
 /**
@@ -1629,6 +1662,9 @@ export async function encodeSaveStateEnvelope(
     }
     if (opts.parameters && opts.parameters.length > 0) {
         tlvs.push([0x0007, textEncoder.encode(JSON.stringify(opts.parameters))]);
+    }
+    if (opts.swfUrl && opts.swfUrl.length > 0) {
+        tlvs.push([0x0008, textEncoder.encode(opts.swfUrl)]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);

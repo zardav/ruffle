@@ -19,6 +19,12 @@ export interface DeterminismConfig {
         | ArrayBuffer
         | Uint8Array
         | WebAssembly.Module;
+    /**
+     * Optional explicit `wasm_build_id` when `detVmWasmSource` is a precompiled
+     * `WebAssembly.Module` (e.g. returned by `compileDetVmModule()`). Ensures
+     * fast-delta save states and replay checkpoints match across precompiled instances.
+     */
+    detVmWasmBuildId?: string;
     /** Optional git commit hash stamped into exported save states and replays. */
     ruffleCommit?: string;
     /** Optional pre-loaded WASM module loader factory (primarily for tests/bundlers). */
@@ -119,6 +125,7 @@ export interface SaveStateHeader {
     fixed_fps: number;
     timezone_offset_secs?: number | null;
     parameters?: Array<[string, string]>;
+    swf_url?: string | null;
     raw_mem_len: number;
     state_hash: string;
     has_canonical_recipe: boolean;
@@ -151,6 +158,7 @@ export interface ReplayHeader {
     fixed_fps: number;
     timezone_offset_secs?: number | null;
     parameters?: Array<[string, string]>;
+    swf_url?: string | null;
     total_frames: number;
     event_count: number;
     checkpoint_count: number;
@@ -187,6 +195,20 @@ export interface FrameRgbaResult {
     rgba: Uint8Array;
 }
 
+export interface CompiledDetVmModule {
+    module: WebAssembly.Module;
+    wasmBuildId: string;
+}
+
+export interface ImportSolsOptions {
+    /**
+     * Whether to merge keys into existing SharedObjects (`"merge"`, default) or
+     * replace all existing SharedObjects (`"replace"`). Consistent at both frame 0
+     * and mid-session (`frame > 0`).
+     */
+    mode?: "merge" | "replace";
+}
+
 export interface SaveStateOptions {
     /**
      * Whether to embed the Layer-1 canonical input recipe (`RFRP`) inside the save state.
@@ -197,7 +219,14 @@ export interface SaveStateOptions {
 }
 
 export interface StepFramesOptions {
-    /** When `true` (default), skips intermediate rendering and only renders the final frame. */
+    /**
+     * When `true` (default), skips intermediate rendering and only renders the final frame.
+     * Note: for predicate `stepUntil(predicate, { renderLastOnly: true })`, all frames
+     * execute headlessly (`render: false`) and the stopping frame is then presented via an
+     * observation-pure `render_current_frame()` pass whose WASM RAM mutations are scrubbed
+     * afterward (pass `renderLastOnly: false` for final-frame audio or live `render: true`
+     * allocator cadence).
+     */
     renderLastOnly?: boolean;
     /** Whether to play WebAudio on rendered frames. Defaults to `false`. */
     playAudio?: boolean;
@@ -305,6 +334,7 @@ export interface WasmDetVmInstance {
     sol_count?(): number;
     export_sols_json(): string;
     import_sols_json(json: string): void;
+    merge_sols_json?(json: string): void;
     movie_metadata_json?(): string;
     render_frame_rgba?(): Uint8Array;
     set_capture_traces?(enabled: boolean): void;
@@ -409,7 +439,10 @@ export interface DeterministicPlayerAPI {
         options?: RollbackOptions,
     ): Promise<void>;
     exportSols(): Promise<Array<[string, Uint8Array]>>;
-    importSols(sols: Array<[string, Uint8Array | number[]]>): Promise<void>;
+    importSols(
+        sols: Array<[string, Uint8Array | number[]]>,
+        options?: ImportSolsOptions,
+    ): Promise<void>;
     renderFrameRgba(): Promise<FrameRgbaResult>;
     releaseAllInputs(): void;
     getHeldInputs(): HeldInputsSnapshot;

@@ -53,7 +53,7 @@ use ruffle_render::commands::{CommandHandler, CommandList};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use swf::{Color, Point, Rectangle, Twips};
@@ -168,10 +168,10 @@ pub struct UpdateContext<'gc> {
     pub instance_counter: &'gc mut i32,
 
     /// Shared objects cache
-    pub avm1_shared_objects: &'gc mut HashMap<String, Avm1Object<'gc>>,
+    pub avm1_shared_objects: &'gc mut BTreeMap<String, Avm1Object<'gc>>,
 
     /// Shared objects cache
-    pub avm2_shared_objects: &'gc mut HashMap<String, SharedObjectObject<'gc>>,
+    pub avm2_shared_objects: &'gc mut BTreeMap<String, SharedObjectObject<'gc>>,
 
     /// Text fields with unbound variable bindings.
     pub unbound_text_fields: &'gc mut Vec<EditText<'gc>>,

@@ -1814,6 +1814,10 @@ fn rasterize_commands(
 
                 let sw = src.width as i32;
                 let sh = src.height as i32;
+                let reg_x0 = (rx0 as i32).clamp(0, sw - 1);
+                let reg_y0 = (ry0 as i32).clamp(0, sh - 1);
+                let reg_x1 = ((rx0 + rw) as i32 - 1).clamp(reg_x0, sw - 1);
+                let reg_y1 = ((ry0 + rh) as i32 - 1).clamp(reg_y0, sh - 1);
                 let ct = *color_transform;
 
                 for y in min_y..max_y {
@@ -1838,8 +1842,8 @@ fn rasterize_commands(
                             let fx = ((sx_f - 0.5) - x0 as f32).clamp(0.0, 1.0);
                             let fy = ((sy_f - 0.5) - y0 as f32).clamp(0.0, 1.0);
                             let sample = |ix: i32, iy: i32| -> [f32; 4] {
-                                let cx = ix.clamp(0, sw - 1);
-                                let cy = iy.clamp(0, sh - 1);
+                                let cx = ix.clamp(reg_x0, reg_x1);
+                                let cy = iy.clamp(reg_y0, reg_y1);
                                 let o = ((cy * sw + cx) as usize) * 4;
                                 [
                                     f32::from(src.rgba[o]),
@@ -1860,8 +1864,8 @@ fn rasterize_commands(
                             }
                             (ch[0], ch[1], ch[2], ch[3])
                         } else {
-                            let sx = (sx_f.floor() as i32).clamp(0, sw - 1);
-                            let sy = (sy_f.floor() as i32).clamp(0, sh - 1);
+                            let sx = (sx_f.floor() as i32).clamp(reg_x0, reg_x1);
+                            let sy = (sy_f.floor() as i32).clamp(reg_y0, reg_y1);
                             let off = ((sy * sw + sx) as usize) * 4;
                             (
                                 src.rgba[off],
@@ -2208,22 +2212,20 @@ impl RenderBackend for ProxyRenderBackend {
             }
         }
 
-        // `Player::render_no_draw` submits an empty `CommandList` with non-empty `cache_entries`
-        // solely to update `cacheAsBitmap` textures during headless frames; preserve the last
-        // rendered frame's command list and digest instead of clobbering them with blank.
-        if commands.commands.is_empty() && has_cache_entries {
+        // On-demand `render_frame_rgba()` capture runs before the `render_no_draw` short-circuit
+        // so even an empty stage with `cacheAsBitmap` updates still captures its clear color.
+        let capturing_rgba = self.state.lock().unwrap().capture_rgba_commands;
+        if !capturing_rgba && commands.commands.is_empty() && has_cache_entries {
             return;
         }
 
         let converted = convert_command_list(&commands);
         let clear_proxy: ProxyColor = clear.into();
-        {
+        if capturing_rgba {
             let mut st = self.state.lock().unwrap();
-            if st.capture_rgba_commands {
-                st.captured_rgba_clear = Some(clear_proxy);
-                st.captured_rgba_commands = converted;
-                return;
-            }
+            st.captured_rgba_clear = Some(clear_proxy);
+            st.captured_rgba_commands = converted;
+            return;
         }
         let mut cmd_bin = Vec::with_capacity(converted.len() * 48 + 4);
         encode_commands_binary(&converted, &mut cmd_bin);
@@ -2493,6 +2495,13 @@ impl TrackedStorageHandle {
     pub fn import_sols(&self, entries: &[(String, Vec<u8>)]) {
         let mut map = self.map.lock().unwrap();
         map.clear();
+        for (k, v) in entries {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+
+    pub fn merge_sols(&self, entries: &[(String, Vec<u8>)]) {
+        let mut map = self.map.lock().unwrap();
         for (k, v) in entries {
             map.insert(k.clone(), v.clone());
         }

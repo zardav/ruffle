@@ -105,3 +105,30 @@ For the current architecture, binary formats (`RFRP` / `RFSS` / `RFD2`), and imp
 ### Ghost Replay Overlay & Scrubbable `RFD2` Visual Timeline
 - Lightweight "Ghost Overlay" mode rendering a saved `RFRP` replay's input overlay or semi-transparent second `CanvasAudioBridge` / `SoftCanvas` layer alongside live play for speedrunning platforms.
 - Rolling `RFD2` packet ring buffer allowing dev/TAS debuggers to scrub recent frames and inspect per-frame draw commands and display-list diffs without re-running WASM.
+
+---
+
+## 8. RL / ML Environments, Inspection, Verification & Rendering Polish
+
+### Gymnasium / RL Environment Adapter (`FlashEnv`) & Fast Downscaled Pixels
+- Build a thin ergonomic `FlashEnv` adapter over `DeterministicController` (`reset(seed)`, `step(action, frameSkip)`, `observeRgba()`, `snapshot()` / `restore()`).
+- Add `render_frame_rgba_scaled(width, height)` in `det-vm` for direct 84x84 / 128x128 CPU downscaling without allocating full-stage RGBA buffers in JS.
+- Add an uncompressed `RawSnapshot` API (`captureRawSnapshot()` / `restoreRawSnapshot()`) skipping gzip for sub-millisecond MCTS / beam-search tree rollouts.
+
+### Read-Only AVM Variable Inspector (`inspectVariable`) & Multi-Slot `SavestateManager`
+- Expose an observation-pure `inspectVariable(path: string)` (e.g. `_root.score`, `stage.player.hp`) scrubbed via page-delta restore for RL reward extraction, QA assertions, and speedrun auto-splitters.
+- Ship an optional `SavestateManager` utility managing named save slots in IndexedDB with thumbnails, metadata, and `RFSS` Layer-1/Layer-2 migration.
+
+### Offline Video/Audio Rendering & Shareable URL Replays
+- Add `getLastAudioPcm()` / `renderReplayOffline(blob, { onFrame })` feeding exact CPU RGBA frames + 44.1 kHz stereo PCM directly into WebCodecs / FFmpeg for deterministic MP4/WebM replay rendering.
+- Add `encodeReplayToBase64Url(blob)` / `decodeReplayFromBase64Url(str)` for compact shareable URL hash replays.
+
+### Automated Replay Verification, Asset Discovery & Desync Bisection
+- `validateReplayPolicy(blob, policy)` enforcing SWF SHA-256, `asset_manifest_sha256`, `fixed_fps`, `timezoneOffsetSecs`, `parameters`, `swfUrl`, and frame-count bounds for leaderboard anti-cheat servers.
+- `getRequestedAssets()` (hooked into `VirtualNavigatorBackend` misses) returning every missing external asset URL requested during a run to simplify authoring `virtualAssets` bundles.
+- `bisectDesync(replayA, replayB)` binary-searching the exact first frame where two runs diverge in `getStateHash()` / `getLogicalStateHash()`.
+
+### Remaining Visual Fidelity & Cross-ISA Hardening
+- Support nested `BlendMode::Layer` / `RenderAlphaMask` inside an active `PushMask` and stroked gradient/bitmap fills in `SoftCanvas` + `CanvasAudioBridge`.
+- Unify AVM2 `DynamicMap` (`hashbrown`) iteration order across SIMD `Group::WIDTH` architectures (x86_64 / wasm32 vs aarch64) if cross-ISA native-vs-WASM lockstep on dynamic `for..in` SWFs is required.
+- Optional opt-in Cargo features in `det-vm` for `jpegxr` and `ruffle_video_software` (kept disabled by default to preserve a lean WASM binary).

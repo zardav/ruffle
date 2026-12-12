@@ -11,6 +11,7 @@ import { InnerPlayer } from "./inner.js";
 import { APIVersions } from "../../public/player/index.js";
 import { PlayerV1Impl } from "./impl_v1.js";
 import { DeterministicController } from "../../deterministic/controller.js";
+import { swfFileName } from "../../swf-utils.js";
 import type {
     DeterminismConfig,
     DeterministicEventListener,
@@ -18,6 +19,7 @@ import type {
     DeterministicMemoryStats,
     FrameRgbaResult,
     HeldInputsSnapshot,
+    ImportSolsOptions,
     LoadStateResult,
     ReplayHeader,
     ReplayInputEvent,
@@ -50,6 +52,8 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     #detFsCommandHandlers: Array<(command: string, args: string) => void> = [];
     #lastDetLoadOptions: string | URLLoadOptions | DataLoadOptions | null =
         null;
+    #detSwfBytes: Uint8Array | null = null;
+    #detSwfFilename = "movie.swf";
 
     get onFSCommand(): ((command: string, args: string) => void) | null {
         return this.#legacyFSCommandHandler;
@@ -156,6 +160,8 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         this.#detReadyState = ReadyState.HaveNothing;
         this.#detLoadedConfig = null;
         this.#lastDetLoadOptions = null;
+        this.#detSwfBytes = null;
+        this.#detSwfFilename = "movie.swf";
         this.#detController?.destroy();
         this.#detController = null;
         this.#detCanvas?.remove();
@@ -203,7 +209,17 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
 
         try {
             let swfBytes: Uint8Array;
+            let swfFilename = "movie.swf";
             if (typeof options === "string") {
+                try {
+                    const base =
+                        typeof document !== "undefined"
+                            ? document.baseURI
+                            : "https://ruffle.det/";
+                    swfFilename = swfFileName(new URL(options, base));
+                } catch {
+                    swfFilename = "movie.swf";
+                }
                 const resp = await fetch(options);
                 if (isStale()) {
                     return;
@@ -215,6 +231,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
                 }
                 swfBytes = new Uint8Array(await resp.arrayBuffer());
             } else if ("data" in options && options.data !== undefined) {
+                swfFilename = options.swfFileName || "movie.swf";
                 const raw = options.data;
                 if (raw instanceof Uint8Array) {
                     swfBytes = raw;
@@ -230,6 +247,15 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
                     swfBytes = new Uint8Array(raw);
                 }
             } else if ("url" in options && options.url) {
+                try {
+                    const base =
+                        typeof document !== "undefined"
+                            ? document.baseURI
+                            : "https://ruffle.det/";
+                    swfFilename = swfFileName(new URL(options.url, base));
+                } catch {
+                    swfFilename = "movie.swf";
+                }
                 const resp = await fetch(options.url);
                 if (isStale()) {
                     return;
@@ -256,6 +282,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
                     canvas.tabIndex = 0;
                     canvas.style.width = "100%";
                     canvas.style.height = "100%";
+                    canvas.style.objectFit = "contain";
                     canvas.style.display = "block";
                     canvas.style.position = "relative";
                     canvas.style.zIndex = "1";
@@ -289,8 +316,12 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
             // `https://ruffle.det/<swf_sha256>/movie.swf` for cross-origin / `data:` parity.
             await controller.loadSwf(swfBytes, "", [], loadParams);
             if (!isStale()) {
+                this.#detSwfBytes = new Uint8Array(swfBytes);
+                this.#detSwfFilename = swfFilename;
                 this.#detLoadedConfig = normalizedLoadedConfig;
                 this.#detReadyState = ReadyState.Loaded;
+                this.dispatchEvent(new Event("loadedmetadata"));
+                this.dispatchEvent(new Event("loadeddata"));
             }
             // Only destroy if the element disconnected or replaced `#detController`;
             // an overlapping newer `load()` shares the same active controller instance.
@@ -437,8 +468,9 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
 
     async importSols(
         sols: Array<[string, Uint8Array | number[]]>,
+        options?: ImportSolsOptions,
     ): Promise<void> {
-        await this.#requireDetController().importSols(sols);
+        await this.#requireDetController().importSols(sols, options);
     }
 
     async renderFrameRgba(): Promise<FrameRgbaResult> {
@@ -555,6 +587,26 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     }
 
     async downloadSwf(): Promise<void> {
+        if (this.#detController) {
+            if (!this.#detSwfBytes || typeof document === "undefined") {
+                return;
+            }
+            const copy = new Uint8Array(this.#detSwfBytes.byteLength);
+            copy.set(this.#detSwfBytes);
+            const blob = new Blob([copy], {
+                type: "application/x-shockwave-flash",
+            });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.style.display = "none";
+            a.href = url;
+            a.download = this.#detSwfFilename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            return;
+        }
         await this.#inner.downloadSwf();
     }
 

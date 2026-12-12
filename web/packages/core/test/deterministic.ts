@@ -7,6 +7,7 @@ import {
     DeterministicController,
     applyPageDeltaToWasmMemory,
     clearDetVmModuleCache,
+    compileDetVmModule,
     computeWasmBuildIdFromBytes,
     countDirtyPages,
     decodeFramePacket,
@@ -3912,6 +3913,278 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         assert.strictEqual(countDirtyPages(new Uint8Array(8192), changed), 1);
 
         ctrlFault.destroy();
+    });
+
+    it("Round 4 hardening: predicate stepUntil RAM purity, TLV 0x0008 swfUrl, #historyStartFrame guards, importSols modes, observer suppression, checkpoint frame_index check, compileDetVmModule, and fixed_fps validation", async function () {
+        this.timeout(45_000);
+        const dateSwfPath = path.join(repoRoot, "tests/tests/swfs/avm1/date/test.swf");
+        if (!fs.existsSync(detVmWasmPath) || !fs.existsSync(dateSwfPath)) {
+            this.skip();
+        }
+        const dateSwf = new Uint8Array(fs.readFileSync(dateSwfPath));
+        const cfgBase = {
+            seed: 44444n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: makeNodeWasmLoader(),
+        };
+
+        // 1. Predicate stepUntil(..., { renderLastOnly: true }) scrubs render_current_frame()
+        //    so hash matches what the predicate observed AND matches an identical headless peer!
+        const ctrlPred = new DeterministicController();
+        const ctrlHeadless = new DeterministicController();
+        ctrlPred.configureDeterminism(cfgBase);
+        ctrlHeadless.configureDeterminism(cfgBase);
+        await ctrlPred.loadSwf(dateSwf);
+        await ctrlHeadless.loadSwf(dateSwf);
+        let hashObservedInPred = "";
+        let logicalObservedInPred = "";
+        const reached = ctrlPred.stepUntil(
+            (ctx) => {
+                if (ctx.frameIndex === 6) {
+                    hashObservedInPred = ctrlPred.getStateHash();
+                    logicalObservedInPred = ctrlPred.getLogicalStateHash();
+                    return true;
+                }
+                return false;
+            },
+            { renderLastOnly: true },
+        );
+        assert.strictEqual(reached, 6);
+        for (let i = 0; i < 6; i++) {
+            ctrlHeadless.stepFrame([], { render: false });
+        }
+        assert.strictEqual(
+            ctrlPred.getStateHash(),
+            hashObservedInPred,
+            "stepUntil(predicate, { renderLastOnly: true }) must scrub render_current_frame() RAM mutations",
+        );
+        assert.strictEqual(
+            ctrlPred.getLogicalStateHash(),
+            logicalObservedInPred,
+            "stepUntil(predicate, { renderLastOnly: true }) must preserve logical hash observed in predicate",
+        );
+        assert.strictEqual(
+            ctrlPred.getStateHash(),
+            ctrlHeadless.getStateHash(),
+            "stepUntil(predicate, { renderLastOnly: true }) must match headless stepFrame(..., { render: false })",
+        );
+        ctrlPred.destroy();
+        ctrlHeadless.destroy();
+
+        // 2. TLV 0x0008 custom swfUrl persists across RFRP/RFSS and triggers T0 sync on loadStateDelta;
+        //    canonical default URL omits TLV 0x0008.
+        const customUrl = "https://custom.example.org/games/custom_arena.swf";
+        const ctrlCustom = new DeterministicController();
+        ctrlCustom.configureDeterminism({ ...cfgBase, swfUrl: customUrl });
+        await ctrlCustom.loadSwf(dateSwf);
+        ctrlCustom.stepFrames(4, { renderLastOnly: false });
+        const customHash = ctrlCustom.getStateHash();
+        const customReplay = await ctrlCustom.exportReplay();
+        const customSave = await ctrlCustom.saveStateDelta();
+        const repInfo = await inspectReplay(customReplay);
+        const saveInfo = await inspectSaveState(customSave);
+        assert.strictEqual(repInfo.header.swf_url, customUrl);
+        assert.strictEqual(saveInfo.header.swf_url, customUrl);
+
+        // Receiver booted with default canonical URL must auto-sync T0 to customUrl on loadStateDelta & loadReplay!
+        const ctrlReceiver = new DeterministicController();
+        ctrlReceiver.configureDeterminism(cfgBase);
+        await ctrlReceiver.loadSwf(dateSwf);
+        const defaultRepInfo = await inspectReplay(await ctrlReceiver.exportReplay());
+        assert.strictEqual(
+            defaultRepInfo.header.swf_url ?? null,
+            null,
+            "Canonical default swfUrl should omit TLV 0x0008",
+        );
+        const loadRes = await ctrlReceiver.loadStateDelta(customSave);
+        assert.strictEqual(loadRes.mode, "fast-delta");
+        assert.strictEqual(ctrlReceiver.getStateHash(), customHash);
+        const reExportedSaveInfo = await inspectSaveState(
+            await ctrlReceiver.saveStateDelta(),
+        );
+        assert.strictEqual(reExportedSaveInfo.header.swf_url, customUrl);
+
+        await ctrlReceiver.loadReplay(customReplay);
+        await ctrlReceiver.seekReplay(4);
+        assert.strictEqual(
+            ctrlReceiver.getLogicalStateHash(),
+            ctrlCustom.getLogicalStateHash(),
+        );
+        ctrlCustom.destroy();
+        ctrlReceiver.destroy();
+
+        // 3. Delta-only loadStateDelta() sets #historyStartFrame and blocks incomplete exports / pre-origin seeks
+        const ctrlSrc = new DeterministicController();
+        const ctrlDst = new DeterministicController();
+        ctrlSrc.configureDeterminism(cfgBase);
+        ctrlDst.configureDeterminism(cfgBase);
+        await ctrlSrc.loadSwf(dateSwf);
+        await ctrlDst.loadSwf(dateSwf);
+        ctrlSrc.stepFrames(5, { renderLastOnly: false });
+        const deltaOnly = await ctrlSrc.saveStateDelta({ includeRecipe: false });
+        await ctrlDst.loadStateDelta(deltaOnly);
+        await assert.rejects(
+            () => ctrlDst.exportReplay(),
+            /delta-only save state at frame 5/,
+        );
+        await assert.rejects(
+            () => ctrlDst.saveStateDelta({ includeRecipe: true }),
+            /includeRecipe: false/,
+        );
+        // Saving another delta-only snapshot MUST still succeed!
+        const chainedDeltaOnly = await ctrlDst.saveStateDelta({
+            includeRecipe: false,
+        });
+        assert.ok(chainedDeltaOnly.byteLength > 0);
+        ctrlDst.enableRollbackBuffer(10, 1);
+        ctrlDst.stepFrames(3, { renderLastOnly: false }); // frames 5 -> 8
+        await assert.rejects(
+            () => ctrlDst.seekLiveFrame(2),
+            /before delta-only save state origin frame 5/,
+        );
+        await assert.rejects(
+            () => ctrlDst.rollbackAndResimulate(3, {}),
+            /before delta-only save state origin frame 5/,
+        );
+        // Seeking within post-snapshot rollback history (frame 6 >= 5) MUST succeed!
+        assert.strictEqual(await ctrlDst.seekLiveFrame(6), 6);
+        ctrlSrc.destroy();
+        ctrlDst.destroy();
+
+        // 4. importSols() consistent merge (default) vs replace at frame 0 and mid-session
+        const ctrlSol = new DeterministicController();
+        ctrlSol.configureDeterminism({
+            ...cfgBase,
+            initialSols: [["slot_a", [1, 2]]],
+        });
+        await ctrlSol.loadSwf(dateSwf);
+        await ctrlSol.importSols([["slot_b", [3, 4]]]); // default merge at frame 0
+        let sols = await ctrlSol.exportSols();
+        assert.strictEqual(sols.length, 2);
+        await ctrlSol.importSols([["slot_c", [5]]], { mode: "replace" }); // replace at frame 0
+        sols = await ctrlSol.exportSols();
+        assert.strictEqual(sols.length, 1);
+        assert.strictEqual(sols[0]![0], "slot_c");
+
+        ctrlSol.stepFrame([], { render: true }); // frame 1 (mid-session)
+        await ctrlSol.importSols([["slot_d", [6, 7]]]); // default merge mid-session
+        sols = await ctrlSol.exportSols();
+        assert.strictEqual(sols.length, 2);
+        assert.ok(sols.some(([k]) => k === "slot_c"));
+        assert.ok(sols.some(([k]) => k === "slot_d"));
+        await ctrlSol.importSols([["slot_e", [8]]], { mode: "replace" }); // replace mid-session
+        sols = await ctrlSol.exportSols();
+        assert.strictEqual(sols.length, 1);
+        assert.strictEqual(sols[0]![0], "slot_e");
+        ctrlSol.destroy();
+
+        // 5. Internal reboots suppress preload traceObserver emissions
+        const ctrlObs = new DeterministicController();
+        const traces: string[] = [];
+        ctrlObs.setTraceObserver((m) => traces.push(m));
+        ctrlObs.configureDeterminism(cfgBase);
+        await ctrlObs.loadSwf(dateSwf);
+        ctrlObs.stepFrames(2, { renderLastOnly: false });
+        const repObs = await ctrlObs.exportReplay();
+        const countBeforeInternalLoad = traces.length;
+        await ctrlObs.loadReplay(repObs);
+        await ctrlObs.seekReplay(2);
+        assert.strictEqual(
+            traces.length,
+            countBeforeInternalLoad,
+            "Internal #bootFreshVm / #rebuildToFrame reboots must suppress preload trace observers",
+        );
+        ctrlObs.destroy();
+
+        // 6. seekReplay() detects corrupt checkpoint whose embedded frame_index != header.frame_index
+        const ctrlCp = new DeterministicController();
+        ctrlCp.configureDeterminism({
+            ...cfgBase,
+            checkpointIntervalFrames: 2,
+        });
+        await ctrlCp.loadSwf(dateSwf);
+        ctrlCp.stepFrames(4, { renderLastOnly: false });
+        const goodRep = await ctrlCp.exportReplay();
+        const parsedGood = await parseReplayEnvelope(goodRep);
+        assert.ok(parsedGood.checkpointDeltasGz.length >= 2);
+        // Craft a replay where the frame-4 checkpoint claims frame_index=4 with matching hash,
+        // but actually embeds the frame-2 page delta (so vm.frame_index() === 2 !== 4)!
+        const cp2Meta = parsedGood.header.checkpoints![0]!;
+        const cp2DeltaGz = parsedGood.checkpointDeltasGz[0]!;
+        const forgedReplay = await encodeReplayEnvelope({
+            wasmBuildId: parsedGood.header.wasm_build_id,
+            ruffleCommit: parsedGood.header.ruffle_commit,
+            swfSha256Hex: parsedGood.header.swf_sha256,
+            seed: cfgBase.seed,
+            startEpochMs: cfgBase.startEpochMs,
+            fixedFps: parsedGood.header.fixed_fps,
+            totalFrames: parsedGood.header.total_frames,
+            initialSols: parsedGood.header.initial_sols,
+            checkpoints: [
+                {
+                    frameIndex: 4,
+                    stateHash: BigInt("0x" + cp2Meta.state_hash),
+                    pageDeltaGz: cp2DeltaGz,
+                },
+            ],
+            events: parsedGood.header.stamped_events ?? [],
+        });
+        await ctrlCp.loadReplay(forgedReplay);
+        await ctrlCp.seekReplay(4);
+        assert.strictEqual(
+            ctrlCp.frameIndex,
+            4,
+            "seekReplay() must reject frame_index-mismatched checkpoint and fall back to T0 rebuild",
+        );
+        assert.strictEqual(ctrlCp.getReplayState().lastSeekUsedCheckpoint, false);
+        ctrlCp.destroy();
+
+        // 7. compileDetVmModule() pairs precompiled WebAssembly.Module with content-hashed wasmBuildId
+        const rawWasm = fs.readFileSync(detVmWasmPath);
+        const compiled = await compileDetVmModule(rawWasm);
+        assert.ok(compiled.module instanceof WebAssembly.Module);
+        const expectedBuildId = await computeWasmBuildIdFromBytes(rawWasm);
+        assert.strictEqual(compiled.wasmBuildId, expectedBuildId);
+
+        // 8. JS codec rejects non-finite / negative fixed_fps on RFRP and RFSS
+        for (const badFps of [Number.NaN, Number.POSITIVE_INFINITY, -60]) {
+            const badRep = await encodeReplayEnvelope({
+                wasmBuildId: "build-1",
+                ruffleCommit: "abc",
+                swfSha256Hex: "0".repeat(64),
+                seed: 1n,
+                startEpochMs: 1_700_000_000_000,
+                fixedFps: badFps,
+                totalFrames: 0,
+                initialSols: [],
+                checkpoints: [],
+                events: [],
+            });
+            await assert.rejects(
+                () => parseReplayEnvelope(badRep),
+                /Invalid replay fixed_fps/,
+            );
+
+            const badSave = await encodeSaveStateEnvelope({
+                wasmBuildId: "build-1",
+                ruffleCommit: "abc",
+                swfSha256Hex: "0".repeat(64),
+                frameIndex: 0,
+                seed: 1n,
+                startEpochMs: 1_700_000_000_000,
+                fixedFps: badFps,
+                rawMemLen: 65536,
+                stateHash: 0n,
+                canonicalRecipe: new Uint8Array(0),
+                pageDeltaGz: null,
+                sols: [],
+            });
+            assert.throws(
+                () => parseSaveStateEnvelope(badSave),
+                /Invalid save state fixed_fps/,
+            );
+        }
     });
 
 });

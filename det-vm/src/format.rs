@@ -28,9 +28,10 @@ pub const TLV_BASELINE_T0_HASH: u16 = 0x0004;
 pub const TLV_SOL_COUNT: u16 = 0x0005;
 pub const TLV_TIMEZONE_OFFSET_SECS: u16 = 0x0006;
 pub const TLV_PARAMETERS_JSON: u16 = 0x0007;
+pub const TLV_SWF_URL: u16 = 0x0008;
 
 /// Safety bounds against crafted/corrupt payloads (gzip bombs or huge memory allocations).
-pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_TARGET_MEM_BYTES: usize = 256 * 1024 * 1024;
 
 /// Canonical xxHash64 implementation matching the JS `xxHash64` implementation bit-for-bit.
@@ -333,6 +334,12 @@ pub fn decode_input_batch(bytes: &[u8]) -> Result<Vec<ReplayInputEvent>, String>
     for _ in 0..count {
         out.push(ReplayInputEvent::read_binary(&mut cur)?);
     }
+    if cur.remaining() > 0 {
+        return Err(format!(
+            "Trailing {} byte(s) after input batch payload",
+            cur.remaining()
+        ));
+    }
     Ok(out)
 }
 
@@ -455,6 +462,9 @@ impl ReplayEnvelope {
         let seed = cur.read_u64()?;
         let start_epoch_ms = cur.read_i64()?;
         let fixed_fps = cur.read_f64()?;
+        if !fixed_fps.is_finite() || fixed_fps < 0.0 {
+            return Err(format!("Invalid replay fixed_fps: {fixed_fps}"));
+        }
         let total_frames = cur.read_u32()?;
 
         let sol_count = cur.read_varuint_usize()?;
@@ -569,6 +579,15 @@ impl ReplayEnvelope {
             self.set_extension(TLV_PARAMETERS_JSON, json);
         }
     }
+
+    pub fn swf_url(&self) -> Option<&str> {
+        let bytes = self.get_extension(TLV_SWF_URL)?;
+        std::str::from_utf8(bytes).ok()
+    }
+
+    pub fn set_swf_url(&mut self, url: &str) {
+        self.set_extension(TLV_SWF_URL, url.as_bytes().to_vec());
+    }
 }
 
 /// Hybrid 3-layer cross-version portable save-state envelope (`RFSS` v1):
@@ -678,6 +697,9 @@ impl SaveStateEnvelope {
         let seed = cur.read_u64()?;
         let start_epoch_ms = cur.read_i64()?;
         let fixed_fps = cur.read_f64()?;
+        if !fixed_fps.is_finite() || fixed_fps < 0.0 {
+            return Err(format!("Invalid save state fixed_fps: {fixed_fps}"));
+        }
         let raw_mem_len = cur.read_u32()?;
         let state_hash = cur.read_u64()?;
         let flags = cur.read_u8()?;
@@ -787,6 +809,15 @@ impl SaveStateEnvelope {
         if let Ok(json) = serde_json::to_vec(params) {
             self.set_extension(TLV_PARAMETERS_JSON, json);
         }
+    }
+
+    pub fn swf_url(&self) -> Option<&str> {
+        let bytes = self.get_extension(TLV_SWF_URL)?;
+        std::str::from_utf8(bytes).ok()
+    }
+
+    pub fn set_swf_url(&mut self, url: &str) {
+        self.set_extension(TLV_SWF_URL, url.as_bytes().to_vec());
     }
 }
 
@@ -1718,5 +1749,72 @@ mod tests {
         let save_decoded = SaveStateEnvelope::decode(&save.encode().unwrap()).unwrap();
         assert_eq!(save_decoded.timezone_offset_secs(), Some(32_400));
         assert_eq!(save_decoded.parameters(), params);
+    }
+
+    #[test]
+    fn swf_url_tlv_round_trips_and_codecs_reject_invalid_inputs() {
+        let mut rep = ReplayEnvelope {
+            format_version: REPLAY_FORMAT_VERSION,
+            wasm_build_id: "build-1".into(),
+            ruffle_commit: "abc".into(),
+            swf_sha256: [0x33; 32],
+            seed: 99,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            total_frames: 5,
+            initial_sols: Vec::new(),
+            checkpoints: Vec::new(),
+            events: Vec::new(),
+            extensions: Vec::new(),
+        };
+        assert_eq!(rep.swf_url(), None);
+        rep.set_swf_url("https://game.example.com/v2/arena.swf");
+        let rep_dec = ReplayEnvelope::decode(&rep.encode().unwrap()).unwrap();
+        assert_eq!(rep_dec.swf_url(), Some("https://game.example.com/v2/arena.swf"));
+
+        let mut save = SaveStateEnvelope {
+            format_version: SAVESTATE_FORMAT_VERSION,
+            wasm_build_id: "build-1".into(),
+            ruffle_commit: "abc".into(),
+            swf_sha256: [0x33; 32],
+            frame_index: 5,
+            seed: 99,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            raw_mem_len: 65536,
+            state_hash: 0x5678,
+            canonical_recipe: Vec::new(),
+            page_delta_gz: None,
+            sols: Vec::new(),
+            extensions: Vec::new(),
+        };
+        save.set_swf_url("https://game.example.com/v2/arena.swf");
+        let save_dec = SaveStateEnvelope::decode(&save.encode().unwrap()).unwrap();
+        assert_eq!(save_dec.swf_url(), Some("https://game.example.com/v2/arena.swf"));
+
+        // Trailing garbage in decode_input_batch must be rejected
+        let mut batch = encode_input_batch(&[ReplayInputEvent::FocusGained]);
+        batch.push(0xFF);
+        let err = decode_input_batch(&batch).unwrap_err();
+        assert!(err.contains("Trailing"), "unexpected error: {err}");
+
+        // Non-finite / negative fixed_fps must be rejected on both RFRP and RFSS
+        for bad_fps in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut bad_rep = rep.clone();
+            bad_rep.fixed_fps = bad_fps;
+            let enc = bad_rep.encode().unwrap();
+            assert!(
+                ReplayEnvelope::decode(&enc).is_err(),
+                "ReplayEnvelope::decode must reject fixed_fps={bad_fps}"
+            );
+
+            let mut bad_save = save.clone();
+            bad_save.fixed_fps = bad_fps;
+            let enc_s = bad_save.encode().unwrap();
+            assert!(
+                SaveStateEnvelope::decode(&enc_s).is_err(),
+                "SaveStateEnvelope::decode must reject fixed_fps={bad_fps}"
+            );
+        }
     }
 }

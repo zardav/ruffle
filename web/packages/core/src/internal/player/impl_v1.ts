@@ -13,6 +13,7 @@ import type {
     DeterministicPlayerAPI,
     FrameRgbaResult,
     HeldInputsSnapshot,
+    ImportSolsOptions,
     LoadStateResult,
     ReplayHeader,
     ReplayInputEvent,
@@ -42,6 +43,7 @@ type DetHostElement = DeterministicPlayerAPI & {
     readonly loadedConfig: URLLoadOptions | DataLoadOptions | null;
     traceObserver: ((message: string) => void) | null;
     addFSCommandHandler(handler: (command: string, args: string) => void): void;
+    downloadSwf(): Promise<void>;
 };
 
 export class PlayerV1Impl implements PlayerV1 {
@@ -117,7 +119,7 @@ export class PlayerV1Impl implements PlayerV1 {
     }
 
     async downloadSwf(): Promise<void> {
-        await this.#inner.downloadSwf();
+        await this.#detHost.downloadSwf();
     }
 
     displayMessage(message: string): void {
@@ -254,8 +256,9 @@ export class PlayerV1Impl implements PlayerV1 {
 
     async importSols(
         sols: Array<[string, Uint8Array | number[]]>,
+        options?: ImportSolsOptions,
     ): Promise<void> {
-        await this.#detHost.importSols(sols);
+        await this.#detHost.importSols(sols, options);
     }
 
     async renderFrameRgba(): Promise<FrameRgbaResult> {

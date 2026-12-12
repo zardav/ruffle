@@ -8,7 +8,8 @@ use crate::backends::{
 use crate::format::{
     REPLAY_FORMAT_VERSION, ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent,
     SAVESTATE_FORMAT_VERSION, SaveStateEnvelope, StampedEvent, TLV_ASSET_MANIFEST_SHA256,
-    TLV_PARAMETERS_JSON, TLV_REPLAY_METADATA_JSON, TLV_TIMEZONE_OFFSET_SECS, decode_input_batch,
+    TLV_PARAMETERS_JSON, TLV_REPLAY_METADATA_JSON, TLV_SWF_URL, TLV_TIMEZONE_OFFSET_SECS,
+    decode_input_batch,
     format_hex_bytes, format_hex_u64, xxhash64,
 };
 use serde::Serialize;
@@ -34,9 +35,13 @@ pub const DEFAULT_WASM_BUILD_ID: &str = concat!(
 /// `T0` linear memory and `.sol` SharedObject storage keys.
 pub fn canonical_swf_url(swf_bytes: &[u8]) -> String {
     let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
+    canonical_swf_url_from_sha256(&swf_sha256)
+}
+
+fn canonical_swf_url_from_sha256(swf_sha256: &[u8; 32]) -> String {
     format!(
         "https://ruffle.det/{}/movie.swf",
-        format_hex_bytes(&swf_sha256)
+        format_hex_bytes(swf_sha256)
     )
 }
 
@@ -85,6 +90,7 @@ pub struct DeterministicVm {
     last_virtual_epoch_ms: i64,
     last_shape_count: usize,
     last_bitmap_count: usize,
+    last_sol_count: usize,
 }
 
 impl DeterministicVm {
@@ -277,6 +283,7 @@ impl DeterministicVm {
             last_virtual_epoch_ms: config.start_epoch_ms,
             last_shape_count: 0,
             last_bitmap_count: 0,
+            last_sol_count: 0,
         };
         vm.refresh_logical_state_hash();
         Ok(vm)
@@ -417,6 +424,7 @@ impl DeterministicVm {
         self.last_virtual_epoch_ms = epoch_ms;
         self.last_shape_count = shape_count;
         self.last_bitmap_count = bitmap_count;
+        self.last_sol_count = sol_count as usize;
     }
 
     /// Returns the cached deterministic 64-bit logical state digest over frame index,
@@ -488,7 +496,7 @@ impl DeterministicVm {
     }
 
     pub fn sol_count(&self) -> usize {
-        self.storage_handle.sol_count()
+        self.last_sol_count
     }
 
     pub fn export_sols(&mut self) -> Vec<(String, Vec<u8>)> {
@@ -502,6 +510,11 @@ impl DeterministicVm {
 
     pub fn import_sols(&mut self, sols: &[(String, Vec<u8>)]) {
         self.storage_handle.import_sols(sols);
+        self.refresh_logical_state_hash();
+    }
+
+    pub fn merge_sols(&mut self, sols: &[(String, Vec<u8>)]) {
+        self.storage_handle.merge_sols(sols);
         self.refresh_logical_state_hash();
     }
 
@@ -544,6 +557,9 @@ impl DeterministicVm {
             && let Ok(params_json) = serde_json::to_vec(&self.parameters)
         {
             extensions.push((TLV_PARAMETERS_JSON, params_json));
+        }
+        if self.swf_url != canonical_swf_url_from_sha256(&self.swf_sha256) {
+            extensions.push((TLV_SWF_URL, self.swf_url.as_bytes().to_vec()));
         }
 
         ReplayEnvelope {
@@ -620,6 +636,9 @@ impl DeterministicVm {
             && let Ok(params_json) = serde_json::to_vec(&self.parameters)
         {
             extensions.push((TLV_PARAMETERS_JSON, params_json));
+        }
+        if self.swf_url != canonical_swf_url_from_sha256(&self.swf_sha256) {
+            extensions.push((TLV_SWF_URL, self.swf_url.as_bytes().to_vec()));
         }
         Ok(SaveStateEnvelope {
             format_version: SAVESTATE_FORMAT_VERSION,
@@ -705,9 +724,14 @@ impl DeterministicVm {
             cfg = cfg.with_timezone_offset_secs(tz);
         }
         let parameters = envelope.parameters();
+        let effective_swf_url = if swf_url.trim().is_empty() {
+            envelope.swf_url().unwrap_or("")
+        } else {
+            swf_url
+        };
         let mut vm = Self::new_with_options(
             swf_bytes,
-            swf_url,
+            effective_swf_url,
             cfg,
             envelope.initial_sols.clone(),
             virtual_assets,
@@ -792,9 +816,14 @@ impl DeterministicVm {
             return Err("Save state does not contain a Layer 1 canonical recipe for cross-version recovery".into());
         }
         let replay = ReplayEnvelope::decode(&save.canonical_recipe)?;
+        let effective_swf_url = if swf_url.trim().is_empty() {
+            save.swf_url().unwrap_or("")
+        } else {
+            swf_url
+        };
         Self::rebuild_from_replay_with_assets(
             swf_bytes,
-            swf_url,
+            effective_swf_url,
             &replay,
             save.frame_index,
             virtual_assets,
