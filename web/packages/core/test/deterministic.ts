@@ -3979,13 +3979,15 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         ctrlCustom.configureDeterminism({ ...cfgBase, swfUrl: customUrl });
         await ctrlCustom.loadSwf(dateSwf);
         ctrlCustom.stepFrames(4, { renderLastOnly: false });
-        const customHash = ctrlCustom.getStateHash();
         const customReplay = await ctrlCustom.exportReplay();
         const customSave = await ctrlCustom.saveStateDelta();
+        // Capture post-saveStateDelta hash (saveStateDelta compacts GC via prepare_for_snapshot()).
+        const customHash = ctrlCustom.getStateHash();
         const repInfo = await inspectReplay(customReplay);
         const saveInfo = await inspectSaveState(customSave);
         assert.strictEqual(repInfo.header.swf_url, customUrl);
         assert.strictEqual(saveInfo.header.swf_url, customUrl);
+        assert.strictEqual(saveInfo.header.state_hash, customHash);
 
         // Receiver booted with default canonical URL must auto-sync T0 to customUrl on loadStateDelta & loadReplay!
         const ctrlReceiver = new DeterministicController();

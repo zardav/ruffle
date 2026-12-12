@@ -676,8 +676,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
             throw new Error("No SWF loaded");
         }
         if (this.#vm) {
-            this.#vm.free();
+            const prevVm = this.#vm;
             this.#vm = null;
+            try {
+                prevVm.free();
+            } catch {
+                // Ignore traps if prior WASM linear memory was corrupted before recovery reboot;
+                // the entire WebAssembly.Instance is being discarded immediately below.
+            }
         }
 
         // Always instantiate a fresh WebAssembly.Instance (reusing the compiled
@@ -1918,6 +1924,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 }
                 candidates.sort((a, b) => b.frame - a.frame);
 
+                let vmMaybePoisoned = false;
                 for (const cand of candidates) {
                     const cp = checkpoints[cand.idx]!;
                     const bestFrame = cand.frame;
@@ -1943,8 +1950,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         );
                         let active = this.#requireReady();
                         if (
-                            active.binding.memory.buffer.byteLength >
-                                alignedTargetLen &&
+                            (vmMaybePoisoned ||
+                                active.binding.memory.buffer.byteLength >
+                                    alignedTargetLen) &&
                             this.#config
                         ) {
                             await this.#bootFreshVm(
@@ -1953,6 +1961,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 true,
                             );
                             this.#captureMemoryBaseline();
+                            vmMaybePoisoned = false;
                             active = this.#requireReady();
                         }
 
@@ -1962,13 +1971,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             active.binding.memory,
                         );
 
-                        const restoredFrame = active.vm.frame_index();
-                        if (restoredFrame !== bestFrame) {
-                            throw new Error(
-                                `Replay checkpoint frame index mismatch: expected ${bestFrame}, got ${restoredFrame}`,
-                            );
-                        }
-
+                        // Verify pure-JS dirty-page hash BEFORE entering WASM so corrupt RAM
+                        // never traps Rust or poisons wasm-bindgen RefCell borrow flags.
                         const restoredHash = this.getStateHash();
                         if (
                             cp.state_hash &&
@@ -1977,6 +1981,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         ) {
                             throw new Error(
                                 `Replay checkpoint hash mismatch at frame ${bestFrame}: expected ${cp.state_hash}, got ${restoredHash}`,
+                            );
+                        }
+
+                        vmMaybePoisoned = true;
+                        const restoredFrame = active.vm.frame_index();
+                        if (restoredFrame !== bestFrame) {
+                            throw new Error(
+                                `Replay checkpoint frame index mismatch: expected ${bestFrame}, got ${restoredFrame}`,
                             );
                         }
 
@@ -3160,8 +3172,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
     #cleanupDestroyedResources(): void {
         if (this.#vm) {
-            this.#vm.free();
+            const prevVm = this.#vm;
             this.#vm = null;
+            try {
+                prevVm.free();
+            } catch {
+                // Ignore traps if prior WASM linear memory was corrupted before recovery reboot;
+                // the entire WebAssembly.Instance is being discarded immediately below.
+            }
         }
         this.#binding = null;
         this.#releaseJsModuleSlot();
