@@ -1022,6 +1022,26 @@ try {
                 const customLoadRes = await pData.loadStateDelta(customSave);
                 const dataAfterCustomLoadHash = pData.getStateHash();
 
+                // Round 5 checks: volume carry-over, playbackSpeed, getLastFrameDigests,
+                // preserveLiveState save, and stepUntilAsync
+                const pVol = ruffle.createPlayer();
+                pVol.volume = 0.25;
+                pVol.configureDeterminism({
+                    seed: 777n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 60,
+                });
+                const carriedVolume = pVol.volume;
+                pVol.setPlaybackSpeed(0.5);
+                const liveSpeed = pVol.getPlaybackSpeed();
+                await pVol.load({ data: swfBytes });
+                const asyncFrame = await pVol.stepUntilAsync((ctx) => ctx.frameIndex >= 3);
+                const lastDigests = pVol.getLastFrameDigests();
+                const prePureSaveHash = pVol.getStateHash();
+                await pVol.saveStateDelta({ preserveLiveState: true });
+                const postPureSaveHash = pVol.getStateHash();
+                pVol.remove();
+
                 pCustom.remove();
                 pUrl.remove();
                 pData.remove();
@@ -1060,6 +1080,13 @@ try {
                     customLoadMode: customLoadRes.mode,
                     customHash,
                     dataAfterCustomLoadHash,
+                    carriedVolume,
+                    liveSpeed,
+                    asyncFrame,
+                    lastDigestsFrame: lastDigests ? lastDigests.frameIndex : -1,
+                    lastDigestsRenderLen: lastDigests ? lastDigests.renderDigest.length : 0,
+                    prePureSaveHash,
+                    postPureSaveHash,
                 };
             });
         });
@@ -1088,6 +1115,12 @@ try {
         assert.strictEqual(qw.hashAfterPredStepUntil, qw.predObservedHash, `[${engine}] predicate stepUntil({ renderLastOnly: true }) leaked unscrubbed RAM`);
         assert.strictEqual(qw.customLoadMode, "fast-delta", `[${engine}] custom swfUrl save transfer did not use fast-delta`);
         assert.strictEqual(qw.dataAfterCustomLoadHash, qw.customHash, `[${engine}] custom swfUrl save transfer hash mismatch`);
+        assert.strictEqual(qw.carriedVolume, 0.25, `[${engine}] player.volume did not carry over into configureDeterminism()`);
+        assert.strictEqual(qw.liveSpeed, 0.5, `[${engine}] setPlaybackSpeed/getPlaybackSpeed mismatch`);
+        assert.strictEqual(qw.asyncFrame, 3, `[${engine}] stepUntilAsync() target mismatch`);
+        assert.strictEqual(qw.lastDigestsFrame, 3, `[${engine}] getLastFrameDigests() frameIndex mismatch`);
+        assert.strictEqual(qw.lastDigestsRenderLen, 16, `[${engine}] getLastFrameDigests() renderDigest invalid`);
+        assert.strictEqual(qw.postPureSaveHash, qw.prePureSaveHash, `[${engine}] saveStateDelta({ preserveLiveState: true }) perturbed live hash`);
         rgbaDigestsByBrowser[engine] = qw.rgbaHash;
         console.log(
             `  [${engine}] URL-vs-data fast-delta parity + metadata + renderFrameRgba (crc=${qw.rgbaHash}) + rewindFrames OK`,

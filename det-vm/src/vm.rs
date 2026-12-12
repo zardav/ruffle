@@ -330,7 +330,13 @@ impl DeterministicVm {
                     lock.handle_event(player_ev);
                 }
             }
+            if !render {
+                self.render_handle.set_suppress_frame_submit(true);
+            }
             lock.step_frame(dt_ms, render);
+            if !render {
+                self.render_handle.set_suppress_frame_submit(false);
+            }
         }
 
         // Poll any virtual Loader/URLLoader futures synchronously in deterministic FIFO order
@@ -510,11 +516,19 @@ impl DeterministicVm {
 
     pub fn import_sols(&mut self, sols: &[(String, Vec<u8>)]) {
         self.storage_handle.import_sols(sols);
+        self.player.lock().unwrap().evict_shared_objects(None);
         self.refresh_logical_state_hash();
     }
 
     pub fn merge_sols(&mut self, sols: &[(String, Vec<u8>)]) {
         self.storage_handle.merge_sols(sols);
+        if !sols.is_empty() {
+            let keys: Vec<&str> = sols.iter().map(|(k, _)| k.as_str()).collect();
+            self.player
+                .lock()
+                .unwrap()
+                .evict_shared_objects(Some(&keys));
+        }
         self.refresh_logical_state_hash();
     }
 
@@ -816,6 +830,12 @@ impl DeterministicVm {
             return Err("Save state does not contain a Layer 1 canonical recipe for cross-version recovery".into());
         }
         let replay = ReplayEnvelope::decode(&save.canonical_recipe)?;
+        if save.frame_index > replay.total_frames {
+            return Err(format!(
+                "Save state frame_index ({}) exceeds canonical recipe total_frames ({})",
+                save.frame_index, replay.total_frames
+            ));
+        }
         let effective_swf_url = if swf_url.trim().is_empty() {
             save.swf_url().unwrap_or("")
         } else {

@@ -6,7 +6,8 @@
  * Canvas, WebGL, AudioContext, or DOM event listener externrefs.
  */
 
-import type { HeldInputsSnapshot, ReplayInputEvent } from "./types.js";
+import { formatHex64 } from "./codec.js";
+import type { FrameDigests, HeldInputsSnapshot, ReplayInputEvent } from "./types.js";
 
 export interface ProxyMatrix {
     a: number;
@@ -602,6 +603,7 @@ export interface BridgeResourceSnapshot {
     shapes: Map<number, StoredShape>;
     bitmaps: Map<number, HTMLCanvasElement>;
     lastPacket: Uint8Array | null;
+    lastFrameDigests: FrameDigests | null;
 }
 
 export class CanvasAudioBridge {
@@ -610,6 +612,7 @@ export class CanvasAudioBridge {
     #shapes: Map<number, StoredShape> = new Map();
     #bitmaps: Map<number, HTMLCanvasElement> = new Map();
     #lastPacket: Uint8Array | null = null;
+    #lastFrameDigests: FrameDigests | null = null;
     #audioCtx: AudioContext | null = null;
     #nextAudioTime = 0;
     #volume = 1.0;
@@ -639,11 +642,55 @@ export class CanvasAudioBridge {
 
         const toLogical = (clientX: number, clientY: number): [number, number] => {
             const rect = canvas.getBoundingClientRect();
-            const rw = rect.width || this.#stageWidth || 1;
-            const rh = rect.height || this.#stageHeight || 1;
+            const sw = this.#stageWidth || 1;
+            const sh = this.#stageHeight || 1;
+            const rw = rect.width || sw;
+            const rh = rect.height || sh;
+            let contentLeft = rect.left;
+            let contentTop = rect.top;
+            let contentW = rw;
+            let contentH = rh;
+
+            let objectFit = "";
+            if (
+                typeof getComputedStyle === "function" &&
+                typeof Element !== "undefined" &&
+                canvas instanceof Element
+            ) {
+                objectFit = getComputedStyle(canvas).objectFit || "";
+            } else if (canvas.style && typeof canvas.style.objectFit === "string") {
+                objectFit = canvas.style.objectFit;
+            }
+
+            if (objectFit === "contain" || objectFit === "scale-down") {
+                let scale = Math.min(rw / sw, rh / sh);
+                if (objectFit === "scale-down") {
+                    scale = Math.min(scale, 1);
+                }
+                if (scale > 0 && Number.isFinite(scale)) {
+                    contentW = sw * scale;
+                    contentH = sh * scale;
+                    contentLeft = rect.left + (rw - contentW) * 0.5;
+                    contentTop = rect.top + (rh - contentH) * 0.5;
+                }
+            } else if (objectFit === "cover") {
+                const scale = Math.max(rw / sw, rh / sh);
+                if (scale > 0 && Number.isFinite(scale)) {
+                    contentW = sw * scale;
+                    contentH = sh * scale;
+                    contentLeft = rect.left + (rw - contentW) * 0.5;
+                    contentTop = rect.top + (rh - contentH) * 0.5;
+                }
+            } else if (objectFit === "none") {
+                contentW = sw;
+                contentH = sh;
+                contentLeft = rect.left + (rw - contentW) * 0.5;
+                contentTop = rect.top + (rh - contentH) * 0.5;
+            }
+
             return [
-                ((clientX - rect.left) / rw) * this.#stageWidth,
-                ((clientY - rect.top) / rh) * this.#stageHeight,
+                ((clientX - contentLeft) / (contentW || 1)) * sw,
+                ((clientY - contentTop) / (contentH || 1)) * sh,
             ];
         };
 
@@ -819,6 +866,16 @@ export class CanvasAudioBridge {
         };
     }
 
+    /**
+     * Silently clears tracked held keys and mouse buttons without emitting synthetic
+     * `key_up` / `mouse_up` events (used during rewind / replay takeover transitions
+     * so stale browser key releases are not injected onto the first resumed frame).
+     */
+    clearHeldInputs(): void {
+        this.#heldKeys.clear();
+        this.#heldMouseButtons.clear();
+    }
+
     releaseAllInputs(): void {
         const emit = this.#onInput;
         if (this.#heldKeys.size > 0) {
@@ -872,7 +929,12 @@ export class CanvasAudioBridge {
         this.#shapes.clear();
         this.#bitmaps.clear();
         this.#lastPacket = null;
+        this.#lastFrameDigests = null;
         this.#nextAudioTime = 0;
+    }
+
+    getLastFrameDigests(): FrameDigests | null {
+        return this.#lastFrameDigests ? { ...this.#lastFrameDigests } : null;
     }
 
     snapshotResources(): BridgeResourceSnapshot {
@@ -880,6 +942,9 @@ export class CanvasAudioBridge {
             shapes: new Map(this.#shapes),
             bitmaps: new Map(this.#bitmaps),
             lastPacket: this.#lastPacket,
+            lastFrameDigests: this.#lastFrameDigests
+                ? { ...this.#lastFrameDigests }
+                : null,
         };
     }
 
@@ -887,6 +952,9 @@ export class CanvasAudioBridge {
         this.#shapes = new Map(snapshot.shapes);
         this.#bitmaps = new Map(snapshot.bitmaps);
         this.#lastPacket = snapshot.lastPacket;
+        this.#lastFrameDigests = snapshot.lastFrameDigests
+            ? { ...snapshot.lastFrameDigests }
+            : null;
     }
 
     rePresentLastPacket(): void {
@@ -911,6 +979,11 @@ export class CanvasAudioBridge {
         const packet = decodeFramePacket(packetBytes);
         this.#stageWidth = packet.width;
         this.#stageHeight = packet.height;
+        this.#lastFrameDigests = {
+            frameIndex: packet.frameIndex,
+            renderDigest: formatHex64(packet.renderDigest),
+            audioDigest: formatHex64(packet.audioDigest),
+        };
 
         for (const id of packet.freedShapeIds) {
             this.#shapes.delete(id);
@@ -1474,7 +1547,11 @@ export class CanvasAudioBridge {
             return;
         }
         if (!this.#audioCtx) {
-            this.#audioCtx = new AudioContext({ sampleRate: 44100 });
+            try {
+                this.#audioCtx = new AudioContext({ sampleRate: 44100 });
+            } catch {
+                this.#audioCtx = new AudioContext();
+            }
             this.#nextAudioTime = 0;
         }
         if (this.#audioCtx.state === "suspended") {

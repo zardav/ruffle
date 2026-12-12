@@ -585,11 +585,15 @@ impl Player {
         while frame < max_frames_per_tick
             && self.frame_accumulator + early_frame_tolerance >= frame_duration
         {
-            let timer = Instant::now();
-            self.run_frame();
-            let elapsed = timer.elapsed().as_millis() as f64;
+            if self.deterministic {
+                self.run_frame();
+            } else {
+                let timer = Instant::now();
+                self.run_frame();
+                let elapsed = timer.elapsed().as_millis() as f64;
 
-            self.add_frame_timing(elapsed);
+                self.add_frame_timing(elapsed);
+            }
 
             self.frame_accumulator -= frame_duration;
             frame += 1;
@@ -2565,6 +2569,25 @@ impl Player {
                 {
                     tracing::error!("Error flushing AVM2 shared object");
                 }
+            }
+        });
+    }
+
+    /// Evicts cached AVM1 and AVM2 `SharedObject` instances so subsequent
+    /// `SharedObject.getLocal()` calls reload from storage and `flush_shared_objects()`
+    /// does not overwrite externally imported `.sol` data.
+    /// When `keys` is `None`, clears all cached `SharedObject` entries.
+    pub fn evict_shared_objects(&mut self, keys: Option<&[&str]>) {
+        self.update(|context| match keys {
+            Some(keys) => {
+                for &key in keys {
+                    context.avm1_shared_objects.remove(key);
+                    context.avm2_shared_objects.remove(key);
+                }
+            }
+            None => {
+                context.avm1_shared_objects.clear();
+                context.avm2_shared_objects.clear();
             }
         });
     }

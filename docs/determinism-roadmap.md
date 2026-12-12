@@ -132,3 +132,25 @@ For the current architecture, binary formats (`RFRP` / `RFSS` / `RFD2`), and imp
 - Support nested `BlendMode::Layer` / `RenderAlphaMask` inside an active `PushMask` and stroked gradient/bitmap fills in `SoftCanvas` + `CanvasAudioBridge`.
 - Unify AVM2 `DynamicMap` (`hashbrown`) iteration order across SIMD `Group::WIDTH` architectures (x86_64 / wasm32 vs aarch64) if cross-ISA native-vs-WASM lockstep on dynamic `for..in` SWFs is required.
 - Optional opt-in Cargo features in `det-vm` for `jpegxr` and `ruffle_video_software` (kept disabled by default to preserve a lean WASM binary).
+---
+
+## 9. Creator Ergonomics, Inspection & Catalog Tooling
+
+### Canonical Effective Input-State Query (`getCanonicalInputState()`)
+- Track canonical held keys, mouse buttons, and `(x, y)` directly from the effective `ReplayInputEvent` stream (rebuilt on seek from recorded events) so speedrunning sites, streamers, and TAS tools can render accurate live + replay input-viewer HUDs even when browser DOM listeners are idle.
+
+### Declarative Frame-Scheduled Input Scripting (`InputScriptBuilder`)
+- Lightweight pure-TS macro/script compiler (`holdKey`, `tapKey`, `clickAt`, `autofire`) emitting a `Map<number, ReplayInputEvent[]>` or standalone `RFRP` replay for effortless QA test authoring, speedrun routing, and automated game demos.
+
+### Non-Destructive Timeline Branching & Undo/Redo (`TimelineTree`)
+- Pure-JS timeline tree preserving truncated `#recordedInputsByFrame` branches on `seekLiveFrame()` / `rewindFrames()` so TAS editors, puzzle solvers, and QA engineers can switch routes, undo accidental rewinds, or export any branch as an independent `RFRP` with zero WASM overhead.
+- Optional `startRewind(speed)` / `stopRewind()` hold-to-rewind loop helper layered over `rewindFrames()` and `#recordedCheckpoints`.
+
+### Pure-Function `.sol` AMF Inspector & Editor (`decodeSolToJson` / `encodeSolFromJson`)
+- Expose stateless `flash-lso` helpers in `det-vm` (touching zero VM state) to convert opaque AMF0/AMF3 `.sol` bytes to/from JSON for practice-mode save editors, unlock tools, and QA fixture generation.
+
+### Read-Only Visible Stage & Text-Field Inspector (`inspectStageText()` / `dumpDisplayTree()`)
+- Observation-pure (page-delta-scrubbed) walk of the live Stage display tree returning visible `EditText` strings, instance names, `MovieClip` frame/label state, and bounding boxes — working out of the box on closed-source / obfuscated SWFs for RL reward extraction, speedrun auto-splitters, accessibility, and Playwright text assertions.
+
+### One-Call SWF Determinism & Compatibility Auditor (`auditSwfDeterminism()`)
+- Forward non-fatal compatibility diagnostics out-of-band (missing virtual asset URLs, Stage3D/PixelBender/bitmap-filter usage, `ExternalInterface` calls, `LocalConnection`/socket attempts) using the same zero-perturbation `Symbol.for("ruffle.det.hostCallbacks")` pattern as `traceObserver` for automated catalog-wide SWF triage.

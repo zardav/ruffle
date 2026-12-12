@@ -11,6 +11,7 @@ import type {
     DeterministicEventName,
     DeterministicMemoryStats,
     DeterministicPlayerAPI,
+    FrameDigests,
     FrameRgbaResult,
     HeldInputsSnapshot,
     ImportSolsOptions,
@@ -205,6 +206,14 @@ export class PlayerV1Impl implements PlayerV1 {
         this.#detHost.setReplaySpeed(speed);
     }
 
+    setPlaybackSpeed(speed: number): void {
+        this.#detHost.setPlaybackSpeed(speed);
+    }
+
+    getPlaybackSpeed(): number {
+        return this.#detHost.getPlaybackSpeed();
+    }
+
     async seekReplay(targetFrame: number): Promise<void> {
         await this.#detHost.seekReplay(targetFrame);
     }
@@ -304,6 +313,17 @@ export class PlayerV1Impl implements PlayerV1 {
         options?: StepUntilOptions,
     ): number {
         return this.#detHost.stepUntil(targetOrPredicate, options);
+    }
+
+    stepUntilAsync(
+        targetOrPredicate: number | StepUntilPredicate,
+        options?: StepUntilOptions,
+    ): Promise<number> {
+        return this.#detHost.stepUntilAsync(targetOrPredicate, options);
+    }
+
+    getLastFrameDigests(): FrameDigests | null {
+        return this.#detHost.getLastFrameDigests();
     }
 
     getRecordedEvents(

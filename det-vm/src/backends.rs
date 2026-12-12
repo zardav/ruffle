@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;
-use swf::{BlendMode, Color, ColorTransform, FillStyle, LineCapStyle, LineJoinStyle};
+use swf::{BlendMode, Color, ColorTransform, FillStyle, GradientInterpolation, GradientSpread, LineCapStyle, LineJoinStyle};
 use url::{ParseError, Url};
 
 /// Binary frame packet v2 magic (`RFD2`): zero-JSON shapes, bitmaps, freed IDs, commands, PCM.
@@ -365,11 +365,15 @@ pub enum ProxyFillStyle {
     LinearGradient {
         matrix: ProxyMatrix,
         stops: Vec<ProxyGradientStop>,
+        spread: u8,
+        interpolation: u8,
     },
     RadialGradient {
         matrix: ProxyMatrix,
         stops: Vec<ProxyGradientStop>,
         focal_point: f32,
+        spread: u8,
+        interpolation: u8,
     },
     Bitmap {
         bitmap_id: u32,
@@ -386,7 +390,7 @@ impl ProxyFillStyle {
                 out.push(0);
                 color.write_binary(out);
             }
-            Self::LinearGradient { matrix, stops } => {
+            Self::LinearGradient { matrix, stops, .. } => {
                 out.push(1);
                 matrix.write_binary(out);
                 let count = stops.len().min(u16::MAX as usize) as u16;
@@ -400,6 +404,7 @@ impl ProxyFillStyle {
                 matrix,
                 stops,
                 focal_point,
+                ..
             } => {
                 out.push(2);
                 matrix.write_binary(out);
@@ -678,6 +683,7 @@ pub struct ProxyRenderState {
     dirty_bitmaps: BTreeSet<u32>,
     freed_shapes: BTreeSet<u32>,
     freed_bitmaps: BTreeSet<u32>,
+    suppress_frame_submit: bool,
     capture_rgba_commands: bool,
     captured_rgba_clear: Option<ProxyColor>,
     captured_rgba_commands: Vec<ProxyCommand>,
@@ -698,6 +704,7 @@ impl ProxyRenderState {
             dirty_bitmaps: BTreeSet::new(),
             freed_shapes: BTreeSet::new(),
             freed_bitmaps: BTreeSet::new(),
+            suppress_frame_submit: false,
             capture_rgba_commands: false,
             captured_rgba_clear: None,
             captured_rgba_commands: Vec::new(),
@@ -738,6 +745,13 @@ impl ProxyRenderHandle {
     pub fn last_clear_hex(&self) -> String {
         let c = self.state.lock().unwrap().last_clear;
         format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+    }
+
+    /// Suppresses updating `last_clear` / `last_commands_bin` / `last_render_digest`
+    /// during `Player::render_no_draw()` without misclassifying legitimate empty-stage
+    /// `render: true` frames that also carry `cacheAsBitmap` updates.
+    pub fn set_suppress_frame_submit(&self, suppress: bool) {
+        self.state.lock().unwrap().suppress_frame_submit = suppress;
     }
 
     /// Enables one-shot command-list capture for the upcoming `Player::render()` call so
@@ -919,6 +933,15 @@ impl ProxyRenderBackend {
                         color: r.color.into(),
                     })
                     .collect(),
+                spread: match g.spread {
+                    GradientSpread::Pad => 0,
+                    GradientSpread::Reflect => 1,
+                    GradientSpread::Repeat => 2,
+                },
+                interpolation: match g.interpolation {
+                    GradientInterpolation::Rgb => 0,
+                    GradientInterpolation::LinearRgb => 1,
+                },
             },
             FillStyle::RadialGradient(g) => ProxyFillStyle::RadialGradient {
                 matrix: g.matrix.into(),
@@ -931,6 +954,15 @@ impl ProxyRenderBackend {
                     })
                     .collect(),
                 focal_point: 0.0,
+                spread: match g.spread {
+                    GradientSpread::Pad => 0,
+                    GradientSpread::Reflect => 1,
+                    GradientSpread::Repeat => 2,
+                },
+                interpolation: match g.interpolation {
+                    GradientInterpolation::Rgb => 0,
+                    GradientInterpolation::LinearRgb => 1,
+                },
             },
             FillStyle::FocalGradient {
                 gradient,
@@ -946,6 +978,15 @@ impl ProxyRenderBackend {
                     })
                     .collect(),
                 focal_point: focal_point.to_f32(),
+                spread: match gradient.spread {
+                    GradientSpread::Pad => 0,
+                    GradientSpread::Reflect => 1,
+                    GradientSpread::Repeat => 2,
+                },
+                interpolation: match gradient.interpolation {
+                    GradientInterpolation::Rgb => 0,
+                    GradientInterpolation::LinearRgb => 1,
+                },
             },
             FillStyle::Bitmap {
                 id,
@@ -1220,10 +1261,11 @@ impl<'a> SoftCanvas<'a> {
                 sa + da * inv_sa,
             )
         } else if mode == BlendMode::Difference as u8 {
+            // W3C/Flash premultiplied Difference: sr + dr - 2 * min(sr * da, dr * sa)
             (
-                (dr - sr).abs() * sa + dr * inv_sa,
-                (dg - sg).abs() * sa + dg * inv_sa,
-                (db - sb).abs() * sa + db * inv_sa,
+                (sr + dr - 2.0 * (sr * da).min(dr * sa)).clamp(0.0, 255.0),
+                (sg + dg - 2.0 * (sg * da).min(dg * sa)).clamp(0.0, 255.0),
+                (sb + db - 2.0 * (sb * da).min(db * sa)).clamp(0.0, 255.0),
                 sa + da * inv_sa,
             )
         } else if mode == BlendMode::Invert as u8 {
@@ -1347,7 +1389,33 @@ impl<'a> SoftCanvas<'a> {
     }
 }
 
-fn sample_gradient(stops: &[ProxyGradientStop], t: f32) -> ProxyColor {
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let clamped = c.clamp(0.0, 1.0);
+    let s = if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn sample_gradient(
+    stops: &[ProxyGradientStop],
+    t: f32,
+    spread: u8,
+    interpolation: u8,
+) -> ProxyColor {
     if stops.is_empty() {
         return ProxyColor {
             r: 0,
@@ -1356,16 +1424,47 @@ fn sample_gradient(stops: &[ProxyGradientStop], t: f32) -> ProxyColor {
             a: 0,
         };
     }
-    let clamped = t.clamp(0.0, 1.0);
-    if clamped <= stops[0].ratio {
+    let mapped = if !t.is_finite() {
+        0.0
+    } else {
+        match spread {
+            1 => {
+                // Reflect
+                let m = t.rem_euclid(2.0);
+                if m > 1.0 { 2.0 - m } else { m }
+            }
+            2 => {
+                // Repeat
+                t.rem_euclid(1.0)
+            }
+            _ => t.clamp(0.0, 1.0),
+        }
+    };
+    if mapped <= stops[0].ratio {
         return stops[0].color;
     }
     for win in stops.windows(2) {
         let a = win[0];
         let b = win[1];
-        if clamped <= b.ratio {
+        if mapped <= b.ratio {
             let span = (b.ratio - a.ratio).max(1e-6);
-            let f = ((clamped - a.ratio) / span).clamp(0.0, 1.0);
+            let f = ((mapped - a.ratio) / span).clamp(0.0, 1.0);
+            let alpha = (f32::from(a.color.a) + (f32::from(b.color.a) - f32::from(a.color.a)) * f)
+                .round() as u8;
+            if interpolation == 1 {
+                let lr = srgb_u8_to_linear(a.color.r)
+                    + (srgb_u8_to_linear(b.color.r) - srgb_u8_to_linear(a.color.r)) * f;
+                let lg = srgb_u8_to_linear(a.color.g)
+                    + (srgb_u8_to_linear(b.color.g) - srgb_u8_to_linear(a.color.g)) * f;
+                let lb = srgb_u8_to_linear(a.color.b)
+                    + (srgb_u8_to_linear(b.color.b) - srgb_u8_to_linear(a.color.b)) * f;
+                return ProxyColor {
+                    r: linear_to_srgb_u8(lr),
+                    g: linear_to_srgb_u8(lg),
+                    b: linear_to_srgb_u8(lb),
+                    a: alpha,
+                };
+            }
             return ProxyColor {
                 r: (f32::from(a.color.r) + (f32::from(b.color.r) - f32::from(a.color.r)) * f)
                     .round() as u8,
@@ -1373,8 +1472,7 @@ fn sample_gradient(stops: &[ProxyGradientStop], t: f32) -> ProxyColor {
                     .round() as u8,
                 b: (f32::from(a.color.b) + (f32::from(b.color.b) - f32::from(a.color.b)) * f)
                     .round() as u8,
-                a: (f32::from(a.color.a) + (f32::from(b.color.a) - f32::from(a.color.a)) * f)
-                    .round() as u8,
+                a: alpha,
             };
         }
     }
@@ -1391,19 +1489,29 @@ fn sample_fill_style(
     // Returns (color, is_premultiplied)
     match style {
         ProxyFillStyle::Color { color } => (ct.apply_rgba(*color), false),
-        ProxyFillStyle::LinearGradient { matrix, stops } => {
+        ProxyFillStyle::LinearGradient {
+            matrix,
+            stops,
+            spread,
+            interpolation,
+        } => {
             let t = if let Some(inv) = matrix.invert() {
                 let (gx, _) = inv.apply(local_x, local_y);
                 (gx + 819.2) / 1638.4
             } else {
                 0.0
             };
-            (ct.apply_rgba(sample_gradient(stops, t)), false)
+            (
+                ct.apply_rgba(sample_gradient(stops, t, *spread, *interpolation)),
+                false,
+            )
         }
         ProxyFillStyle::RadialGradient {
             matrix,
             stops,
             focal_point,
+            spread,
+            interpolation,
         } => {
             let t = if let Some(inv) = matrix.invert() {
                 let (gx, gy) = inv.apply(local_x, local_y);
@@ -1413,7 +1521,10 @@ fn sample_fill_style(
             } else {
                 0.0
             };
-            (ct.apply_rgba(sample_gradient(stops, t)), false)
+            (
+                ct.apply_rgba(sample_gradient(stops, t, *spread, *interpolation)),
+                false,
+            )
         }
         ProxyFillStyle::Bitmap {
             bitmap_id,
@@ -2164,8 +2275,7 @@ impl RenderBackend for ProxyRenderBackend {
         commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) {
-        let has_cache_entries = !cache_entries.is_empty();
-        if has_cache_entries {
+        if !cache_entries.is_empty() {
             // Borrow `&cache_entries` while holding `st` so dropping `BitmapHandle` / `ShapeHandle`
             // inside `cache_entries` happens AFTER releasing `self.state` (avoiding re-entrant deadlock).
             // NOTE: `entry.filters` (BlurFilter, GlowFilter, DropShadowFilter, ColorMatrixFilter,
@@ -2214,8 +2324,11 @@ impl RenderBackend for ProxyRenderBackend {
 
         // On-demand `render_frame_rgba()` capture runs before the `render_no_draw` short-circuit
         // so even an empty stage with `cacheAsBitmap` updates still captures its clear color.
-        let capturing_rgba = self.state.lock().unwrap().capture_rgba_commands;
-        if !capturing_rgba && commands.commands.is_empty() && has_cache_entries {
+        let (capturing_rgba, suppress_submit) = {
+            let st = self.state.lock().unwrap();
+            (st.capture_rgba_commands, st.suppress_frame_submit)
+        };
+        if !capturing_rgba && suppress_submit {
             return;
         }
 
@@ -3387,5 +3500,42 @@ mod tests {
         let found = nav.lookup_asset("./sub/data.txt?v=1");
         assert!(found.is_some(), "relative path under canonical SHA URL must resolve");
         assert_eq!(found.unwrap().1, b"hello-det");
+    }
+
+    #[test]
+    fn soft_canvas_difference_blend_premultiplied_formula() {
+        // Semi-transparent white (50% alpha -> premul sr=128, sa=0.5) over opaque red (dr=255, da=1.0)
+        // W3C premultiplied Difference: sr + dr - 2*min(sr*da, dr*sa) = 128 + 255 - 2*min(128, 127.5) = 128
+        let mut rgba = vec![255, 0, 0, 255];
+        let bounds = PixelRegion::for_whole_size(1, 1);
+        let mut canvas = SoftCanvas::new(1, 1, bounds, &mut rgba);
+        canvas.blend_premul(0, 0, 128, 128, 128, 128, BlendMode::Difference as u8);
+        assert!((i16::from(rgba[0]) - 128).abs() <= 2, "got r={}", rgba[0]);
+        assert!((i16::from(rgba[1]) - 128).abs() <= 2, "got g={}", rgba[1]);
+        assert!((i16::from(rgba[2]) - 128).abs() <= 2, "got b={}", rgba[2]);
+        assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn sample_gradient_supports_reflect_repeat_and_linear_rgb() {
+        let stops = [
+            ProxyGradientStop {
+                ratio: 0.0,
+                color: ProxyColor { r: 0, g: 0, b: 0, a: 255 },
+            },
+            ProxyGradientStop {
+                ratio: 1.0,
+                color: ProxyColor { r: 255, g: 255, b: 255, a: 255 },
+            },
+        ];
+        // Reflect at t=1.25 maps to 0.75 (~191 in sRGB)
+        let reflected = sample_gradient(&stops, 1.25, 1, 0);
+        assert!((i16::from(reflected.r) - 191).abs() <= 1, "reflect r={}", reflected.r);
+        // Repeat at t=1.25 maps to 0.25 (~64 in sRGB)
+        let repeated = sample_gradient(&stops, 1.25, 2, 0);
+        assert!((i16::from(repeated.r) - 64).abs() <= 1, "repeat r={}", repeated.r);
+        // LinearRGB midpoint at t=0.5 is perceptual ~188 (brighter than sRGB midpoint 128)
+        let linear_mid = sample_gradient(&stops, 0.5, 0, 1);
+        assert!(linear_mid.r > 180 && linear_mid.r < 195, "linear midpoint r={}", linear_mid.r);
     }
 }

@@ -17,6 +17,7 @@ import type {
     DeterministicEventListener,
     DeterministicEventName,
     DeterministicMemoryStats,
+    FrameDigests,
     FrameRgbaResult,
     HeldInputsSnapshot,
     ImportSolsOptions,
@@ -348,6 +349,7 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
     configureDeterminism(config: DeterminismConfig): void {
         if (!this.#detController) {
             this.#detController = new DeterministicController();
+            this.#detController.volume = this.#inner.volume;
             if (this.#detTraceObserver !== null) {
                 this.#detController.setTraceObserver(this.#detTraceObserver);
             }
@@ -412,6 +414,14 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
 
     setReplaySpeed(speed: number): void {
         this.#requireDetController().setReplaySpeed(speed);
+    }
+
+    setPlaybackSpeed(speed: number): void {
+        this.#requireDetController().setPlaybackSpeed(speed);
+    }
+
+    getPlaybackSpeed(): number {
+        return this.#requireDetController().getPlaybackSpeed();
     }
 
     async seekReplay(targetFrame: number): Promise<void> {
@@ -516,6 +526,20 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         options?: StepUntilOptions,
     ): number {
         return this.#requireDetController().stepUntil(targetOrPredicate, options);
+    }
+
+    stepUntilAsync(
+        targetOrPredicate: number | StepUntilPredicate,
+        options?: StepUntilOptions,
+    ): Promise<number> {
+        return this.#requireDetController().stepUntilAsync(
+            targetOrPredicate,
+            options,
+        );
+    }
+
+    getLastFrameDigests(): FrameDigests | null {
+        return this.#requireDetController().getLastFrameDigests();
     }
 
     getRecordedEvents(

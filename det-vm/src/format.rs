@@ -170,24 +170,33 @@ pub enum ReplayInputEvent {
     FocusLost,
 }
 
+#[inline]
+fn canonicalize_f32_coord(v: f64) -> f64 {
+    let f = v as f32;
+    if f.is_finite() { f64::from(f) } else { 0.0 }
+}
+
 impl ReplayInputEvent {
     pub fn to_player_event(&self) -> Option<PlayerEvent> {
         match self {
-            Self::MouseMove { x, y } => Some(PlayerEvent::MouseMove { x: *x, y: *y }),
+            Self::MouseMove { x, y } => Some(PlayerEvent::MouseMove {
+                x: canonicalize_f32_coord(*x),
+                y: canonicalize_f32_coord(*y),
+            }),
             Self::MouseDown { x, y, button } => Some(PlayerEvent::MouseDown {
-                x: *x,
-                y: *y,
+                x: canonicalize_f32_coord(*x),
+                y: canonicalize_f32_coord(*y),
                 button: map_mouse_button(*button),
                 index: None,
             }),
             Self::MouseUp { x, y, button } => Some(PlayerEvent::MouseUp {
-                x: *x,
-                y: *y,
+                x: canonicalize_f32_coord(*x),
+                y: canonicalize_f32_coord(*y),
                 button: map_mouse_button(*button),
             }),
             Self::MouseLeave => Some(PlayerEvent::MouseLeave),
             Self::MouseWheel { delta_lines } => Some(PlayerEvent::MouseWheel {
-                delta: MouseWheelDelta::Lines(*delta_lines),
+                delta: MouseWheelDelta::Lines(canonicalize_f32_coord(*delta_lines)),
             }),
             Self::KeyDown {
                 code,
@@ -836,13 +845,33 @@ impl PageDeltaCodec {
         Ok((gz, dirty_pages))
     }
 
+    /// Strips trailing all-zero 4 KB pages beyond `baseline.len()` so Rust and JS
+    /// `PageDeltaCodec` produce bit-identical `target_len` and `hash_dirty_pages()`
+    /// digests even if a WASM instance grew linear memory further in the past.
+    pub fn effective_memory_length(baseline: &[u8], current: &[u8]) -> usize {
+        if current.len() <= baseline.len() {
+            return current.len();
+        }
+        let mut eff = current.len();
+        while eff > baseline.len() {
+            let page_start = baseline.len().max(((eff - 1) / PAGE_SIZE) * PAGE_SIZE);
+            if current[page_start..eff].iter().any(|&b| b != 0) {
+                break;
+            }
+            eff = page_start;
+        }
+        eff
+    }
+
     pub fn encode_raw(baseline: &[u8], current: &[u8]) -> (Vec<u8>, u32) {
-        let total_pages = current.len().div_ceil(PAGE_SIZE);
+        let effective_len = Self::effective_memory_length(baseline, current);
+        let cur = &current[..effective_len];
+        let total_pages = effective_len.div_ceil(PAGE_SIZE);
         let mut dirty_indices = Vec::new();
         for page_idx in 0..total_pages {
             let start = page_idx * PAGE_SIZE;
-            let end = (start + PAGE_SIZE).min(current.len());
-            let cur_page = &current[start..end];
+            let end = (start + PAGE_SIZE).min(effective_len);
+            let cur_page = &cur[start..end];
             let base_page = if start < baseline.len() {
                 &baseline[start..end.min(baseline.len())]
             } else {
@@ -854,12 +883,12 @@ impl PageDeltaCodec {
         }
 
         let mut out = Vec::with_capacity(8 + dirty_indices.len() * (6 + PAGE_SIZE));
-        out.extend_from_slice(&(current.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(effective_len as u32).to_le_bytes());
         out.extend_from_slice(&(dirty_indices.len() as u32).to_le_bytes());
         for &page_idx in &dirty_indices {
             let start = (page_idx as usize) * PAGE_SIZE;
-            let end = (start + PAGE_SIZE).min(current.len());
-            let slice = &current[start..end];
+            let end = (start + PAGE_SIZE).min(effective_len);
+            let slice = &cur[start..end];
             out.extend_from_slice(&page_idx.to_le_bytes());
             out.extend_from_slice(&(slice.len() as u16).to_le_bytes());
             out.extend_from_slice(slice);
@@ -926,12 +955,14 @@ impl PageDeltaCodec {
     /// Computes a fast xxHash64 digest over only the modified 4 KB pages vs `baseline`
     /// (plus `current.len()`).
     pub fn hash_dirty_pages(baseline: &[u8], current: &[u8]) -> u64 {
-        let total_pages = current.len().div_ceil(PAGE_SIZE);
-        let mut h = xxhash64(&(current.len() as u64).to_le_bytes(), 0x5246_4454);
+        let effective_len = Self::effective_memory_length(baseline, current);
+        let cur = &current[..effective_len];
+        let total_pages = effective_len.div_ceil(PAGE_SIZE);
+        let mut h = xxhash64(&(effective_len as u64).to_le_bytes(), 0x5246_4454);
         for page_idx in 0..total_pages {
             let start = page_idx * PAGE_SIZE;
-            let end = (start + PAGE_SIZE).min(current.len());
-            let cur_page = &current[start..end];
+            let end = (start + PAGE_SIZE).min(effective_len);
+            let cur_page = &cur[start..end];
             let base_page = if start < baseline.len() {
                 &baseline[start..end.min(baseline.len())]
             } else {
@@ -1815,6 +1846,37 @@ mod tests {
                 SaveStateEnvelope::decode(&enc_s).is_err(),
                 "SaveStateEnvelope::decode must reject fixed_fps={bad_fps}"
             );
+        }
+    }
+
+    #[test]
+    fn page_delta_strips_trailing_zeros_and_canonicalizes_f32_inputs() {
+        let baseline = vec![0x11u8; PAGE_SIZE * 2];
+        let mut cur_compact = baseline.clone();
+        cur_compact[0] = 0x22;
+        let mut cur_with_zero_pages = cur_compact.clone();
+        cur_with_zero_pages.resize(PAGE_SIZE * 4, 0);
+
+        assert_eq!(
+            PageDeltaCodec::effective_memory_length(&baseline, &cur_with_zero_pages),
+            baseline.len()
+        );
+        let (raw_a, dirty_a) = PageDeltaCodec::encode_raw(&baseline, &cur_compact);
+        let (raw_b, dirty_b) = PageDeltaCodec::encode_raw(&baseline, &cur_with_zero_pages);
+        assert_eq!(raw_a, raw_b);
+        assert_eq!(dirty_a, dirty_b);
+        assert_eq!(
+            PageDeltaCodec::hash_dirty_pages(&baseline, &cur_compact),
+            PageDeltaCodec::hash_dirty_pages(&baseline, &cur_with_zero_pages)
+        );
+
+        let ev = ReplayInputEvent::MouseMove { x: 100.3, y: f64::NAN };
+        match ev.to_player_event() {
+            Some(PlayerEvent::MouseMove { x, y }) => {
+                assert_eq!(x, f64::from(100.3_f32));
+                assert_eq!(y, 0.0);
+            }
+            other => panic!("unexpected player event: {other:?}"),
         }
     }
 }

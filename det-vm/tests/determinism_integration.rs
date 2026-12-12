@@ -1474,3 +1474,55 @@ fn merge_sols_vs_import_sols_keeps_cached_sol_count_in_sync() {
     let replaced = vm.export_sols();
     assert_eq!(replaced, vec![("slot_c".to_string(), vec![9])]);
 }
+
+#[test]
+fn rebuild_from_save_state_rejects_frame_index_beyond_recipe_and_evicts_sol_cache() {
+    let swf_bytes = repo_swf("avm1/date/test.swf");
+    let cfg = DeterministicConfig::new(0x7777_8888, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+    let mut vm = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .expect("boot vm");
+    for _ in 0..3 {
+        vm.step_frame(&[], true);
+    }
+    let replay_bytes = vm.export_replay_bytes().expect("export replay");
+    let mut bad_save = vm.export_save_state_envelope(None, None, &[]);
+    bad_save.canonical_recipe = replay_bytes;
+    bad_save.frame_index = 99; // exceeds recipe total_frames (3)
+    let err = DeterministicVm::rebuild_from_save_state_recipe(
+        &swf_bytes,
+        "",
+        &bad_save,
+        "test-build".into(),
+        "abc123".into(),
+    )
+    .err()
+    .expect("must reject save.frame_index > replay.total_frames");
+    assert!(
+        err.contains("exceeds canonical recipe total_frames"),
+        "unexpected error: {err}"
+    );
+
+    // Mid-session merge_sols + import_sols must survive flush_shared_objects / export_sols cleanly.
+    vm.merge_sols(&[("ruffle.det/movie/save".into(), vec![0, 0xBF, 1, 2, 3])]);
+    let after_merge = vm.export_sols();
+    assert!(
+        after_merge
+            .iter()
+            .any(|(k, v)| k == "ruffle.det/movie/save" && v == &[0, 0xBF, 1, 2, 3])
+    );
+    vm.import_sols(&[("ruffle.det/movie/save".into(), vec![0, 0xBF, 9, 8, 7])]);
+    let after_replace = vm.export_sols();
+    assert_eq!(
+        after_replace,
+        vec![("ruffle.det/movie/save".to_string(), vec![0, 0xBF, 9, 8, 7])]
+    );
+}

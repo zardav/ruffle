@@ -12,6 +12,7 @@ import {
     countDirtyPages,
     decodeFramePacket,
     decodeSaveStateSols,
+    diffRgbaFrames,
     encodeInputBatch,
     encodePageDeltaRaw,
     encodeReplayEnvelope,
@@ -4189,4 +4190,245 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         }
     });
 
+
+    it("Round 5 fixes: object-fit pointer mapping, atomic bounds check, preserveLiveState, checkpoint rewind, speed, coalescing, digests, stepUntilAsync", async function () {
+        this.timeout(90_000);
+        const loader = makeNodeWasmLoader();
+        const dateSwfPath = path.join(repoRoot, "tests/tests/swfs/avm1/date/test.swf");
+        if (!loader || !fs.existsSync(dateSwfPath)) {
+            this.skip();
+            return;
+        }
+        const dateSwf = new Uint8Array(fs.readFileSync(dateSwfPath));
+
+        // 1. CanvasAudioBridge object-fit: contain maps pointer events relative to fitted stage rect
+        const bridge = new CanvasAudioBridge();
+        const listeners = new Map<string, Array<(e: unknown) => void>>();
+        const fakeCanvas = {
+            width: 550,
+            height: 400,
+            tabIndex: 0,
+            style: { objectFit: "contain" },
+            getContext: () => null,
+            // 1100x400 CSS box hosting 550x400 stage => scale=1, contentLeft=275, contentW=550
+            getBoundingClientRect: () => ({
+                left: 0,
+                top: 0,
+                width: 1100,
+                height: 400,
+            }),
+            addEventListener: (type: string, fn: (e: unknown) => void) => {
+                const list = listeners.get(type) ?? [];
+                list.push(fn);
+                listeners.set(type, list);
+            },
+            removeEventListener: () => {},
+            setPointerCapture: () => {},
+            focus: () => {},
+        } as unknown as HTMLCanvasElement;
+        const capturedEvents: ReplayInputEvent[] = [];
+        bridge.attachCanvas(fakeCanvas, (ev) => capturedEvents.push(ev));
+        // Click at exact center of CSS box (clientX=550, clientY=200) -> logical (275, 200)
+        // Click at left edge of fitted stage (clientX=275, clientY=0) -> logical (0, 0)
+        for (const fn of listeners.get("pointerdown") ?? []) {
+            fn({ clientX: 275, clientY: 0, button: 0, pointerId: 1 });
+            fn({ clientX: 550, clientY: 200, button: 0, pointerId: 1 });
+        }
+        assert.strictEqual(capturedEvents.length, 2);
+        assert.deepStrictEqual(capturedEvents[0], {
+            kind: "mouse_down",
+            x: 0,
+            y: 0,
+            button: 0,
+        });
+        assert.deepStrictEqual(capturedEvents[1], {
+            kind: "mouse_down",
+            x: 275,
+            y: 200,
+            button: 0,
+        });
+        bridge.detachCanvas();
+
+        // 2. applyPageDeltaToWasmMemory() validates bounds BEFORE mutating or growing WASM memory
+        const mem = new WebAssembly.Memory({ initial: 1 });
+        const view = new Uint8Array(mem.buffer);
+        view.fill(0x5a);
+        const baseline = new Uint8Array(65536).fill(0x11);
+        // Header claims targetLen = 131072 (would grow memory!) and 1 dirty page, but entry is truncated
+        const truncatedDelta = new Uint8Array(12);
+        const dv = new DataView(truncatedDelta.buffer);
+        dv.setUint32(0, 131072, true);
+        dv.setUint32(4, 1, true);
+        assert.throws(
+            () => applyPageDeltaToWasmMemory(baseline, truncatedDelta, mem),
+            /Truncated page delta entry header/,
+        );
+        assert.strictEqual(
+            mem.buffer.byteLength,
+            65536,
+            "Invalid delta must not grow WebAssembly.Memory",
+        );
+        assert.strictEqual(
+            new Uint8Array(mem.buffer)[0],
+            0x5a,
+            "Invalid delta must not overwrite WebAssembly.Memory",
+        );
+
+        // 3. saveStateDelta({ preserveLiveState: true }) is observation-pure on live getStateHash()
+        const cfgBase = {
+            seed: 0x55aa_1234n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: loader,
+        };
+        const ctrlA = new DeterministicController();
+        const ctrlB = new DeterministicController();
+        ctrlA.configureDeterminism(cfgBase);
+        ctrlB.configureDeterminism(cfgBase);
+        await ctrlA.loadSwf(dateSwf);
+        await ctrlB.loadSwf(dateSwf);
+        ctrlA.stepFrames(5, { renderLastOnly: false });
+        ctrlB.stepFrames(5, { renderLastOnly: false });
+        assert.strictEqual(ctrlA.getStateHash(), ctrlB.getStateHash());
+
+        const hashBeforeSave = ctrlA.getStateHash();
+        const pureSave = await ctrlA.saveStateDelta({ preserveLiveState: true });
+        assert.strictEqual(
+            ctrlA.getStateHash(),
+            hashBeforeSave,
+            "saveStateDelta({ preserveLiveState: true }) must not perturb live getStateHash()",
+        );
+        ctrlA.stepFrames(3, { renderLastOnly: false });
+        ctrlB.stepFrames(3, { renderLastOnly: false });
+        assert.strictEqual(
+            ctrlA.getStateHash(),
+            ctrlB.getStateHash(),
+            "Peer taking preserveLiveState save must stay in lockstep with peer that did not",
+        );
+        const loadPureRes = await ctrlB.loadStateDelta(pureSave);
+        assert.strictEqual(loadPureRes.mode, "fast-delta");
+        assert.strictEqual(loadPureRes.frameIndex, 5);
+
+        // 4. getLastFrameDigests(), diffRgbaFrames(), setPlaybackSpeed(), and stepUntilAsync()
+        const digests = ctrlA.getLastFrameDigests();
+        assert.ok(digests !== null);
+        assert.strictEqual(digests.frameIndex, 8);
+        assert.strictEqual(digests.renderDigest.length, 16);
+        assert.strictEqual(digests.audioDigest.length, 16);
+
+        const rgbaA = await ctrlA.renderFrameRgba();
+        const rgbaSame = diffRgbaFrames(rgbaA.rgba, new Uint8Array(rgbaA.rgba));
+        assert.strictEqual(rgbaSame.equal, true);
+        assert.strictEqual(rgbaSame.mismatchPixels, 0);
+        const rgbaMod = new Uint8Array(rgbaA.rgba);
+        rgbaMod[0] = (rgbaMod[0]! + 10) & 0xff;
+        const rgbaDiff = diffRgbaFrames(rgbaA.rgba, rgbaMod);
+        assert.strictEqual(rgbaDiff.equal, false);
+        assert.strictEqual(rgbaDiff.mismatchPixels, 1);
+
+        assert.strictEqual(ctrlA.getPlaybackSpeed(), 1);
+        ctrlA.setPlaybackSpeed(0.5);
+        assert.strictEqual(ctrlA.getPlaybackSpeed(), 0.5);
+        ctrlA.setPlaybackSpeed(-2); // ignored
+        assert.strictEqual(ctrlA.getPlaybackSpeed(), 0.5);
+
+        const targetAfterAsync = await ctrlA.stepUntilAsync((ctx) => ctx.frameIndex >= 11);
+        assert.strictEqual(targetAfterAsync, 11);
+
+        // 5. #recordedCheckpoints reused in seekLiveFrame() and rollbackAndResimulate() past rollbackRing
+        const ctrlCp = new DeterministicController();
+        ctrlCp.configureDeterminism({
+            ...cfgBase,
+            checkpointIntervalFrames: 5,
+            rollbackBufferFrames: 2,
+        });
+        await ctrlCp.loadSwf(dateSwf);
+        for (let f = 0; f < 12; f++) {
+            ctrlCp.stepFrame([], { render: true });
+        }
+        const hashAt12 = ctrlCp.getStateHash();
+        // Frame 5 is older than rollbackRing (holds frames 10..11), so checkpoint at 5 is reused!
+        await ctrlCp.rollbackAndResimulate(6, {}, { renderIntermediate: true });
+        assert.strictEqual(ctrlCp.getFrameIndex(), 12);
+        assert.strictEqual(ctrlCp.getStateHash(), hashAt12);
+        const rewound = await ctrlCp.seekLiveFrame(5);
+        assert.strictEqual(rewound, 5);
+        ctrlCp.destroy();
+
+        // 6. takeOverReplay() and seekLiveFrame() do NOT inject spurious key_up into #pendingLiveInputs
+        const ctrlHold = new DeterministicController();
+        ctrlHold.configureDeterminism({ ...cfgBase, rollbackBufferFrames: 10 });
+        await ctrlHold.loadSwf(dateSwf);
+        const holdListeners = new Map<string, Array<(e: unknown) => void>>();
+        const holdCanvas = {
+            width: 550,
+            height: 400,
+            tabIndex: 0,
+            style: {},
+            getContext: () => null,
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 550, height: 400 }),
+            addEventListener: (type: string, fn: (e: unknown) => void) => {
+                const list = holdListeners.get(type) ?? [];
+                list.push(fn);
+                holdListeners.set(type, list);
+            },
+            removeEventListener: () => {},
+            setPointerCapture: () => {},
+            focus: () => {},
+        } as unknown as HTMLCanvasElement;
+        ctrlHold.attachCanvas(holdCanvas);
+        ctrlHold.stepFrames(4, { renderLastOnly: false });
+        for (const fn of holdListeners.get("keydown") ?? []) {
+            fn({ code: "KeyZ", key: "z", location: 0, preventDefault: () => {} });
+        }
+        await ctrlHold.seekLiveFrame(2);
+        // Stepping frame 2 with undefined inputs must NOT record a spurious key_up!
+        ctrlHold.stepFrame(undefined, { render: true });
+        assert.strictEqual(
+            ctrlHold.getRecordedEvents(2, 2).length,
+            0,
+            "seekLiveFrame() must not inject synthetic key_up into #pendingLiveInputs",
+        );
+
+        // 7. Paused mouse_move coalescing + captureInputsWhilePaused: false
+        for (let i = 0; i < 50; i++) {
+            for (const fn of holdListeners.get("pointermove") ?? []) {
+                fn({ clientX: i, clientY: i });
+            }
+        }
+        ctrlHold.stepFrame(undefined, { render: false });
+        const coalescedEvs = ctrlHold.getRecordedEvents(3, 3);
+        assert.strictEqual(
+            coalescedEvs.length,
+            1,
+            "Consecutive paused mouse_move events must coalesce to 1 event",
+        );
+        ctrlHold.destroy();
+
+        const ctrlNoPaused = new DeterministicController();
+        ctrlNoPaused.configureDeterminism({
+            ...cfgBase,
+            captureInputsWhilePaused: false,
+        });
+        await ctrlNoPaused.loadSwf(dateSwf);
+        const npListeners = new Map<string, Array<(e: unknown) => void>>();
+        const npCanvas = {
+            ...holdCanvas,
+            addEventListener: (type: string, fn: (e: unknown) => void) => {
+                const list = npListeners.get(type) ?? [];
+                list.push(fn);
+                npListeners.set(type, list);
+            },
+        } as unknown as HTMLCanvasElement;
+        ctrlNoPaused.attachCanvas(npCanvas);
+        for (const fn of npListeners.get("keydown") ?? []) {
+            fn({ code: "Space", key: " ", location: 0, preventDefault: () => {} });
+        }
+        ctrlNoPaused.stepFrame(undefined, { render: false });
+        assert.strictEqual(ctrlNoPaused.getRecordedEvents(0, 0).length, 0);
+        ctrlNoPaused.destroy();
+
+        ctrlA.destroy();
+        ctrlB.destroy();
+    });
 });

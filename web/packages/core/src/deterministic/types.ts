@@ -75,6 +75,22 @@ export interface DeterminismConfig {
      * Useful when booting via `<ruffle-player>.load({ url })` with cloud saves.
      */
     initialSols?: Array<[string, Uint8Array | number[]]>;
+    /**
+     * Optional live input coalescing policy for canvas pointer events.
+     * - `"none"` (default): preserve every live DOM input event during active playback
+     *   (consecutive `mouse_move` events are still coalesced while paused to prevent unbounded queues).
+     * - `"mouse_move"`: coalesce consecutive `mouse_move` events within the same frame when no
+     *   button/wheel/key event lies between them, shrinking high-polling-rate replays 5–10x.
+     */
+    inputCoalescing?: "none" | "mouse_move";
+    /**
+     * Whether DOM pointer/keyboard events on the attached canvas are queued into `#pendingLiveInputs`
+     * while the live rAF loop is paused (`#rafId === null`).
+     * Defaults to `true` (with automatic `mouse_move` coalescing and queue bounding) so manual
+     * frame-advance TAS stepping (`stepFrame(undefined)`) captures DOM events; set `false` to drop
+     * canvas inputs whenever playback is paused.
+     */
+    captureInputsWhilePaused?: boolean;
 }
 
 export type ReplayInputEventBase =
@@ -195,6 +211,24 @@ export interface FrameRgbaResult {
     rgba: Uint8Array;
 }
 
+export interface FrameDigests {
+    frameIndex: number;
+    renderDigest: string;
+    audioDigest: string;
+}
+
+export interface RgbaDiffOptions {
+    /** Per-channel absolute difference tolerance (`0..255`, default `0`). */
+    tolerance?: number;
+}
+
+export interface RgbaDiffResult {
+    equal: boolean;
+    totalPixels: number;
+    mismatchPixels: number;
+    maxChannelDiff: number;
+}
+
 export interface CompiledDetVmModule {
     module: WebAssembly.Module;
     wasmBuildId: string;
@@ -216,6 +250,13 @@ export interface SaveStateOptions {
      * cross-version replay survival is not required. Defaults to `true`.
      */
     includeRecipe?: boolean;
+    /**
+     * When `true`, restores the pre-`prepare_for_snapshot()` WASM linear memory after
+     * capturing the compact GC-swept snapshot so calling `saveStateDelta()` is 100%
+     * observation-pure and never shifts live `getStateHash()` vs lockstep peers.
+     * Defaults to `false` (live VM settles on the compacted snapshot state).
+     */
+    preserveLiveState?: boolean;
 }
 
 export interface StepFramesOptions {
@@ -425,6 +466,8 @@ export interface DeterministicPlayerAPI {
     playReplay(): void;
     pauseReplay(): void;
     setReplaySpeed(speed: number): void;
+    setPlaybackSpeed(speed: number): void;
+    getPlaybackSpeed(): number;
     seekReplay(targetFrame: number): Promise<void>;
     takeOverReplay(): void;
     getReplayState(): ReplayPlaybackState;
@@ -461,6 +504,11 @@ export interface DeterministicPlayerAPI {
         targetOrPredicate: number | StepUntilPredicate,
         options?: StepUntilOptions,
     ): number;
+    stepUntilAsync(
+        targetOrPredicate: number | StepUntilPredicate,
+        options?: StepUntilOptions,
+    ): Promise<number>;
+    getLastFrameDigests(): FrameDigests | null;
     getRecordedEvents(fromFrame?: number, toFrame?: number): StampedReplayEvent[];
     getMemoryStats(): DeterministicMemoryStats;
     getVirtualTimeMs(): VirtualTimeSnapshot;

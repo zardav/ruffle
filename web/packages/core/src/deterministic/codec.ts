@@ -9,6 +9,8 @@ import type {
     ReplayInputEvent,
     ReplayInputEventBase,
     ReplayInspection,
+    RgbaDiffOptions,
+    RgbaDiffResult,
     SaveStateHeader,
     SaveStateInspection,
     StampedReplayEvent,
@@ -384,6 +386,29 @@ export function applyPageDeltaToWasmMemory(
         );
     }
 
+    // Validate every dirty-page header and range BEFORE growing or mutating WASM linear memory
+    // so truncated/corrupt payloads fail cleanly without corrupting live VM RAM.
+    let validateOffset = 8;
+    for (let i = 0; i < dirtyPages; i++) {
+        if (validateOffset + 6 > deltaRaw.length) {
+            throw new Error("Truncated page delta entry header");
+        }
+        const pageIdx = view.getUint32(validateOffset, true);
+        const pageLen = view.getUint16(validateOffset + 4, true);
+        validateOffset += 6;
+        const dstStart = pageIdx * PAGE_SIZE;
+        if (
+            pageLen > PAGE_SIZE ||
+            validateOffset + pageLen > deltaRaw.length ||
+            dstStart + pageLen > targetLen
+        ) {
+            throw new Error(
+                `Page delta out of bounds at page ${pageIdx} (len=${pageLen})`,
+            );
+        }
+        validateOffset += pageLen;
+    }
+
     const currentByteLen = targetMemory.buffer.byteLength;
     if (targetLen > currentByteLen) {
         const wasmPageSize = 65536;
@@ -394,6 +419,11 @@ export function applyPageDeltaToWasmMemory(
     }
 
     const mem = new Uint8Array(targetMemory.buffer);
+    if (targetLen > mem.length) {
+        throw new Error(
+            `Page delta targetLen (${targetLen}) exceeds WASM memory length (${mem.length})`,
+        );
+    }
     const copyLen = Math.min(baseline.length, targetLen);
     mem.set(baseline.subarray(0, copyLen), 0);
     if (mem.length > copyLen) {
@@ -402,23 +432,10 @@ export function applyPageDeltaToWasmMemory(
 
     let offset = 8;
     for (let i = 0; i < dirtyPages; i++) {
-        if (offset + 6 > deltaRaw.length) {
-            throw new Error("Truncated page delta entry header");
-        }
         const pageIdx = view.getUint32(offset, true);
         const pageLen = view.getUint16(offset + 4, true);
         offset += 6;
         const dstStart = pageIdx * PAGE_SIZE;
-        if (
-            pageLen > PAGE_SIZE ||
-            offset + pageLen > deltaRaw.length ||
-            dstStart + pageLen > targetLen ||
-            dstStart + pageLen > mem.length
-        ) {
-            throw new Error(
-                `Page delta out of bounds at page ${pageIdx} (len=${pageLen})`,
-            );
-        }
         mem.set(deltaRaw.subarray(offset, offset + pageLen), dstStart);
         offset += pageLen;
     }
@@ -610,7 +627,7 @@ export function parseSaveStateEnvelope(
     }
 
     let pos = 6;
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
 
     const readVarUint = (): number => {
         let result = 0;
@@ -772,7 +789,7 @@ export async function decodeSaveStateSols(
     maxBytes: number = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<Array<[string, number[]]>> {
     const raw = await gzipDecompress(solsGz, maxBytes);
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let pos = 0;
     const readVarUint = (): number => {
         let result = 0;
@@ -1307,7 +1324,7 @@ export async function parseReplayEnvelope(
     }
     const payload = await gzipDecompress(bytes.subarray(6));
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let pos = 0;
 
     const readU8 = (): number => {
@@ -1424,6 +1441,9 @@ export async function parseReplayEnvelope(
     const checkpointDeltasGz: Uint8Array[] = [];
     for (let i = 0; i < cpCount; i++) {
         const frameIndex = readVarUint();
+        if (frameIndex > 0xffff_ffff) {
+            throw new Error(`Replay checkpoint frame_index exceeds u32 range (${frameIndex})`);
+        }
         const stateHash = readU64();
         const deltaGz = new Uint8Array(readBytes());
         checkpoints.push({
@@ -1442,6 +1462,9 @@ export async function parseReplayEnvelope(
     let curFrame = 0;
     for (let i = 0; i < evCount; i++) {
         curFrame += readVarUint();
+        if (curFrame > 0xffff_ffff) {
+            throw new Error(`Replay event frame exceeds u32 range (${curFrame})`);
+        }
         const kind = readU8();
         let ev: ReplayInputEventBase;
         switch (kind) {
@@ -1736,5 +1759,43 @@ export async function inspectSaveState(
         hasPageDelta: pageDeltaGz !== null,
         hasSols: solsGz !== null,
         recipeInspection,
+    };
+}
+
+/**
+ * Pure-JS pixel diff between two straight-RGBA buffers (e.g. from `renderFrameRgba()`).
+ */
+export function diffRgbaFrames(
+    a: Uint8Array,
+    b: Uint8Array,
+    options?: RgbaDiffOptions,
+): RgbaDiffResult {
+    if (a.byteLength !== b.byteLength || a.byteLength % 4 !== 0) {
+        throw new Error(
+            `RGBA frame length mismatch or non-RGBA stride (${a.byteLength} vs ${b.byteLength})`,
+        );
+    }
+    const tol = Math.max(0, Math.floor(options?.tolerance ?? 0));
+    const totalPixels = a.byteLength >>> 2;
+    let mismatchPixels = 0;
+    let maxChannelDiff = 0;
+    for (let i = 0; i < a.byteLength; i += 4) {
+        const dr = Math.abs(a[i]! - b[i]!);
+        const dg = Math.abs(a[i + 1]! - b[i + 1]!);
+        const db = Math.abs(a[i + 2]! - b[i + 2]!);
+        const da = Math.abs(a[i + 3]! - b[i + 3]!);
+        const d = Math.max(dr, dg, db, da);
+        if (d > maxChannelDiff) {
+            maxChannelDiff = d;
+        }
+        if (d > tol) {
+            mismatchPixels++;
+        }
+    }
+    return {
+        equal: mismatchPixels === 0,
+        totalPixels,
+        mismatchPixels,
+        maxChannelDiff,
     };
 }
