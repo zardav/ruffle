@@ -4254,14 +4254,16 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const view = new Uint8Array(mem.buffer);
         view.fill(0x5a);
         const baseline = new Uint8Array(65536).fill(0x11);
-        // Header claims targetLen = 131072 (would grow memory!) and 1 dirty page, but entry is truncated
-        const truncatedDelta = new Uint8Array(12);
+        // Header claims targetLen = 131072 (would grow memory!) and 1 dirty page whose payload (100 B) is truncated
+        const truncatedDelta = new Uint8Array(16);
         const dv = new DataView(truncatedDelta.buffer);
         dv.setUint32(0, 131072, true);
         dv.setUint32(4, 1, true);
+        dv.setUint32(8, 0, true); // pageIdx = 0
+        dv.setUint16(12, 100, true); // pageLen = 100 > remaining 2 bytes
         assert.throws(
             () => applyPageDeltaToWasmMemory(baseline, truncatedDelta, mem),
-            /Truncated page delta entry header/,
+            /Page delta out of bounds/,
         );
         assert.strictEqual(
             mem.buffer.byteLength,

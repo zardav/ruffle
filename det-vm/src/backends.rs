@@ -3279,6 +3279,27 @@ mod tests {
             color: Color { r: 0, g: 255, b: 0, a: 255 },
             matrix: Matrix::scale(8.0, 8.0),
         });
+        handle.set_suppress_frame_submit(true);
+        backend.submit_frame(
+            Color::WHITE,
+            CommandList::new(),
+            vec![BitmapCacheEntry {
+                handle: cache_bmp.clone(),
+                commands: cache_cmds.clone(),
+                clear: Color::from_rgba(0),
+                filters: Vec::new(),
+            }],
+        );
+        handle.set_suppress_frame_submit(false);
+
+        // Digest must NOT have been clobbered by the suppressed render_no_draw pass
+        assert_eq!(
+            handle.last_render_digest(),
+            real_digest,
+            "cache-only render_no_draw pass must preserve last_render_digest"
+        );
+
+        // Conversely, a real render: true empty-stage frame with cache_entries MUST clear & update digest
         backend.submit_frame(
             Color::WHITE,
             CommandList::new(),
@@ -3289,12 +3310,10 @@ mod tests {
                 filters: Vec::new(),
             }],
         );
-
-        // Digest must NOT have been clobbered by the empty CommandList
-        assert_eq!(
+        assert_ne!(
             handle.last_render_digest(),
             real_digest,
-            "cache-only render_no_draw pass must preserve last_render_digest"
+            "real render: true empty-stage frame with cache_entries must update last_render_digest"
         );
 
         {
