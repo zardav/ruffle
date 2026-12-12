@@ -1494,7 +1494,7 @@ fn rebuild_from_save_state_rejects_frame_index_beyond_recipe_and_evicts_sol_cach
         vm.step_frame(&[], true);
     }
     let replay_bytes = vm.export_replay_bytes().expect("export replay");
-    let mut bad_save = vm.export_save_state_envelope(None, None, &[]);
+    let mut bad_save = vm.export_save_state_envelope(None, 0, None).expect("export save");
     bad_save.canonical_recipe = replay_bytes;
     bad_save.frame_index = 99; // exceeds recipe total_frames (3)
     let err = DeterministicVm::rebuild_from_save_state_recipe(
