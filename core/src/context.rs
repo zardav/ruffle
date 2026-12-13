@@ -312,9 +312,12 @@ impl<'gc> UpdateContext<'gc> {
                 }
             }
             false
-        } else if let Some(start) = self.update_start {
-            start.elapsed() >= limit
         } else {
+            #[cfg(not(feature = "deterministic_strict"))]
+            if let Some(start) = self.update_start {
+                return start.elapsed() >= limit;
+            }
+            let _ = limit;
             false
         }
     }
