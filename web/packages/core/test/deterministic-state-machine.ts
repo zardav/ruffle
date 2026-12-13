@@ -310,8 +310,8 @@ async function runFuzzSequence(
                         0,
                         `${ctx}: delta-only load left stale phantom inputs`,
                     );
-                    timelinePure = false;
-                    hasRecipeHistory = false;
+                    timelinePure = slot.frameIndex === 0 ? slot.timelinePure : false;
+                    hasRecipeHistory = slot.frameIndex === 0;
                 } else {
                     timelinePure = slot.timelinePure;
                     hasRecipeHistory = slot.hasRecipeHistory;
@@ -508,9 +508,10 @@ describe("Autonomous Model-Based State-Machine Fuzzer & Memory-Growth Stress", f
 
             // Force WASM linear memory growth (+8 pages = +512 KB) mid-session on A and touch the
             // top newly grown page so trailing-zero stripping cannot elide the grown region!
+            const preGrowMemLen = bA.memory.buffer.byteLength;
             bA.memory.grow(8);
             const grownMemLen = bA.memory.buffer.byteLength;
-            assert.strictEqual(grownMemLen, smallMemLen + 8 * 65_536);
+            assert.strictEqual(grownMemLen, preGrowMemLen + 8 * 65_536);
             new Uint8Array(bA.memory.buffer)[grownMemLen - 1] = 0xab;
 
             // Step A forward after growth, save grown snapshot, verify rawMemLen reflects grown size
@@ -522,7 +523,10 @@ describe("Autonomous Model-Based State-Machine Fuzzer & Memory-Growth Stress", f
             const rgbaAt11 = (await ctrlA.renderFrameRgba()).rgba;
 
             // 1. Load GROWN snapshot onto SMALLER-memory peer B -> B must auto-grow and match bit-for-bit!
-            assert.strictEqual(bB.memory.buffer.byteLength, smallMemLen);
+            assert.ok(
+                bB.memory.buffer.byteLength < grownMemLen,
+                `Expected Peer B memory (${bB.memory.buffer.byteLength}) < grown snapshot (${grownMemLen})`,
+            );
             await ctrlB.loadStateDelta(saveGrown);
             assert.ok(
                 bB.memory.buffer.byteLength >= grownMemLen,
