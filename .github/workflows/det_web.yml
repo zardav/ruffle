@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       - name: Static determinism guardrails (full + PR core/src diff gate)
         run: |
           python3 tools/check_determinism_guardrails.py --self-test
@@ -63,7 +63,7 @@ jobs:
           shared-key: "det-vm-release"
       - name: Run ruffle_det_vm unit, integration, matrix, state-machine fuzz & visual oracle tests (release)
         run: cargo test -p ruffle_det_vm --release -- --nocapture
-      - name: Run stratified PR corpus determinism gate (~300 diverse SWFs: peer, trace, RGBA, save & replay parity)
+      - name: "Run stratified PR corpus determinism gate (~300 diverse SWFs - peer, trace, RGBA, save & replay parity)"
         env:
           CORPUS_SHARD: "0/16"
           CORPUS_FRAMES: "15"
