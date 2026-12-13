@@ -1797,6 +1797,6 @@ fn interleaved_avm1_vms_have_isolated_property_ids() {
 
     assert_eq!(vm_a.logical_state_hash(), vm_solo.logical_state_hash());
     assert_eq!(vm_b.logical_state_hash(), vm_solo.logical_state_hash());
-    assert_eq!(vm_a.render_digest(), vm_solo.render_digest());
-    assert_eq!(vm_b.render_digest(), vm_solo.render_digest());
+    assert_eq!(vm_a.last_render_digest(), vm_solo.last_render_digest());
+    assert_eq!(vm_b.last_render_digest(), vm_solo.last_render_digest());
 }

@@ -595,6 +595,7 @@ impl Player {
                 #[cfg(feature = "deterministic_strict")]
                 {
                     self.run_frame();
+                    self.add_frame_timing(0.0);
                 }
                 #[cfg(not(feature = "deterministic_strict"))]
                 {
@@ -3645,7 +3646,7 @@ mod frame_pacing_tests {
             "run_frame() must NOT reset the op-budget counter already started by begin_deterministic_frame()"
         );
         assert!(!player.deterministic_frame_began);
-        assert!(!player.did_last_frame_hit_op_limit());
+        assert!(!player.deterministic_execution_timed_out());
 
         // Simulate handle_event() exhausting the op-budget; step_frame() must preserve timed-out flag.
         player.begin_deterministic_frame();
@@ -3653,12 +3654,12 @@ mod frame_pacing_tests {
         player.deterministic_timed_out.set(true);
         player.step_frame(16.666, false);
         assert!(
-            player.did_last_frame_hit_op_limit(),
+            player.deterministic_execution_timed_out(),
             "step_frame()/run_frame() must preserve deterministic_timed_out raised during handle_event()"
         );
 
         // Next clean frame without timeout resets the flag back to false.
         player.step_frame(16.666, false);
-        assert!(!player.did_last_frame_hit_op_limit());
+        assert!(!player.deterministic_execution_timed_out());
     }
 }
