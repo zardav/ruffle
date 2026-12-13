@@ -1240,6 +1240,9 @@ try {
             await page.keyboard.press("ArrowLeft");
             await page.keyboard.press("Delete");
             await page.keyboard.press("Enter");
+            await page.keyboard.press("Control+a");
+            await page.keyboard.press("Control+c");
+            await page.keyboard.press("Control+v");
             const editResult = await page.evaluate(() => {
                 const p = window.__pEdit;
                 p.stepFrame(undefined, { render: true });
@@ -1392,7 +1395,7 @@ try {
             `[${engine}] object-fit + border/padding off-center pointer mismatch: got (${t4.objFitResult.x}, ${t4.objFitResult.y}), expected (137.5, 100)`,
         );
         assert.strictEqual(t4.editResult.tiCount, 2, `[${engine}] EditText text_input count expected 2`);
-        for (const code of [20, 0, 23, 22]) {
+        for (const code of [20, 0, 23, 22, 16, 17, 18]) {
             assert.ok(
                 t4.editResult.tcCodes.includes(code),
                 `[${engine}] EditText missing TextControl code ${code} (got ${JSON.stringify(t4.editResult.tcCodes)})`,
@@ -1728,6 +1731,7 @@ try {
                         startEpochMs: 1_710_000_000_000,
                         fixedFps: 60,
                         timezoneOffsetSecs: -18_000,
+                        maxTimeoutChecks: 2_000,
                         ...(Object.keys(virtualAssets).length > 0 ? { virtualAssets } : {}),
                     });
                     await p.load({ data: b64ToU8(item.swfB64) });

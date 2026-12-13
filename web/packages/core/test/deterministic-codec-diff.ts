@@ -222,6 +222,7 @@ describe("Cross-Language Differential Codec Fuzzer (Rust WASM <-> JS)", function
                 ...(rng.bool() ? { timezoneOffsetSecs: (rng.int(25) - 12) * 3600 } : {}),
                 ...(rng.bool() ? { parameters: [["lvl", String(i)], ["mode", "det"]] as Array<[string, string]> } : {}),
                 ...(rng.bool() ? { swfUrl: `https://example.test/game_${i}.swf` } : {}),
+                ...(rng.bool() ? { maxTimeoutChecks: 1 + rng.int(50_000) } : {}),
             };
 
             const blob = await encodeReplayEnvelope(opts);
@@ -246,6 +247,11 @@ describe("Cross-Language Differential Codec Fuzzer (Rust WASM <-> JS)", function
             assert.strictEqual(rustHeader.timezone_offset_secs ?? null, jsHeader.timezone_offset_secs ?? null, `case ${i} tz`);
             assert.deepStrictEqual(rustHeader.parameters ?? [], jsHeader.parameters ?? [], `case ${i} params`);
             assert.strictEqual(rustHeader.swf_url ?? null, jsHeader.swf_url ?? null, `case ${i} swf_url`);
+            assert.strictEqual(
+                rustHeader.max_timeout_checks ?? null,
+                jsHeader.max_timeout_checks ?? null,
+                `case ${i} max_timeout_checks`,
+            );
             assert.strictEqual(rustHeader.metadata_json ?? null, jsHeader.metadata_json ?? null, `case ${i} meta`);
         }
     });
@@ -294,6 +300,7 @@ describe("Cross-Language Differential Codec Fuzzer (Rust WASM <-> JS)", function
                 ...(rng.bool() ? { timezoneOffsetSecs: -18_000 } : {}),
                 ...(rng.bool() ? { parameters: [["k", `v${i}`]] as Array<[string, string]> } : {}),
                 ...(rng.bool() ? { swfUrl: `https://example.test/s_${i}.swf` } : {}),
+                ...(rng.bool() ? { maxTimeoutChecks: 1 + rng.int(50_000) } : {}),
             });
 
             const jsParsed = await parseSaveStateEnvelope(blob);
@@ -314,6 +321,11 @@ describe("Cross-Language Differential Codec Fuzzer (Rust WASM <-> JS)", function
             assert.strictEqual(rustHeader.timezone_offset_secs, jsParsed.header.timezone_offset_secs, `rfss ${i} tz`);
             assert.deepStrictEqual(rustHeader.parameters, jsParsed.header.parameters, `rfss ${i} params`);
             assert.strictEqual(rustHeader.swf_url, jsParsed.header.swf_url, `rfss ${i} swf_url`);
+            assert.strictEqual(
+                rustHeader.max_timeout_checks ?? null,
+                jsParsed.header.max_timeout_checks ?? null,
+                `rfss ${i} max_timeout_checks`,
+            );
             assert.deepStrictEqual(rustDelta, jsParsed.pageDeltaGz ?? new Uint8Array(0), `rfss ${i} delta bytes`);
             assert.deepStrictEqual(rustRecipe, jsParsed.canonicalRecipe ?? new Uint8Array(0), `rfss ${i} recipe bytes`);
         }

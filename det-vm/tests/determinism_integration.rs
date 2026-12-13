@@ -1569,6 +1569,118 @@ fn deterministic_op_count_limit_terminates_infinite_loop_cleanly() {
     );
     assert!(vm_b.did_last_frame_hit_op_limit());
     assert_eq!(vm_a.logical_state_hash(), vm_b.logical_state_hash());
+
+    // Replay and save-state rebuild MUST preserve TLV_MAX_TIMEOUT_CHECKS so capped SWFs
+    // terminate identically instead of hanging forever.
+    let replay_bytes = vm_a.export_replay_bytes().expect("export capped replay");
+    let replay_env = ReplayEnvelope::decode(&replay_bytes).expect("decode capped replay");
+    assert_eq!(replay_env.max_timeout_checks(), Some(5));
+    let replayed = DeterministicVm::rebuild_from_replay_with_assets(
+        &swf_bytes,
+        "",
+        &replay_env,
+        1,
+        BTreeMap::new(),
+        "b".into(),
+        "c".into(),
+    )
+    .expect("rebuild capped replay");
+    assert_eq!(replayed.max_timeout_checks(), Some(5));
+    assert!(replayed.did_last_frame_hit_op_limit());
+    assert_eq!(replayed.logical_state_hash(), vm_a.logical_state_hash());
+
+    let save_bytes = vm_a
+        .export_save_state_bytes(&[], 0, 0)
+        .expect("export capped save state");
+    let save_env = SaveStateEnvelope::decode(&save_bytes).expect("decode capped save state");
+    assert_eq!(save_env.max_timeout_checks(), Some(5));
+    let rebuilt_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
+        &swf_bytes,
+        "",
+        &save_env,
+        BTreeMap::new(),
+        "b".into(),
+        "c".into(),
+    )
+    .expect("rebuild capped save state");
+    assert_eq!(rebuilt_save.max_timeout_checks(), Some(5));
+    assert!(rebuilt_save.did_last_frame_hit_op_limit());
+    assert_eq!(rebuilt_save.logical_state_hash(), vm_a.logical_state_hash());
+}
+
+#[test]
+fn full_config_parity_invariant_across_replay_and_save_state() {
+    let swf_bytes = repo_swf("avm1/date/test.swf");
+    let cfg = DeterministicConfig::new(0xC0FF_EE42_9988_7766, 1_712_345_678_000)
+        .with_fixed_fps(Some(45.0))
+        .with_timezone_offset_secs(-18_000)
+        .with_max_timeout_checks(Some(750));
+    let params = vec![("level".to_string(), "7".to_string()), ("mode".to_string(), "hard".to_string())];
+    let init_sols = vec![("save_slot".to_string(), vec![0, 0xBF, 1, 2, 3])];
+    let mut assets = BTreeMap::new();
+    assets.insert("extra.txt".to_string(), b"hello-det".to_vec());
+
+    let mut vm = DeterministicVm::new_with_options(
+        &swf_bytes,
+        "https://game.example.test/v3/arena.swf",
+        cfg,
+        init_sols.clone(),
+        assets.clone(),
+        params.clone(),
+        "build-x".into(),
+        "commit-x".into(),
+    )
+    .expect("boot full-config vm");
+
+    for f in 0..6 {
+        let evs = if f == 2 {
+            vec![ReplayInputEvent::MouseMove { x: 42.0, y: 84.0 }]
+        } else {
+            Vec::new()
+        };
+        vm.step_frame(&evs, f == 5);
+    }
+
+    let replay_env = ReplayEnvelope::decode(&vm.export_replay_bytes().unwrap()).unwrap();
+    assert_eq!(replay_env.timezone_offset_secs(), Some(-18_000));
+    assert_eq!(replay_env.parameters(), params);
+    assert_eq!(replay_env.swf_url(), Some("https://game.example.test/v3/arena.swf"));
+    assert_eq!(replay_env.max_timeout_checks(), Some(750));
+
+    let replayed = DeterministicVm::rebuild_from_replay_with_assets(
+        &swf_bytes,
+        "",
+        &replay_env,
+        6,
+        assets.clone(),
+        "build-y".into(),
+        "commit-y".into(),
+    )
+    .expect("rebuild full-config replay");
+    assert_eq!(replayed.timezone_offset_secs(), -18_000);
+    assert_eq!(replayed.parameters(), params.as_slice());
+    assert_eq!(replayed.max_timeout_checks(), Some(750));
+    assert_eq!(replayed.logical_state_hash(), vm.logical_state_hash());
+
+    let save_env = SaveStateEnvelope::decode(&vm.export_save_state_bytes(&[], 0, 0).unwrap()).unwrap();
+    assert_eq!(save_env.timezone_offset_secs(), Some(-18_000));
+    assert_eq!(save_env.parameters(), params);
+    assert_eq!(save_env.swf_url(), Some("https://game.example.test/v3/arena.swf"));
+    assert_eq!(save_env.max_timeout_checks(), Some(750));
+
+    let rebuilt = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
+        &swf_bytes,
+        "",
+        &save_env,
+        assets,
+        "build-z".into(),
+        "commit-z".into(),
+    )
+    .expect("rebuild full-config save state");
+    assert_eq!(rebuilt.timezone_offset_secs(), -18_000);
+    assert_eq!(rebuilt.parameters(), params.as_slice());
+    assert_eq!(rebuilt.max_timeout_checks(), Some(750));
+    assert_eq!(rebuilt.logical_state_hash(), vm.logical_state_hash());
 }
 
 #[test]

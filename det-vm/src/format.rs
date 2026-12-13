@@ -29,6 +29,7 @@ pub const TLV_SOL_COUNT: u16 = 0x0005;
 pub const TLV_TIMEZONE_OFFSET_SECS: u16 = 0x0006;
 pub const TLV_PARAMETERS_JSON: u16 = 0x0007;
 pub const TLV_SWF_URL: u16 = 0x0008;
+pub const TLV_MAX_TIMEOUT_CHECKS: u16 = 0x0009;
 
 /// Safety bounds against crafted/corrupt payloads (gzip bombs or huge memory allocations).
 pub const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
@@ -609,6 +610,20 @@ impl ReplayEnvelope {
     pub fn set_swf_url(&mut self, url: &str) {
         self.set_extension(TLV_SWF_URL, url.as_bytes().to_vec());
     }
+
+    pub fn max_timeout_checks(&self) -> Option<u32> {
+        let bytes = self.get_extension(TLV_MAX_TIMEOUT_CHECKS)?;
+        let arr: [u8; 4] = bytes.try_into().ok()?;
+        let val = u32::from_le_bytes(arr);
+        if val == 0 { None } else { Some(val) }
+    }
+
+    pub fn set_max_timeout_checks(&mut self, max_checks: Option<u32>) {
+        self.extensions.retain(|(t, _)| *t != TLV_MAX_TIMEOUT_CHECKS);
+        if let Some(v) = max_checks.filter(|&v| v > 0) {
+            self.set_extension(TLV_MAX_TIMEOUT_CHECKS, v.to_le_bytes().to_vec());
+        }
+    }
 }
 
 /// Hybrid 3-layer cross-version portable save-state envelope (`RFSS` v1):
@@ -842,6 +857,20 @@ impl SaveStateEnvelope {
 
     pub fn set_swf_url(&mut self, url: &str) {
         self.set_extension(TLV_SWF_URL, url.as_bytes().to_vec());
+    }
+
+    pub fn max_timeout_checks(&self) -> Option<u32> {
+        let bytes = self.get_extension(TLV_MAX_TIMEOUT_CHECKS)?;
+        let arr: [u8; 4] = bytes.try_into().ok()?;
+        let val = u32::from_le_bytes(arr);
+        if val == 0 { None } else { Some(val) }
+    }
+
+    pub fn set_max_timeout_checks(&mut self, max_checks: Option<u32>) {
+        self.extensions.retain(|(t, _)| *t != TLV_MAX_TIMEOUT_CHECKS);
+        if let Some(v) = max_checks.filter(|&v| v > 0) {
+            self.set_extension(TLV_MAX_TIMEOUT_CHECKS, v.to_le_bytes().to_vec());
+        }
     }
 }
 
@@ -1877,8 +1906,17 @@ mod tests {
             extensions: Vec::new(),
         };
         save.set_swf_url("https://game.example.com/v2/arena.swf");
+        save.set_max_timeout_checks(Some(2_000));
         let save_dec = SaveStateEnvelope::decode(&save.encode().unwrap()).unwrap();
         assert_eq!(save_dec.swf_url(), Some("https://game.example.com/v2/arena.swf"));
+        assert_eq!(save_dec.max_timeout_checks(), Some(2_000));
+
+        rep.set_max_timeout_checks(Some(1_234));
+        let rep_cap_dec = ReplayEnvelope::decode(&rep.encode().unwrap()).unwrap();
+        assert_eq!(rep_cap_dec.max_timeout_checks(), Some(1_234));
+        rep.set_max_timeout_checks(Some(0));
+        let rep_uncap_dec = ReplayEnvelope::decode(&rep.encode().unwrap()).unwrap();
+        assert_eq!(rep_uncap_dec.max_timeout_checks(), None);
 
         // Trailing garbage in decode_input_batch must be rejected
         let mut batch = encode_input_batch(&[ReplayInputEvent::FocusGained]);

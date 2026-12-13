@@ -82,6 +82,7 @@ struct JsReplayHeader {
     timezone_offset_secs: Option<i32>,
     parameters: Vec<(String, String)>,
     swf_url: Option<String>,
+    max_timeout_checks: Option<u32>,
     total_frames: u32,
     event_count: usize,
     checkpoint_count: usize,
@@ -107,6 +108,7 @@ struct JsSaveStateHeader {
     timezone_offset_secs: Option<i32>,
     parameters: Vec<(String, String)>,
     swf_url: Option<String>,
+    max_timeout_checks: Option<u32>,
     raw_mem_len: u32,
     state_hash: String,
     has_canonical_recipe: bool,
@@ -529,6 +531,7 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
     let timezone_offset_secs = env.timezone_offset_secs();
     let parameters = env.parameters();
     let swf_url = env.swf_url().map(ToString::to_string);
+    let max_timeout_checks = env.max_timeout_checks();
     let event_count = env.events.len();
     let checkpoint_count = env.checkpoints.len();
     let header = JsReplayHeader {
@@ -545,6 +548,7 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
         timezone_offset_secs,
         parameters,
         swf_url,
+        max_timeout_checks,
         total_frames: env.total_frames,
         event_count,
         checkpoint_count,
@@ -575,6 +579,7 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
     let timezone_offset_secs = env.timezone_offset_secs();
     let parameters = env.parameters();
     let swf_url = env.swf_url().map(ToString::to_string);
+    let max_timeout_checks = env.max_timeout_checks();
     let sol_count = env.sols.len();
     let header = JsSaveStateHeader {
         format_version: env.format_version,
@@ -591,6 +596,7 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
         timezone_offset_secs,
         parameters,
         swf_url,
+        max_timeout_checks,
         raw_mem_len: env.raw_mem_len,
         state_hash: format_hex_u64(env.state_hash),
         has_canonical_recipe: !env.canonical_recipe.is_empty(),
@@ -646,7 +652,7 @@ fn seed_det_entropy(seed: u64) {
 unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,
     len: usize,
-) -> Result<(), getrandom::Error> {
+) -> Result<(), getrandom::Error> { // det-allow: custom deterministic getrandom backend implementation
     use std::sync::atomic::Ordering;
 
     // SAFETY: Caller (`getrandom`) guarantees `dest` is valid for writes of `len` bytes.

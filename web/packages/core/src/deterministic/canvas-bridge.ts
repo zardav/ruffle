@@ -668,7 +668,62 @@ export class CanvasAudioBridge {
                 const px = Number.parseFloat(token);
                 return Number.isFinite(px) ? px : freeSpace * 0.5;
             }
-            return freeSpace * 0.5;
+            const zero = Number.parseFloat(token);
+            return zero === 0 ? 0 : freeSpace * 0.5;
+        };
+        const resolveObjectPosition = (
+            rawPos: string,
+            freeX: number,
+            freeY: number,
+        ): [number, number] => {
+            const parts = rawPos.trim().toLowerCase().split(/\s+/).filter(Boolean);
+            const isHoriz = (t: string | undefined): boolean =>
+                t === "left" || t === "right";
+            const isVert = (t: string | undefined): boolean =>
+                t === "top" || t === "bottom";
+            const isEdge = (t: string | undefined): boolean =>
+                isHoriz(t) || isVert(t) || t === "center";
+            if (parts.length === 0) {
+                return [freeX * 0.5, freeY * 0.5];
+            }
+            if (parts.length === 1) {
+                const tok = parts[0];
+                return isVert(tok)
+                    ? [freeX * 0.5, parseObjectPos(tok, freeY)]
+                    : [parseObjectPos(tok, freeX), freeY * 0.5];
+            }
+            if (parts.length === 2) {
+                const [p0, p1] = parts;
+                if (isVert(p0) || isHoriz(p1)) {
+                    return [parseObjectPos(p1, freeX), parseObjectPos(p0, freeY)];
+                }
+                return [parseObjectPos(p0, freeX), parseObjectPos(p1, freeY)];
+            }
+            // 3- or 4-token CSS <position> (e.g. "right 10px bottom 20px" or "center bottom 10px")
+            let x = freeX * 0.5;
+            let y = freeY * 0.5;
+            let i = 0;
+            while (i < parts.length) {
+                const edge = parts[i]!;
+                const next = parts[i + 1];
+                const hasOffset = next !== undefined && !isEdge(next);
+                if (edge === "left") {
+                    x = hasOffset ? parseObjectPos(next, freeX) : 0;
+                    i += hasOffset ? 2 : 1;
+                } else if (edge === "right") {
+                    x = hasOffset ? freeX - parseObjectPos(next, freeX) : freeX;
+                    i += hasOffset ? 2 : 1;
+                } else if (edge === "top") {
+                    y = hasOffset ? parseObjectPos(next, freeY) : 0;
+                    i += hasOffset ? 2 : 1;
+                } else if (edge === "bottom") {
+                    y = hasOffset ? freeY - parseObjectPos(next, freeY) : freeY;
+                    i += hasOffset ? 2 : 1;
+                } else {
+                    i += 1;
+                }
+            }
+            return [x, y];
         };
         const toLogical = (clientX: number, clientY: number): [number, number] => {
             const rect = canvas.getBoundingClientRect();
@@ -711,10 +766,6 @@ export class CanvasAudioBridge {
             let contentW = boxW;
             let contentH = boxH;
 
-            const posParts = objectPosition.trim().split(/\s+/).filter(Boolean);
-            const posXToken = posParts[0];
-            const posYToken = posParts[1] ?? posParts[0];
-
             if (objectFit === "contain" || objectFit === "scale-down") {
                 let scale = Math.min(boxW / sw, boxH / sh);
                 if (objectFit === "scale-down") {
@@ -723,22 +774,37 @@ export class CanvasAudioBridge {
                 if (scale > 0 && Number.isFinite(scale)) {
                     contentW = sw * scale;
                     contentH = sh * scale;
-                    contentLeft = boxLeft + parseObjectPos(posXToken, boxW - contentW);
-                    contentTop = boxTop + parseObjectPos(posYToken, boxH - contentH);
+                    const [ox, oy] = resolveObjectPosition(
+                        objectPosition,
+                        boxW - contentW,
+                        boxH - contentH,
+                    );
+                    contentLeft = boxLeft + ox;
+                    contentTop = boxTop + oy;
                 }
             } else if (objectFit === "cover") {
                 const scale = Math.max(boxW / sw, boxH / sh);
                 if (scale > 0 && Number.isFinite(scale)) {
                     contentW = sw * scale;
                     contentH = sh * scale;
-                    contentLeft = boxLeft + parseObjectPos(posXToken, boxW - contentW);
-                    contentTop = boxTop + parseObjectPos(posYToken, boxH - contentH);
+                    const [ox, oy] = resolveObjectPosition(
+                        objectPosition,
+                        boxW - contentW,
+                        boxH - contentH,
+                    );
+                    contentLeft = boxLeft + ox;
+                    contentTop = boxTop + oy;
                 }
             } else if (objectFit === "none") {
                 contentW = sw;
                 contentH = sh;
-                contentLeft = boxLeft + parseObjectPos(posXToken, boxW - contentW);
-                contentTop = boxTop + parseObjectPos(posYToken, boxH - contentH);
+                const [ox, oy] = resolveObjectPosition(
+                    objectPosition,
+                    boxW - contentW,
+                    boxH - contentH,
+                );
+                contentLeft = boxLeft + ox;
+                contentTop = boxTop + oy;
             }
 
             return [
@@ -864,7 +930,9 @@ export class CanvasAudioBridge {
                 key,
                 location,
             });
-            const ctrlOrMeta = Boolean(ke.ctrlKey || ke.metaKey);
+            // Exclude Ctrl+Alt (AltGr on European Windows/Linux keyboards) from shortcut modifiers
+            // so AltGr characters (@, €, {, [, ], }, \, ~, ą, ć) emit text_input instead of shortcuts.
+            const ctrlOrMeta = Boolean((ke.ctrlKey && !ke.altKey) || ke.metaKey);
             const controlCode = mapWebKeyToTextControl(
                 key,
                 code,
@@ -1369,6 +1437,10 @@ export class CanvasAudioBridge {
                             if (path.is_closed) {
                                 ctx.closePath();
                             }
+                            // Note: unlike fill(), ctx.stroke() scales lineWidth by the active CTM,
+                            // so gradient strokes intentionally use #resolveStyle() (uniform-scale
+                            // radial radius approximation; pad-only spread). SoftCanvas via
+                            // renderFrameRgba() is the bit-exact cross-browser pixel oracle.
                             const style = this.#resolveStyle(
                                 ctx,
                                 path.style,

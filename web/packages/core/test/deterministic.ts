@@ -4563,4 +4563,190 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         ctrl.destroy();
         ctrlHeadless.destroy();
     });
+
+    it("Closure invariants: AltGr input, CSS object-position (1/2/4-token), and full DeterminismConfig parity including maxTimeoutChecks", async function () {
+        // 1. AltGr (ctrlKey && altKey) must emit text_input and NEVER fire SelectAll/Copy/Paste
+        const keyListeners = new Map<string, EventListener>();
+        const keyCanvas = {
+            width: 400,
+            height: 200,
+            style: { objectFit: "contain", objectPosition: "top" },
+            getContext: () => null,
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 400 }),
+            addEventListener: (type: string, fn: EventListener) => {
+                keyListeners.set(type, fn);
+            },
+            removeEventListener: (type: string) => {
+                keyListeners.delete(type);
+            },
+        } as unknown as HTMLCanvasElement;
+
+        const keyCaptured: ReplayInputEvent[] = [];
+        const keyBridge = new CanvasAudioBridge();
+        keyBridge.attachCanvas(keyCanvas, (ev) => keyCaptured.push(ev));
+        const keydown = keyListeners.get("keydown")!;
+        assert.ok(keydown, "Expected keydown listener");
+
+        // AltGr+Q -> "@" and Polish AltGr+A -> "ą" (must NOT emit SelectAll=16)
+        keydown({
+            code: "KeyQ",
+            key: "@",
+            location: 0,
+            ctrlKey: true,
+            altKey: true,
+            metaKey: false,
+            shiftKey: false,
+        } as unknown as Event);
+        keydown({
+            code: "KeyA",
+            key: "ą",
+            location: 0,
+            ctrlKey: true,
+            altKey: true,
+            metaKey: false,
+            shiftKey: false,
+        } as unknown as Event);
+        // Real Ctrl+A (altKey: false) MUST still emit SelectAll=16
+        keydown({
+            code: "KeyA",
+            key: "a",
+            location: 0,
+            ctrlKey: true,
+            altKey: false,
+            metaKey: false,
+            shiftKey: false,
+        } as unknown as Event);
+
+        const textInputs = keyCaptured
+            .filter((e): e is Extract<ReplayInputEvent, { kind: "text_input" }> => e.kind === "text_input")
+            .map((e) => String.fromCodePoint(e.codepoint));
+        const textControls = keyCaptured
+            .filter((e): e is Extract<ReplayInputEvent, { kind: "text_control" }> => e.kind === "text_control")
+            .map((e) => e.code);
+        assert.deepStrictEqual(textInputs, ["@", "ą"]);
+        assert.deepStrictEqual(textControls, [TEXT_CONTROL_CODE.SelectAll]);
+
+        // 2. CSS object-position 1-token ("top", "right", "20%"), swapped 2-token ("top left"), and 4-token
+        const ptrDown = keyListeners.get("pointerdown")!;
+        assert.ok(ptrDown, "Expected pointerdown listener");
+        const styleObj = keyCanvas.style as unknown as {
+            objectFit: string;
+            objectPosition: string;
+        };
+        // Set stage size via a tiny RFD2 header packet (200x100)
+        const stagePkt = new Uint8Array(64);
+        const dv = new DataView(stagePkt.buffer);
+        stagePkt.set([0x52, 0x46, 0x44, 0x32], 0); // "RFD2"
+        dv.setUint32(4, 2, true); // version
+        dv.setUint32(12, 200, true); // stageWidth
+        dv.setUint32(16, 100, true); // stageHeight
+        stagePkt[23] = 255; // clear alpha
+        keyBridge.presentPacket(stagePkt);
+
+        const probeClick = (
+            objectFit: string,
+            objectPosition: string,
+            clientX: number,
+            clientY: number,
+        ): [number, number] => {
+            styleObj.objectFit = objectFit;
+            styleObj.objectPosition = objectPosition;
+            keyCaptured.length = 0;
+            ptrDown({ clientX, clientY, button: 0 } as unknown as Event);
+            const ev = keyCaptured.find(
+                (e): e is Extract<ReplayInputEvent, { kind: "mouse_down" }> =>
+                    e.kind === "mouse_down",
+            );
+            assert.ok(ev, `Expected mouse_down for ${objectFit} ${objectPosition}`);
+            return [ev.x, ev.y];
+        };
+
+        // object-fit: none -> contentW=200, contentH=100 inside 400x400 (freeX=200, freeY=300)
+        assert.deepStrictEqual(probeClick("none", "top", 100, 0), [0, 0]);
+        assert.deepStrictEqual(probeClick("none", "right", 200, 150), [0, 0]);
+        assert.deepStrictEqual(probeClick("none", "20%", 40, 150), [0, 0]);
+        assert.deepStrictEqual(probeClick("none", "top left", 0, 0), [0, 0]);
+        assert.deepStrictEqual(
+            probeClick("none", "right 10px bottom 20px", 190, 280),
+            [0, 0],
+        );
+        keyBridge.destroy();
+
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+
+        // 3. Full DeterminismConfig round-trip parity invariant (including maxTimeoutChecks TLV 0x0009)
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm1/date/test.swf");
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const wasmLoader = makeNodeWasmLoader();
+        const fullCfg = {
+            seed: 0x0001_0203_0405_0607n,
+            startEpochMs: 1_712_345_678_000,
+            fixedFps: 60,
+            timezoneOffsetSecs: -18_000,
+            maxTimeoutChecks: 1500,
+            parameters: [
+                ["stage", "final"],
+                ["diff", "2"],
+            ] as Array<[string, string]>,
+            swfUrl: "https://example.test/config-parity/game.swf",
+            initialSols: [["slot0", [0, 0xbf, 7, 8]]] as Array<[string, number[]]>,
+            wasmLoader,
+        };
+        const ctrlSrc = new DeterministicController();
+        const ctrlDst = new DeterministicController();
+        try {
+            ctrlSrc.configureDeterminism(fullCfg);
+            await ctrlSrc.loadSwf(swfBytes);
+            ctrlSrc.stepFrames(5, { renderLastOnly: true });
+            assert.strictEqual(ctrlSrc.didLastFrameHitOpLimit(), false);
+
+            const saveBlob = await ctrlSrc.saveStateDelta({ includeRecipe: true });
+            const replayBlob = await ctrlSrc.exportReplay();
+            const saveInfo = await inspectSaveState(saveBlob);
+            const replayInfo = await inspectReplay(replayBlob);
+            assert.strictEqual(saveInfo.header.max_timeout_checks, 1500);
+            assert.strictEqual(replayInfo.header.max_timeout_checks, 1500);
+            assert.strictEqual(saveInfo.header.timezone_offset_secs, -18_000);
+            assert.strictEqual(replayInfo.header.timezone_offset_secs, -18_000);
+            assert.strictEqual(
+                saveInfo.header.swf_url,
+                "https://example.test/config-parity/game.swf",
+            );
+
+            // Load onto a peer configured with COMPLETELY different seed/tz/url/cap -> must sync all knobs!
+            ctrlDst.configureDeterminism({
+                seed: 99n,
+                startEpochMs: 1_600_000_000_000,
+                fixedFps: 30,
+                timezoneOffsetSecs: 3600,
+                wasmLoader,
+            });
+            await ctrlDst.loadSwf(swfBytes);
+            await ctrlDst.loadStateDelta(saveBlob);
+            assert.strictEqual(ctrlDst.getLogicalStateHash(), ctrlSrc.getLogicalStateHash());
+
+            // Re-exporting from ctrlDst MUST still carry maxTimeoutChecks === 1500
+            const reExported = await inspectSaveState(
+                await ctrlDst.saveStateDelta({ includeRecipe: true }),
+            );
+            assert.strictEqual(reExported.header.max_timeout_checks, 1500);
+            assert.strictEqual(reExported.header.timezone_offset_secs, -18_000);
+            assert.strictEqual(
+                reExported.header.swf_url,
+                "https://example.test/config-parity/game.swf",
+            );
+
+            // Replay path must also preserve maxTimeoutChecks === 1500
+            await ctrlDst.loadReplay(replayBlob);
+            await ctrlDst.seekReplay(5);
+            assert.strictEqual(ctrlDst.getLogicalStateHash(), ctrlSrc.getLogicalStateHash());
+            const reReplay = await inspectReplay(await ctrlDst.exportReplay());
+            assert.strictEqual(reReplay.header.max_timeout_checks, 1500);
+        } finally {
+            ctrlSrc.destroy();
+            ctrlDst.destroy();
+        }
+    });
 });

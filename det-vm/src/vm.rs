@@ -9,7 +9,8 @@ use crate::backends::{
 use crate::format::{
     REPLAY_FORMAT_VERSION, ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent,
     SAVESTATE_FORMAT_VERSION, SaveStateEnvelope, StampedEvent, TLV_ASSET_MANIFEST_SHA256,
-    TLV_PARAMETERS_JSON, TLV_REPLAY_METADATA_JSON, TLV_SWF_URL, TLV_TIMEZONE_OFFSET_SECS,
+    TLV_MAX_TIMEOUT_CHECKS, TLV_PARAMETERS_JSON, TLV_REPLAY_METADATA_JSON, TLV_SWF_URL,
+    TLV_TIMEZONE_OFFSET_SECS,
     decode_input_batch,
     format_hex_bytes, format_hex_u64, xxhash64,
 };
@@ -325,6 +326,7 @@ impl DeterministicVm {
 
         {
             let mut lock = self.player.lock().unwrap();
+            lock.begin_deterministic_frame();
             for input in inputs {
                 if let Some(player_ev) = input.to_player_event() {
                     lock.handle_event(player_ev);
@@ -443,6 +445,11 @@ impl DeterministicVm {
             .lock()
             .unwrap()
             .set_deterministic_max_timeout_checks(max_checks);
+    }
+
+    /// Returns the configured deterministic per-frame op-count check budget (`None` = unlimited).
+    pub fn max_timeout_checks(&self) -> Option<u32> {
+        self.config.max_timeout_checks
     }
 
     /// Returns `true` if the most recently executed frame hit the deterministic op-count cap.
@@ -595,6 +602,9 @@ impl DeterministicVm {
                 self.config.timezone_offset_secs.to_le_bytes().to_vec(),
             ));
         }
+        if let Some(max_checks) = self.config.max_timeout_checks.filter(|&v| v > 0) {
+            extensions.push((TLV_MAX_TIMEOUT_CHECKS, max_checks.to_le_bytes().to_vec()));
+        }
         if !self.parameters.is_empty()
             && let Ok(params_json) = serde_json::to_vec(&self.parameters)
         {
@@ -673,6 +683,9 @@ impl DeterministicVm {
                 TLV_TIMEZONE_OFFSET_SECS,
                 self.config.timezone_offset_secs.to_le_bytes().to_vec(),
             ));
+        }
+        if let Some(max_checks) = self.config.max_timeout_checks.filter(|&v| v > 0) {
+            extensions.push((TLV_MAX_TIMEOUT_CHECKS, max_checks.to_le_bytes().to_vec()));
         }
         if !self.parameters.is_empty()
             && let Ok(params_json) = serde_json::to_vec(&self.parameters)
@@ -764,6 +777,9 @@ impl DeterministicVm {
             .with_fixed_fps(Some(envelope.fixed_fps));
         if let Some(tz) = envelope.timezone_offset_secs() {
             cfg = cfg.with_timezone_offset_secs(tz);
+        }
+        if let Some(max_checks) = envelope.max_timeout_checks() {
+            cfg = cfg.with_max_timeout_checks(Some(max_checks));
         }
         let parameters = envelope.parameters();
         let effective_swf_url = if swf_url.trim().is_empty() {

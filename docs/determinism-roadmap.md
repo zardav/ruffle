@@ -179,3 +179,20 @@ All six autonomous bug-finding systems are implemented and wired into PR CI (`.g
    - `web/packages/core/test/deterministic-state-machine.ts`: forces mid-session `WebAssembly.Memory.grow(8)` and verifies save/load in both directions (small→grown and grown→small), `raw_mem_len` fidelity, rollback, and RGBA bit-identity.
 6. **Long-Horizon Chaos & Memory-Leak Soaks**:
    - `web/packages/selfhosted/test/cross-browser-determinism.mjs` Section 7 (`--chaos-frames=300` per PR, `--chaos-frames=5000` nightly): mixes periodic save/load, rollbacks, `renderFrameRgba()`, and input bursts, asserting bounded WASM linear memory growth, bounded shape/bitmap counts, and bit-exact frame-0→end replay parity.
+
+---
+
+## 11. Explicit Non-Goals, Canvas2D Display Tradeoffs & Resource Ceilings
+
+To keep the deterministic core minimal, predictable, and safe against untrusted SWFs:
+
+- **Canonical Pixel Oracle vs. Live Canvas2D Presentation**:
+  - `renderFrameRgba()` (pure-Rust `SoftCanvas`) is the **bit-exact cross-browser & cross-architecture pixel oracle** (implementing Flash `pad`/`reflect`/`repeat` gradient spread, `RGB`/`linearRGB` interpolation, elliptical/focal gradients, alpha masks, and blend modes).
+  - Live `<canvas>` presentation (`CanvasAudioBridge`) intentionally uses standard HTML5 `Canvas2D` primitives for zero-copy interactive speed, which carries two documented visual approximations (neither affects WASM state, `logical_state_hash`, `render_digest`, or `renderFrameRgba()`):
+    1. HTML5 `CanvasGradient` natively supports `pad` spread and sRGB interpolation only (no `reflect`/`repeat` spread or `linearRGB`).
+    2. Gradient strokes use `#resolveStyle()` (uniform-scale radial radius) because `ctx.stroke()` distorts `lineWidth` under non-uniform `ctx.transform()`.
+- **Deterministic Untrusted-SWF Allocation Caps (`det-vm/src/backends.rs`)**:
+  - `MAX_TEXTURE_DIM = 8192`, `MAX_TEXTURE_BYTES = 64 MiB` (matching Flash Player 11+ `BitmapData` limits).
+  - `MAX_PIXELBENDER_OUTPUT_BYTES = 16 MiB` (`ShaderJob.start()` converts `Error::TooLarge` into ActionScript `ArgumentError #2004` rather than trapping/panicking).
+- **Per-Frame Op-Count Budget (`maxTimeoutChecks`, TLV `0x0009`)**:
+  - Reset once per logical frame via `Player::begin_deterministic_frame()` before input event dispatch (`handle_event`) and `step_frame()`, persisted in `RFRP` and `RFSS` TLV `0x0009`, and preserved across `saveStateDelta`, `loadStateDelta`, `exportReplay`, `loadReplay`, and `reload()`.

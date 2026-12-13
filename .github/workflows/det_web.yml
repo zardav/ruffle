@@ -18,7 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Static determinism guardrails
-        run: python3 tools/check_determinism_guardrails.py
+        run: |
+          python3 tools/check_determinism_guardrails.py --self-test
+          python3 tools/check_determinism_guardrails.py
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

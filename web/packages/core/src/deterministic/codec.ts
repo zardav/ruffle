@@ -707,6 +707,7 @@ export function parseSaveStateEnvelope(
     let timezoneOffsetSecs: number | null = null;
     let parameters: Array<[string, string]> = [];
     let swfUrl: string | null = null;
+    let maxTimeoutChecks: number | null = null;
     if (pos < bytes.length) {
         const tlvCount = readVarUint();
         if (tlvCount > 1024) {
@@ -750,6 +751,10 @@ export function parseSaveStateEnvelope(
                 }
             } else if (tag === 0x0008) {
                 swfUrl = decoder.decode(val);
+            } else if (tag === 0x0009 && val.length === 4) {
+                const dv = new DataView(val.buffer, val.byteOffset, 4);
+                const v = dv.getUint32(0, true);
+                maxTimeoutChecks = v > 0 ? v : null;
             }
         }
     }
@@ -770,6 +775,7 @@ export function parseSaveStateEnvelope(
             timezone_offset_secs: timezoneOffsetSecs,
             parameters,
             swf_url: swfUrl,
+            max_timeout_checks: maxTimeoutChecks,
             raw_mem_len: rawMemLen,
             state_hash: stateHash,
             has_canonical_recipe: hasCanonicalRecipe,
@@ -1327,6 +1333,7 @@ export interface EncodeReplayEnvelopeOptions {
     timezoneOffsetSecs?: number | undefined;
     parameters?: Array<[string, string]> | undefined;
     swfUrl?: string | undefined;
+    maxTimeoutChecks?: number | undefined;
 }
 
 /**
@@ -1406,6 +1413,19 @@ export async function encodeReplayEnvelope(
     }
     if (opts.swfUrl && opts.swfUrl.length > 0) {
         tlvs.push([0x0008, textEncoder.encode(opts.swfUrl)]);
+    }
+    if (
+        opts.maxTimeoutChecks !== undefined &&
+        Number.isFinite(opts.maxTimeoutChecks) &&
+        Math.trunc(opts.maxTimeoutChecks) > 0
+    ) {
+        const capBuf = new Uint8Array(4);
+        new DataView(capBuf.buffer).setUint32(
+            0,
+            Math.trunc(opts.maxTimeoutChecks) >>> 0,
+            true,
+        );
+        tlvs.push([0x0009, capBuf]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);
@@ -1645,6 +1665,7 @@ export async function parseReplayEnvelope(
     let timezoneOffsetSecs: number | null = null;
     let parameters: Array<[string, string]> = [];
     let swfUrl: string | null = null;
+    let maxTimeoutChecks: number | null = null;
     if (pos < payload.byteLength) {
         const tlvCount = readVarUint();
         if (tlvCount > 1024) {
@@ -1680,6 +1701,10 @@ export async function parseReplayEnvelope(
                 }
             } else if (tag === 0x0008) {
                 swfUrl = decoder.decode(val);
+            } else if (tag === 0x0009 && val.byteLength === 4) {
+                const dv = new DataView(val.buffer, val.byteOffset, 4);
+                const v = dv.getUint32(0, true);
+                maxTimeoutChecks = v > 0 ? v : null;
             }
         }
     }
@@ -1711,6 +1736,7 @@ export async function parseReplayEnvelope(
             timezone_offset_secs: timezoneOffsetSecs,
             parameters,
             swf_url: swfUrl,
+            max_timeout_checks: maxTimeoutChecks,
             total_frames: totalFrames,
             event_count: stampedEvents.length,
             checkpoint_count: checkpoints.length,
@@ -1741,6 +1767,7 @@ export interface EncodeSaveStateEnvelopeOptions {
     timezoneOffsetSecs?: number | undefined;
     parameters?: Array<[string, string]> | undefined;
     swfUrl?: string | undefined;
+    maxTimeoutChecks?: number | undefined;
 }
 
 /**
@@ -1824,6 +1851,19 @@ export async function encodeSaveStateEnvelope(
     }
     if (opts.swfUrl && opts.swfUrl.length > 0) {
         tlvs.push([0x0008, textEncoder.encode(opts.swfUrl)]);
+    }
+    if (
+        opts.maxTimeoutChecks !== undefined &&
+        Number.isFinite(opts.maxTimeoutChecks) &&
+        Math.trunc(opts.maxTimeoutChecks) > 0
+    ) {
+        const capBuf = new Uint8Array(4);
+        new DataView(capBuf.buffer).setUint32(
+            0,
+            Math.trunc(opts.maxTimeoutChecks) >>> 0,
+            true,
+        );
+        tlvs.push([0x0009, capBuf]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);

@@ -206,16 +206,7 @@ fn run_single_swf(
             };
         }
 
-        // Skip uncapped recipe rebuild/replay when the SWF hit the deterministic op cap
-        // (Peer A vs Peer B already verified deterministic termination under the op cap).
-        if hit_cap {
-            return SwfOutcome::Passed {
-                ms: start.elapsed().as_millis(),
-                timeout_capped: true,
-            };
-        }
-
-        // Mid-run save-state rebuild check
+        // Mid-run save-state rebuild check (TLV_MAX_TIMEOUT_CHECKS preserves op caps too!)
         if let Some(save_env) = mid_save {
             match DeterministicVm::rebuild_from_save_state_recipe_with_assets(
                 &swf_bytes,
@@ -226,7 +217,6 @@ fn run_single_swf(
                 "corpus".into(),
             ) {
                 Ok(mut rebuilt) => {
-                    rebuilt.set_max_timeout_checks(Some(max_timeout_checks));
                     for f in mid..frames {
                         let evs = synthetic_stimulus(f);
                         rebuilt.step_frame(&evs, f + 1 == frames);

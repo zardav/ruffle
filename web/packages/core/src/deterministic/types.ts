@@ -61,6 +61,12 @@ export interface DeterminismConfig {
      */
     timezoneOffsetSecs?: number;
     /**
+     * Optional deterministic per-frame script timeout-check budget (`0` or omitted = unlimited;
+     * positive integer `N` aborts infinite loops after `N` op-budget checks per frame).
+     * Persisted in `RFRP`/`RFSS` TLV tag `0x0009`.
+     */
+    maxTimeoutChecks?: number;
+    /**
      * Optional FlashVars (`parameters`) injected deterministically into the SWF
      * movie (`string`, `Record<string, string>`, or `Array<[string, string]>`).
      * Persisted in `RFRP`/`RFSS` TLV tag `0x0007`.
@@ -143,6 +149,7 @@ export interface SaveStateHeader {
     timezone_offset_secs?: number | null;
     parameters?: Array<[string, string]>;
     swf_url?: string | null;
+    max_timeout_checks?: number | null;
     raw_mem_len: number;
     state_hash: string;
     has_canonical_recipe: boolean;
@@ -176,6 +183,7 @@ export interface ReplayHeader {
     timezone_offset_secs?: number | null;
     parameters?: Array<[string, string]>;
     swf_url?: string | null;
+    max_timeout_checks?: number | null;
     total_frames: number;
     event_count: number;
     checkpoint_count: number;
@@ -374,6 +382,8 @@ export interface WasmDetVmInstance {
         memHashHi: number,
     ): Uint8Array;
     sol_count?(): number;
+    set_max_timeout_checks?(maxChecks: number): void;
+    did_last_frame_hit_op_limit?(): boolean;
     export_sols_json(): string;
     import_sols_json(json: string): void;
     merge_sols_json?(json: string): void;

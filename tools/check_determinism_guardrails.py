@@ -17,8 +17,11 @@ RUST_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("HashMap", re.compile(r"\b(?:std::collections::)?HashMap\b"), "Use BTreeMap or deterministic IndexMap instead of HashMap"),
     ("HashSet", re.compile(r"\b(?:std::collections::)?HashSet\b"), "Use BTreeSet instead of HashSet"),
     ("Instant::now", re.compile(r"\bInstant::now\s*\("), "Use virtual clock instead of Instant::now()"),
-    ("SystemTime::now", re.compile(r"\bSystemTime::now\s*\("), "Use virtual clock instead of SystemTime::now()"),
-    ("rand::thread_rng", re.compile(r"\brand::(?:thread_rng|rng|random)\b|\bOsRng\b|\bfrom_os_rng\b"), "Use seeded deterministic PRNG instead of OS RNG"),
+    ("SystemTime", re.compile(r"\b(?:std::time::)?SystemTime\b"), "Use virtual clock instead of SystemTime"),
+    ("chrono_clock", re.compile(r"\bchrono::(?:Utc|Local)::now\s*\("), "Use virtual clock instead of chrono::Utc/Local::now()"),
+    ("web_time", re.compile(r"\bweb_time::(?:Instant|SystemTime)\b"), "Use virtual clock instead of web_time::Instant/SystemTime"),
+    ("rand_os_rng", re.compile(r"\brand::(?:thread_rng|rng|random)\b|\bOsRng\b|\bfrom_os_rng\b"), "Use seeded deterministic PRNG instead of OS RNG"),
+    ("getrandom_fastrand_ahash", re.compile(r"\b(?:getrandom|fastrand|ahash)::"), "Do not use OS-seeded RNG or randomized hashing (getrandom/fastrand/ahash)"),
     ("js_sys_clock_rng", re.compile(r"\bjs_sys::(?:Date|Math::random)\b"), "Do not read JS wall-clock or Math.random inside deterministic Rust"),
     ("std::env", re.compile(r"\bstd::env::(?:var|vars|var_os)\b"), "Host environment variables must not leak into deterministic VM"),
 ]
@@ -32,22 +35,111 @@ TS_RULES: list[tuple[str, re.Pattern[str], str]] = [
 ]
 
 
+class RustLexerState:
+    """Minimal stateful Rust lexer to count `{` / `}` while skipping comments and literals."""
+
+    def __init__(self) -> None:
+        self.block_comment_depth: int = 0
+        self.in_string: bool = False
+        self.raw_string_hashes: int | None = None
+
+    def brace_delta(self, line: str) -> int:
+        delta = 0
+        i = 0
+        n = len(line)
+        while i < n:
+            if self.block_comment_depth > 0:
+                if line.startswith("/*", i):
+                    self.block_comment_depth += 1
+                    i += 2
+                elif line.startswith("*/", i):
+                    self.block_comment_depth -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if self.raw_string_hashes is not None:
+                if line[i] == '"':
+                    end_hashes = 0
+                    j = i + 1
+                    while j < n and line[j] == "#" and end_hashes < self.raw_string_hashes:
+                        end_hashes += 1
+                        j += 1
+                    if end_hashes == self.raw_string_hashes:
+                        self.raw_string_hashes = None
+                        i = j
+                        continue
+                i += 1
+                continue
+            if self.in_string:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    self.in_string = False
+                i += 1
+                continue
+
+            # Normal code state
+            if line.startswith("//", i):
+                break
+            if line.startswith("/*", i):
+                self.block_comment_depth += 1
+                i += 2
+                continue
+            # Raw string literal: r"...", r#"..."#, br#"..."#
+            if line[i] in ("r", "b"):
+                start = i + 1 if line[i] == "r" else (i + 2 if line.startswith("br", i) else -1)
+                if start != -1 and start < n:
+                    j = start
+                    while j < n and line[j] == "#":
+                        j += 1
+                    if j < n and line[j] == '"':
+                        # Ensure `r` is not part of an identifier
+                        if i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_"):
+                            self.raw_string_hashes = j - start
+                            i = j + 1
+                            continue
+            if line[i] == '"':
+                self.in_string = True
+                i += 1
+                continue
+            # Char literal (distinguished from lifetime `'a`)
+            if line[i] == "'" and i + 1 < n:
+                if line[i + 1] == "\\":
+                    end_q = line.find("'", i + 3)
+                    if end_q != -1 and end_q - i <= 12:
+                        i = end_q + 1
+                        continue
+                elif i + 2 < n and line[i + 2] == "'":
+                    i += 3
+                    continue
+            if line[i] == "{":
+                delta += 1
+            elif line[i] == "}":
+                delta -= 1
+            i += 1
+        return delta
+
+
 def strip_rust_test_module(lines: list[str]) -> list[tuple[int, str]]:
     """Return (1-based line_no, text) excluding `#[cfg(test)] mod ... { ... }` blocks."""
     out: list[tuple[int, str]] = []
+    lexer = RustLexerState()
     in_test_mod = False
     pending_cfg_test = False
     brace_depth = 0
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
+        delta = lexer.brace_delta(line)
         if not in_test_mod:
             if stripped.startswith("#[cfg(test)]"):
                 pending_cfg_test = True
                 continue
             if pending_cfg_test:
-                if "mod " in stripped and "{" in stripped:
+                if "mod " in stripped and delta > 0:
                     in_test_mod = True
-                    brace_depth = line.count("{") - line.count("}")
+                    brace_depth = delta
                     pending_cfg_test = False
                     if brace_depth <= 0:
                         in_test_mod = False
@@ -55,11 +147,10 @@ def strip_rust_test_module(lines: list[str]) -> list[tuple[int, str]]:
                 elif stripped.startswith("#[") or stripped == "":
                     continue
                 else:
-                    # Single #[cfg(test)] item; skip until matching block closes if any
                     pending_cfg_test = False
             out.append((idx, line))
         else:
-            brace_depth += line.count("{") - line.count("}")
+            brace_depth += delta
             if brace_depth <= 0:
                 in_test_mod = False
     return out
@@ -82,8 +173,7 @@ def has_allow(lines: list[str], lineno: int) -> bool:
     return ("det-allow:" in cur) or ("det-allow:" in prev)
 
 
-def scan_file(path: pathlib.Path, rules: list[tuple[str, re.Pattern[str], str]], rust: bool) -> list[str]:
-    text = path.read_text(encoding="utf-8")
+def scan_text(rel_label: str, text: str, rules: list[tuple[str, re.Pattern[str], str]], rust: bool) -> list[str]:
     all_lines = text.splitlines()
     entries = strip_rust_test_module(all_lines) if rust else list(enumerate(all_lines, start=1))
     violations: list[str] = []
@@ -109,12 +199,47 @@ def scan_file(path: pathlib.Path, rules: list[tuple[str, re.Pattern[str], str]],
             continue
         for name, pat, msg in rules:
             if pat.search(code) and not has_allow(all_lines, lineno):
-                rel = path.relative_to(ROOT)
-                violations.append(f"{rel}:{lineno}: [{name}] {msg}\n    {raw.strip()}")
+                violations.append(f"{rel_label}:{lineno}: [{name}] {msg}\n    {raw.strip()}")
     return violations
 
 
+def scan_file(path: pathlib.Path, rules: list[tuple[str, re.Pattern[str], str]], rust: bool) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    return scan_text(str(path.relative_to(ROOT)), text, rules, rust=rust)
+
+
+def run_self_test() -> None:
+    sample = """
+#[cfg(test)]
+mod tests {
+    fn helper() {
+        let _a = "}}}}}";
+        let _b = '}';
+        let _c = r#"}}}}"#;
+        let _m: std::collections::HashMap<u32, u32> = Default::default();
+    }
+}
+
+pub fn prod_bad() {
+    let _t1 = chrono::Utc::now();
+    let _t2 = web_time::Instant::now();
+    let _t3 = std::time::SystemTime::UNIX_EPOCH;
+    let _r1 = getrandom::fill(&mut []);
+    let _r2 = fastrand::u32(..);
+    let _h1 = ahash::AHashMap::new();
+}
+"""
+    hits = scan_text("sample.rs", sample, RUST_RULES, rust=True)
+    # All 6 violations in prod_bad must be caught; none inside #[cfg(test)] mod tests
+    assert len(hits) == 7, f"Expected 7 violations in self-test, got {len(hits)}: {hits}"
+    print("Guardrail self-test passed (7/7 detections, 0 false positives in #[cfg(test)]).")
+
+
 def main() -> int:
+    if "--self-test" in sys.argv:
+        run_self_test()
+        return 0
+
     violations: list[str] = []
 
     rust_files = sorted((ROOT / "det-vm" / "src").rglob("*.rs"))

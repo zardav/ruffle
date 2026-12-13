@@ -783,10 +783,12 @@ impl ProxyRenderHandle {
         st.capture_rgba_commands = false;
         let clear = st.captured_rgba_clear.take().unwrap_or(st.last_clear);
         let commands = std::mem::take(&mut st.captured_rgba_commands);
-        let width = st.dimensions.width.max(1);
-        let height = st.dimensions.height.max(1);
-        let pixel_count = (width as usize) * (height as usize);
-        let mut rgba = vec![0u8; pixel_count * 4];
+        let width = st.dimensions.width.clamp(1, MAX_TEXTURE_DIM);
+        let height = st.dimensions.height.clamp(1, MAX_TEXTURE_DIM);
+        let Ok(byte_len) = validate_texture_rgba_len(width, height) else {
+            return (0, 0, Vec::new());
+        };
+        let mut rgba = vec![0u8; byte_len];
         if clear.a > 0 {
             let a = u16::from(clear.a);
             let pr = ((u16::from(clear.r) * a + 127) / 255) as u8;
@@ -912,6 +914,27 @@ impl ProxyRenderHandle {
 
         out
     }
+}
+
+/// Maximum texture width/height (pixels) accepted by `ProxyRenderBackend` (matches Flash Player 11+).
+pub const MAX_TEXTURE_DIM: u32 = 8192;
+/// Maximum texture RGBA byte size (64 MiB = 16,777,216 pixels, matching Flash `BitmapData` limits).
+pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum PixelBender byte output buffer (16 MiB = 4,194,304 f32 values) to prevent script-controlled OOM.
+pub const MAX_PIXELBENDER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn validate_texture_rgba_len(width: u32, height: u32) -> Result<usize, Error> {
+    if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
+        return Err(Error::TooLarge);
+    }
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(Error::TooLarge)?;
+    if bytes > MAX_TEXTURE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    Ok(bytes)
 }
 
 pub struct ProxyRenderBackend {
@@ -2395,7 +2418,8 @@ impl RenderBackend for ProxyRenderBackend {
     ) -> Result<BitmapHandle, Error> {
         let w = width.get();
         let h = height.get();
-        let rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let byte_len = validate_texture_rgba_len(w, h)?;
+        let rgba = vec![0u8; byte_len];
         let weak_state = Arc::downgrade(&self.state);
         let mut st = self.state.lock().unwrap();
         let id = st.next_bitmap_id;
@@ -2417,6 +2441,7 @@ impl RenderBackend for ProxyRenderBackend {
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
+        let _ = validate_texture_rgba_len(bitmap.width(), bitmap.height())?;
         let rgba_bmp = bitmap.to_rgba();
         let w = rgba_bmp.width();
         let h = rgba_bmp.height();
@@ -2528,9 +2553,11 @@ impl RenderBackend for ProxyRenderBackend {
             PixelBenderTarget::Bytes { width, height } => {
                 let channels = handle.0.parsed_shader().output_channels().unwrap_or(4);
                 let byte_len = (*width as usize)
-                    .saturating_mul(*height as usize)
-                    .saturating_mul(channels)
-                    .saturating_mul(4);
+                    .checked_mul(*height as usize)
+                    .and_then(|px| px.checked_mul(channels))
+                    .and_then(|c| c.checked_mul(4))
+                    .filter(|&len| len <= MAX_PIXELBENDER_OUTPUT_BYTES)
+                    .ok_or(Error::TooLarge)?;
                 Ok(PixelBenderOutput::Bytes(vec![0u8; byte_len]))
             }
         }
@@ -3776,5 +3803,76 @@ mod tests {
         assert_eq!(ui.clipboard_content(), "");
         ui.set_clipboard_content("det-clipboard".to_string());
         assert_eq!(ui.clipboard_content(), "det-clipboard");
+    }
+
+    #[test]
+    fn proxy_render_backend_caps_oversized_textures_and_pixelbender_bytes() {
+        let (mut backend, _handle) = ProxyRenderBackend::new(ViewportDimensions {
+            width: 100,
+            height: 100,
+            scale_factor: 1.0,
+        });
+
+        // Oversized dimension (> MAX_TEXTURE_DIM) and oversized total bytes (> MAX_TEXTURE_BYTES)
+        assert!(matches!(
+            backend.create_empty_texture(
+                NonZeroU32::new(MAX_TEXTURE_DIM + 1).unwrap(),
+                NonZeroU32::new(1).unwrap(),
+            ),
+            Err(Error::TooLarge)
+        ));
+        assert!(matches!(
+            backend.create_empty_texture(
+                NonZeroU32::new(MAX_TEXTURE_DIM).unwrap(),
+                NonZeroU32::new(MAX_TEXTURE_DIM).unwrap(),
+            ),
+            Err(Error::TooLarge)
+        ));
+        // Valid texture succeeds
+        assert!(
+            backend
+                .create_empty_texture(
+                    NonZeroU32::new(64).unwrap(),
+                    NonZeroU32::new(64).unwrap(),
+                )
+                .is_ok()
+        );
+
+        let shader = backend
+            .compile_pixelbender_shader(PixelBenderShader {
+                name: "dummy".into(),
+                version: 1,
+                params: Vec::new(),
+                metadata: Vec::new(),
+                operations: Vec::new(),
+            })
+            .expect("compile dummy shader");
+
+        // Script-controlled 65535x65535 PixelBender Bytes target must return Err(Error::TooLarge), never OOM
+        let huge = backend.run_pixelbender_shader(
+            shader.clone(),
+            &[],
+            &PixelBenderTarget::Bytes {
+                width: 65535,
+                height: 65535,
+            },
+        );
+        assert!(matches!(huge, Err(Error::TooLarge)));
+
+        // Valid small PixelBender Bytes target succeeds deterministically
+        let ok = backend
+            .run_pixelbender_shader(
+                shader,
+                &[],
+                &PixelBenderTarget::Bytes {
+                    width: 8,
+                    height: 8,
+                },
+            )
+            .expect("small pixelbender bytes should succeed");
+        match ok {
+            PixelBenderOutput::Bytes(b) => assert_eq!(b.len(), 8 * 8 * 4 * 4),
+            _ => panic!("expected PixelBenderOutput::Bytes"),
+        }
     }
 }

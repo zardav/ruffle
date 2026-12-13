@@ -325,11 +325,17 @@ pub fn start<'gc>(
         }
     }
 
-    let output = activation
+    let output = match activation
         .context
         .renderer
         .run_pixelbender_shader(shader_handle, &arguments, &pixel_bender_target)
-        .expect("Failed to run shader");
+    {
+        Ok(output) => output,
+        Err(ruffle_render::error::Error::TooLarge) => {
+            return Err(make_error_2004(activation, Error2004Type::ArgumentError));
+        }
+        Err(e) => panic!("Failed to run shader: {e}"),
+    };
 
     match output {
         PixelBenderOutput::Bitmap(sync_handle) => {

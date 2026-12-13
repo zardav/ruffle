@@ -443,11 +443,17 @@ export class DeterministicController implements DeterministicPlayerAPI {
             Number.isFinite(config.timezoneOffsetSecs)
                 ? Math.trunc(config.timezoneOffsetSecs)
                 : 0;
+        const normalizedMaxTimeoutChecks =
+            config.maxTimeoutChecks !== undefined &&
+            Number.isFinite(config.maxTimeoutChecks) &&
+            Math.trunc(config.maxTimeoutChecks) > 0
+                ? Math.trunc(config.maxTimeoutChecks) >>> 0
+                : undefined;
         const normalizedParams = normalizeFlashParameters(config.parameters);
         const normalizedInitialSols = normalizeSolsList(config.initialSols);
         this.#configParameters = normalizedParams;
         this.#configInitialSols = normalizedInitialSols;
-        this.#config = {
+        const nextConfig: DeterminismConfig = {
             ...config,
             startEpochMs: Number.isFinite(config.startEpochMs)
                 ? Math.round(config.startEpochMs)
@@ -455,6 +461,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
             timezoneOffsetSecs: normalizedTz,
             parameters: normalizedParams,
         };
+        if (normalizedMaxTimeoutChecks !== undefined) {
+            nextConfig.maxTimeoutChecks = normalizedMaxTimeoutChecks;
+        } else {
+            delete nextConfig.maxTimeoutChecks;
+        }
+        this.#config = nextConfig;
         this.#parameters = normalizedParams;
         this.#checkpointIntervalFrames = Math.max(
             0,
@@ -792,6 +804,15 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#vm = suppressObservers
             ? this.#withHostObserverCallbacksSuppressed(createVm)
             : this.#withHostObserverCallbacks(createVm);
+        if (typeof this.#vm.set_max_timeout_checks === "function") {
+            const cap =
+                cfg.maxTimeoutChecks !== undefined &&
+                Number.isFinite(cfg.maxTimeoutChecks) &&
+                Math.trunc(cfg.maxTimeoutChecks) > 0
+                    ? Math.trunc(cfg.maxTimeoutChecks) >>> 0
+                    : 0;
+            this.#vm.set_max_timeout_checks(cap);
+        }
         this.#lastPresentedFrame = -1;
         this.#memoryGrewDuringSyncPreview = false;
         this.#wasmBuildId = wasmBuildId;
@@ -1316,6 +1337,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                   timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
                   parameters: this.#parameters,
                   swfUrl: customSwfUrl,
+                  maxTimeoutChecks: this.#config.maxTimeoutChecks,
               })
             : new Uint8Array(0);
         this.#assertNotDestroyed();
@@ -1337,6 +1359,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
             parameters: this.#parameters,
             swfUrl: customSwfUrl,
+            maxTimeoutChecks: this.#config.maxTimeoutChecks,
         });
         });
     }
@@ -1404,12 +1427,24 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 canonicalSwfUrl;
             const desiredEffectiveSwfUrl =
                 (desiredSwfUrl ?? "").trim() || canonicalSwfUrl;
+            const rawDesiredCap =
+                header.max_timeout_checks ??
+                recipeHeader?.max_timeout_checks ??
+                null;
+            const desiredMaxTimeoutChecks =
+                rawDesiredCap !== null &&
+                Number.isFinite(rawDesiredCap) &&
+                Math.trunc(rawDesiredCap) > 0
+                    ? Math.trunc(rawDesiredCap) >>> 0
+                    : undefined;
             const t0ConfigMismatch =
                 !this.#config ||
                 this.#config.seed !== saveSeed ||
                 this.#config.startEpochMs !== header.start_epoch_ms ||
                 Math.abs(currentEffectiveFps - header.fixed_fps) > 1e-9 ||
                 (this.#config.timezoneOffsetSecs ?? 0) !== desiredTz ||
+                (this.#config.maxTimeoutChecks ?? undefined) !==
+                    desiredMaxTimeoutChecks ||
                 !parametersEqual(this.#parameters, desiredParams) ||
                 currentEffectiveSwfUrl !== desiredEffectiveSwfUrl ||
                 !solsEqual(this.#initialSols, desiredInitialSols);
@@ -1480,6 +1515,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             syncedConfig.swfUrl = desiredSwfUrl;
                         } else {
                             delete syncedConfig.swfUrl;
+                        }
+                        if (desiredMaxTimeoutChecks !== undefined) {
+                            syncedConfig.maxTimeoutChecks =
+                                desiredMaxTimeoutChecks;
+                        } else {
+                            delete syncedConfig.maxTimeoutChecks;
                         }
                         this.#swfUrl = "";
                         this.#config = syncedConfig;
@@ -1724,6 +1765,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
             parameters: this.#parameters,
             swfUrl: this.#customSwfUrlForEnvelope(),
+            maxTimeoutChecks: this.#config.maxTimeoutChecks,
         });
         });
     }
@@ -3186,6 +3228,16 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     /**
+     * Returns `true` if the most recently executed frame hit the deterministic
+     * per-frame script op-count budget (`maxTimeoutChecks`).
+     */
+    didLastFrameHitOpLimit(): boolean {
+        return typeof this.#vm?.did_last_frame_hit_op_limit === "function"
+            ? this.#vm.did_last_frame_hit_op_limit()
+            : false;
+    }
+
+    /**
      * Returns exact zero-allocation virtual clock timing (IGT / TAS HUD timer).
      */
     getVirtualTimeMs(): VirtualTimeSnapshot {
@@ -3430,6 +3482,16 @@ export class DeterministicController implements DeterministicPlayerAPI {
             cfg.swfUrl = replay.swf_url;
         } else {
             delete cfg.swfUrl;
+        }
+        if (
+            replay.max_timeout_checks !== undefined &&
+            replay.max_timeout_checks !== null &&
+            Number.isFinite(replay.max_timeout_checks) &&
+            Math.trunc(replay.max_timeout_checks) > 0
+        ) {
+            cfg.maxTimeoutChecks = Math.trunc(replay.max_timeout_checks) >>> 0;
+        } else {
+            delete cfg.maxTimeoutChecks;
         }
         this.#swfUrl = "";
         this.#config = cfg;

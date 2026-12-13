@@ -362,6 +362,7 @@ pub struct Player {
     deterministic_max_timeout_checks: Option<u32>,
     deterministic_timeout_checks_used: Cell<u32>,
     deterministic_timed_out: Cell<bool>,
+    deterministic_frame_began: bool,
 
     frame_phase: FramePhase,
 
@@ -2079,15 +2080,29 @@ impl Player {
         self.render_impl::<false>();
     }
 
+    /// Begins a deterministic logical frame by resetting the per-frame op-count
+    /// budget once before input event dispatch (`handle_event`) and `step_frame`.
+    /// This ensures input handlers start with a fresh budget and any timeout hit
+    /// during an input handler is preserved through `step_frame`.
+    pub fn begin_deterministic_frame(&mut self) {
+        self.deterministic_timeout_checks_used.set(0);
+        self.deterministic_timed_out.set(false);
+        self.actions_since_timeout_check = 0;
+        self.deterministic_frame_began = true;
+    }
+
     /// Advances the player by exactly one deterministic logical frame, decoupled
     /// from wall-clock `requestAnimationFrame` scheduling and real-time audio skew.
     ///
     /// When `render` is `false`, skips final draw submission (via `render_no_draw`)
     /// for high-speed headless fast-forward and rollback resimulation.
     pub fn step_frame(&mut self, dt_ms: f64, render: bool) {
-        self.deterministic_timeout_checks_used.set(0);
-        self.deterministic_timed_out.set(false);
-        self.actions_since_timeout_check = 0;
+        if !self.deterministic_frame_began {
+            self.deterministic_timeout_checks_used.set(0);
+            self.deterministic_timed_out.set(false);
+            self.actions_since_timeout_check = 0;
+        }
+        self.deterministic_frame_began = false;
         let dt_ms = if dt_ms.is_finite() && dt_ms > 0.0 {
             dt_ms
         } else {
@@ -3298,6 +3313,7 @@ impl PlayerBuilder {
                     .and_then(|cfg| cfg.max_timeout_checks),
                 deterministic_timeout_checks_used: Cell::new(0),
                 deterministic_timed_out: Cell::new(false),
+                deterministic_frame_began: false,
 
                 // Input
                 input: InputManager::new(self.gamepad_button_mapping),

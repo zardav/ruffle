@@ -564,6 +564,10 @@ export class RufflePlayerElement extends HTMLElement implements PlayerElement {
         return this.#requireDetController().getVirtualTimeMs();
     }
 
+    didLastFrameHitOpLimit(): boolean {
+        return this.#requireDetController().didLastFrameHitOpLimit();
+    }
+
     play(): void {
         if (this.#detController) {
             this.#detController.play();
