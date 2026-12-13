@@ -392,18 +392,18 @@ fn corpus_determinism_sweep() {
                 if capped {
                     timeout_capped += 1;
                 }
-                slowest.push((ms, rel));
+                slowest.push((ms, rel.clone()));
             }
             SwfOutcome::BootError => {
                 boot_errors += 1;
             }
             SwfOutcome::Diverged { reason } => {
                 eprintln!("DIVERGED [{rel}]: {reason}");
-                diverged.push((rel, reason));
+                diverged.push((rel.clone(), reason));
             }
             SwfOutcome::Panicked { msg } => {
                 eprintln!("PANICKED [{rel}]: {msg}");
-                panicked.push((rel, msg));
+                panicked.push((rel.clone(), msg));
             }
         }
         if (i + 1) % 25 == 0 || i + 1 == selected.len() {

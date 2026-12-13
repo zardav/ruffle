@@ -5046,22 +5046,25 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
                 // 5. Drop-in Peer D joins mid-match via forced Layer-1 recipe-replay (different wasm_build_id)
                 const parsedMid = parseSaveStateEnvelope(midSaveBlob);
-                const l1Blob = encodeSaveStateEnvelope({
+                const midSeed =
+                    (BigInt(parsedMid.header.seed_hi >>> 0) << 32n) |
+                    BigInt(parsedMid.header.seed_lo >>> 0);
+                const l1Blob = await encodeSaveStateEnvelope({
                     frameIndex: parsedMid.header.frame_index,
-                    seed: parsedMid.header.seed,
+                    seed: midSeed,
                     startEpochMs: parsedMid.header.start_epoch_ms,
                     fixedFps: parsedMid.header.fixed_fps,
-                    timezoneOffsetSecs: parsedMid.header.timezone_offset_secs,
+                    timezoneOffsetSecs: parsedMid.header.timezone_offset_secs ?? 0,
                     maxTimeoutChecks: parsedMid.header.max_timeout_checks ?? undefined,
-                    swfSha256Hex: parsedMid.header.swf_sha256_hex,
+                    swfSha256Hex: parsedMid.header.swf_sha256,
                     swfUrl: parsedMid.header.swf_url,
                     wasmBuildId: "forced-cross-version-build",
                     ruffleCommit: parsedMid.header.ruffle_commit,
                     rawMemLen: parsedMid.header.raw_mem_len,
-                    rawMemSha256Hex: parsedMid.header.raw_mem_sha256_hex,
-                    pageDeltaGzip: null,
-                    recipeReplayBytes: parsedMid.recipeReplayBytes,
-                    sols: parsedMid.sols,
+                    stateHash: BigInt("0x" + parsedMid.header.state_hash),
+                    pageDeltaGz: null,
+                    canonicalRecipe: parsedMid.canonicalRecipe,
+                    sols: [],
                 });
                 const l1Res = await peerDropL1.loadStateDelta(l1Blob);
                 assert.strictEqual(l1Res.mode, "recipe-replay", `${tc.name}: expected recipe-replay drop-in`);
