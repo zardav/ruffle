@@ -17,23 +17,20 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-
+      - name: Static determinism guardrails
+        run: python3 tools/check_determinism_guardrails.py
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-
       - name: Cache Cargo output
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "det-core"
-
       - name: Clippy check (ruffle_core & ruffle_det_vm)
         run: cargo clippy -p ruffle_core -p ruffle_det_vm --all-targets -- -D warnings
-
       - name: Run ruffle_core unit tests
         run: cargo test -p ruffle_core --lib
-
       - name: Run sample of upstream Ruffle SWF regression tests
         run: |
           for filter in \
@@ -51,61 +48,61 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
       - name: Cache Cargo output
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "det-vm-release"
-
-      - name: Run ruffle_det_vm unit + integration tests (release)
+      - name: Run ruffle_det_vm unit, integration, matrix, state-machine fuzz & visual oracle tests (release)
         run: cargo test -p ruffle_det_vm --release -- --nocapture
+      - name: Export Tier 1 x86_64 canonical hashes for Native-vs-WASM parity
+        env:
+          TIER1_HASH_OUT: tier1-hashes-x86_64.json
+        run: |
+          cargo test -p ruffle_det_vm --release --test real_swf_matrix tier1_export_arch_hashes -- --ignored --nocapture
+      - name: Upload Tier 1 x86_64 hash manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier1-hashes-x86_64
+          path: tier1-hashes-x86_64.json
+          if-no-files-found: error
 
   web-wasm-build-and-e2e:
     name: Build Drop-in Deterministic WASM + Web Selfhosted & Cross-Instance E2E Tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
-
       - name: Install Rust toolchain (wasm32)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
-
       - name: Cache Cargo output
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "det-web-wasm"
-
       - name: Install wasm-bindgen-cli 0.2.127
         run: cargo install --locked wasm-bindgen-cli --version 0.2.127
-
       - name: Install wasm-opt
         uses: sigoden/install-binary@v1
         with:
           repo: WebAssembly/binaryen
           tag: version_133
           name: wasm-opt
-
       - name: Install web npm dependencies
         working-directory: web
         run: npm ci
-
       - name: Clippy check (ruffle_det_vm wasm32 target)
         env:
           RUSTFLAGS: '--cfg getrandom_backend="custom"'
         run: cargo clippy --target wasm32-unknown-unknown -p ruffle_det_vm -- -D warnings
-
       - name: Build ruffle-core & ruffle-selfhosted drop-in bundle
         env:
           RUSTFLAGS: -D warnings
@@ -114,17 +111,14 @@ jobs:
           npm run build --workspace=ruffle-core
           npm run build:det-vm --workspace=ruffle-core
           npm run build --workspace=ruffle-selfhosted
-
       - name: TypeScript typecheck (core & selfhosted)
         working-directory: web
         run: |
           npm run checkTypes --workspace=ruffle-core
           npm run checkTypes --workspace=ruffle-selfhosted
-
-      - name: Run web core + cross-instance WASM E2E tests
+      - name: Run web core, state-machine fuzz, memory-growth stress & Rust-JS differential codec tests
         working-directory: web
         run: npm test --workspace=ruffle-core
-
       - name: Upload drop-in selfhosted build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -134,7 +128,7 @@ jobs:
 
   playwright-cross-browser-e2e:
     name: Playwright Multi-Browser & Cross-Session Transfer E2E (Chromium, Firefox, WebKit)
-    needs: [ web-wasm-build-and-e2e ]
+    needs: [ web-wasm-build-and-e2e, det-vm-integration-tests ]
     runs-on: ubuntu-24.04
     container:
       image: mcr.microsoft.com/playwright:v1.65.2-noble
@@ -146,11 +140,16 @@ jobs:
         with:
           name: ruffle-det-selfhosted
           path: downloaded-selfhosted-dist
+      - name: Download Tier 1 x86_64 native hash manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: tier1-hashes-x86_64
+          path: downloaded-native-hashes
       - name: Install matching playwright-core driver
         run: |
           mkdir -p /tmp/pw-runner
           npm --prefix /tmp/pw-runner install --no-save playwright-core@1.65.2
-      - name: Run cross-browser & cross-session Playwright E2E suite
+      - name: Run cross-browser, visual oracle, Native-vs-WASM parity & chaos soak E2E suite
         env:
           HOME: /root
           PLAYWRIGHT_MODULE: /tmp/pw-runner/node_modules/playwright-core
@@ -158,4 +157,6 @@ jobs:
           node web/packages/selfhosted/test/cross-browser-determinism.mjs \
             --dist=downloaded-selfhosted-dist \
             --swfs=tests/tests/swfs \
-            --browsers=chromium,firefox,webkit
+            --browsers=chromium,firefox,webkit \
+            --compare-native-hashes=downloaded-native-hashes/tier1-hashes-x86_64.json \
+            --chaos-frames=300

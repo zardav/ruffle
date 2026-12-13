@@ -69,6 +69,20 @@ const SOAK_FRAMES = Math.max(
     Number.parseInt(getArg("--soak-frames=", "RUFFLE_SOAK_FRAMES", "180"), 10) ||
         180,
 );
+const COMPARE_NATIVE_HASHES = getArg(
+    "--compare-native-hashes=",
+    "COMPARE_NATIVE_HASHES",
+    "",
+);
+const EXPORT_WASM_HASHES = getArg(
+    "--export-wasm-hashes=",
+    "EXPORT_WASM_HASHES",
+    "",
+);
+const CHAOS_FRAMES = Math.max(
+    0,
+    Number.parseInt(getArg("--chaos-frames=", "RUFFLE_CHAOS_FRAMES", "300"), 10) || 0,
+);
 
 async function loadPlaywright() {
     const explicit = process.env.PLAYWRIGHT_MODULE;
@@ -1476,6 +1490,434 @@ try {
                 `Corpus SWF ${rel} diverged across browsers: ${JSON.stringify(digests)}`,
             );
         }
+    }
+
+    // 5. Automated Visual Diff Oracle: SoftCanvas (renderFrameRgba) vs Live Browser Canvas2D
+    console.log(`\n=== Section 5: Automated Visual Diff Oracle (SoftCanvas vs Live Canvas2D) ===`);
+    const VISUAL_ORACLE_SWFS = [
+        { rel: "avm1/color/test.swf", ticks: 1, minPsnr: 26.0, maxMae: 4.0 },
+        { rel: "avm1/mask_with_drawing/test.swf", ticks: 1, minPsnr: 22.0, maxMae: 5.0 },
+        { rel: "avm1/movieclip_begin_gradient_fill/test.swf", ticks: 1, minPsnr: 20.0, maxMae: 9.0 },
+        { rel: "avm2/bitmapdata_colortransform/test.swf", ticks: 1, minPsnr: 26.0, maxMae: 4.0 },
+        { rel: "avm2/bitmapdata_draw_masks/test.swf", ticks: 1, minPsnr: 22.0, maxMae: 6.0 },
+        { rel: "avm2/graphics_gradients/test.swf", ticks: 1, minPsnr: 18.0, maxMae: 12.0 },
+        { rel: "avm2/displayobject_blendmode/test.swf", ticks: 1, minPsnr: 18.0, maxMae: 12.0 },
+    ];
+    const visualSoftHashesByBrowser = {};
+    for (const engine of BROWSERS) {
+        const res = await runInBrowser(engine, "/", async (page) => {
+            return await page.evaluate(async (cases) => {
+                const fnv = (u8) => {
+                    let h = 2166136261 >>> 0;
+                    for (let i = 0; i < u8.length; i++) {
+                        h ^= u8[i];
+                        h = Math.imul(h, 16777619) >>> 0;
+                    }
+                    return h.toString(16).padStart(8, "0");
+                };
+                const results = [];
+                const mount = document.getElementById("mount");
+                for (const c of cases) {
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    p.style.width = "550px";
+                    p.style.height = "400px";
+                    mount.appendChild(p);
+                    p.configureDeterminism({
+                        seed: 0x564953550001n,
+                        startEpochMs: 1_700_000_000_000,
+                        fixedFps: 60,
+                    });
+                    await p.load({ url: "/swfs/" + c.rel });
+                    for (let t = 0; t < c.ticks; t++) {
+                        p.stepFrame([], { render: true, playAudio: false });
+                    }
+                    const soft = await p.renderFrameRgba();
+                    const canvas = p.shadowRoot.querySelector("canvas");
+                    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+                    const live = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const a = soft.rgba;
+                    const b = live.data;
+                    let sumAbs = 0;
+                    let sumSq = 0;
+                    let mismatch = 0;
+                    const len = Math.min(a.length, b.length);
+                    for (let i = 0; i < len; i += 4) {
+                        let m = 0;
+                        for (let k = 0; k < 4; k++) {
+                            const d = Math.abs(a[i + k] - b[i + k]);
+                            sumAbs += d;
+                            sumSq += d * d;
+                            if (d > m) m = d;
+                        }
+                        if (m > 16) mismatch++;
+                    }
+                    const mae = sumAbs / Math.max(1, len);
+                    const mse = sumSq / Math.max(1, len);
+                    const psnr = mse === 0 ? 99.9 : 10 * Math.log10((255 * 255) / mse);
+                    results.push({
+                        rel: c.rel,
+                        w: soft.width,
+                        h: soft.height,
+                        cw: canvas.width,
+                        ch: canvas.height,
+                        psnr,
+                        mae,
+                        mismatchPct: (mismatch * 100) / Math.max(1, len / 4),
+                        softFnv: fnv(a),
+                    });
+                    p.remove();
+                }
+                return results;
+            }, VISUAL_ORACLE_SWFS);
+        });
+        visualSoftHashesByBrowser[engine] = res.map((r) => `${r.rel}:${r.softFnv}`);
+        for (let i = 0; i < res.length; i++) {
+            const r = res[i];
+            const c = VISUAL_ORACLE_SWFS[i];
+            assert.strictEqual(r.w, r.cw, `[${engine}] ${r.rel} canvas width mismatch`);
+            assert.strictEqual(r.h, r.ch, `[${engine}] ${r.rel} canvas height mismatch`);
+            assert.ok(
+                r.psnr >= c.minPsnr && r.mae <= c.maxMae,
+                `[${engine}] ${r.rel} SoftCanvas vs Canvas2D diverged: PSNR=${r.psnr.toFixed(2)}dB (min ${c.minPsnr}), MAE=${r.mae.toFixed(2)} (max ${c.maxMae})`,
+            );
+        }
+        console.log(
+            `  [${engine}] Visual oracle OK (${res.length} SWFs; min PSNR=${Math.min(...res.map((r) => r.psnr)).toFixed(1)}dB, max MAE=${Math.max(...res.map((r) => r.mae)).toFixed(2)})`,
+        );
+    }
+    const baseVis = visualSoftHashesByBrowser[BROWSERS[0]];
+    for (const engine of BROWSERS.slice(1)) {
+        assert.deepStrictEqual(
+            visualSoftHashesByBrowser[engine],
+            baseVis,
+            `SoftCanvas RGBA must be bit-identical across ${BROWSERS[0]} and ${engine}`,
+        );
+    }
+
+    // 6. Native (x86_64/ARM64) vs Browser wasm32 3-Way Cross-Target Bit-Exact Hash Parity
+    if (COMPARE_NATIVE_HASHES || EXPORT_WASM_HASHES) {
+        const refPath = COMPARE_NATIVE_HASHES ? path.resolve(COMPARE_NATIVE_HASHES) : null;
+        const refManifest = refPath ? JSON.parse(fs.readFileSync(refPath, "utf8")) : null;
+        const targetCases = refManifest
+            ? refManifest.results.map((r) => ({
+                  swf: r.swf,
+                  frames: r.frames,
+                  load_siblings: Boolean(r.load_siblings),
+              }))
+            : [
+                  { swf: "avm1/mouse_events/test.swf", frames: 20, load_siblings: false },
+                  { swf: "avm2/dictionary_foreach/test.swf", frames: 20, load_siblings: false },
+                  { swf: "avm2/bitmapdata_colortransform/test.swf", frames: 12, load_siblings: false },
+                  { swf: "avm2/bitmapdata_draw/test.swf", frames: 12, load_siblings: false },
+              ];
+
+        const casePayloads = targetCases.map((tc) => {
+            const fullPath = path.join(SWF_ROOT, tc.swf);
+            const swfBytes = fs.readFileSync(fullPath);
+            const siblings = {};
+            if (tc.load_siblings) {
+                const dir = path.dirname(fullPath);
+                for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                    if (!entry.isFile()) continue;
+                    const name = entry.name;
+                    if (
+                        path.join(dir, name) === fullPath ||
+                        name === "test.toml" ||
+                        name.startsWith("output") ||
+                        name.startsWith("expected") ||
+                        name.endsWith(".as") ||
+                        name.endsWith(".fla") ||
+                        name.endsWith(".md")
+                    ) {
+                        continue;
+                    }
+                    siblings[name] = fs.readFileSync(path.join(dir, name)).toString("base64");
+                }
+            }
+            return {
+                swf: tc.swf,
+                frames: tc.frames,
+                load_siblings: tc.load_siblings,
+                swfB64: swfBytes.toString("base64"),
+                siblingsB64: siblings,
+            };
+        });
+
+        console.log(
+            `\n=== Section 6: Cross-Target Native vs wasm32 Bit-Exact Hash Parity (${casePayloads.length} SWFs) ===`,
+        );
+        const wasmEngine = BROWSERS[0];
+        const wasmResults = await runInBrowser(wasmEngine, "/", async (page) => {
+            return await page.evaluate(async (items) => {
+                const b64ToU8 = (b64) => {
+                    const bin = atob(b64);
+                    const out = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+                    return out;
+                };
+                const fnv = (u8) => {
+                    let h = 2166136261 >>> 0;
+                    for (let i = 0; i < u8.length; i++) {
+                        h ^= u8[i];
+                        h = Math.imul(h, 16777619) >>> 0;
+                    }
+                    return h.toString(16).padStart(8, "0");
+                };
+                const scriptedInputs = (f) => {
+                    switch (f) {
+                        case 1:
+                            return [
+                                { kind: "focus_gained" },
+                                { kind: "mouse_move", x: 120.5, y: 80.25 },
+                                { kind: "mouse_down", x: 120.5, y: 80.25, button: 0 },
+                            ];
+                        case 2:
+                            return [{ kind: "mouse_up", x: 120.5, y: 80.25, button: 0 }];
+                        case 3:
+                            return [
+                                { kind: "key_down", code: "KeyA", key: "a", location: 0 },
+                                { kind: "text_input", codepoint: 97 },
+                                { kind: "text_input", codepoint: 98 },
+                                { kind: "text_input", codepoint: 99 },
+                            ];
+                        case 4:
+                            return [
+                                { kind: "key_up", code: "KeyA", key: "a", location: 0 },
+                                { kind: "text_control", code: 20 },
+                                { kind: "text_control", code: 0 },
+                                { kind: "text_control", code: 16 },
+                                { kind: "text_control", code: 17 },
+                                { kind: "text_control", code: 18 },
+                                { kind: "text_control", code: 22 },
+                            ];
+                        case 6:
+                            return [
+                                { kind: "mouse_wheel", delta_lines: -3.0 },
+                                { kind: "key_down", code: "ArrowRight", key: "ArrowRight", location: 0 },
+                            ];
+                        case 8:
+                            return [
+                                { kind: "key_up", code: "ArrowRight", key: "ArrowRight", location: 0 },
+                                { kind: "mouse_move", x: 260.0, y: 180.0 },
+                            ];
+                        default:
+                            return [];
+                    }
+                };
+                const mount = document.getElementById("mount");
+                const rows = [];
+                for (const item of items) {
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    mount.appendChild(p);
+                    const virtualAssets = {};
+                    for (const [k, v] of Object.entries(item.siblingsB64)) {
+                        virtualAssets[k] = b64ToU8(v);
+                    }
+                    p.configureDeterminism({
+                        seed: 0x544945520001n,
+                        startEpochMs: 1_710_000_000_000,
+                        fixedFps: 60,
+                        timezoneOffsetSecs: -18_000,
+                        ...(Object.keys(virtualAssets).length > 0 ? { virtualAssets } : {}),
+                    });
+                    await p.load({ data: b64ToU8(item.swfB64) });
+                    for (let f = 0; f < item.frames; f++) {
+                        p.stepFrame(scriptedInputs(f), {
+                            render: f + 1 === item.frames,
+                            playAudio: false,
+                        });
+                    }
+                    const digests = p.getLastFrameDigests();
+                    const { rgba } = await p.renderFrameRgba();
+                    rows.push({
+                        swf: item.swf,
+                        frames: item.frames,
+                        logical_state_hash: p.getLogicalStateHash(),
+                        render_digest: digests ? digests.renderDigest : "0000000000000000",
+                        audio_digest: digests ? digests.audioDigest : "0000000000000000",
+                        rgba_fnv1a: fnv(rgba),
+                    });
+                    p.remove();
+                }
+                return rows;
+            }, casePayloads);
+        });
+
+        if (EXPORT_WASM_HASHES) {
+            const outPath = path.resolve(EXPORT_WASM_HASHES);
+            fs.writeFileSync(
+                outPath,
+                JSON.stringify(
+                    {
+                        arch: "wasm32",
+                        browser: wasmEngine,
+                        count: wasmResults.length,
+                        results: wasmResults,
+                    },
+                    null,
+                    2,
+                ),
+            );
+            console.log(`  Exported ${wasmResults.length} wasm32 hashes to ${outPath}`);
+        }
+
+        if (refManifest) {
+            const mismatches = [];
+            for (let i = 0; i < refManifest.results.length; i++) {
+                const nat = refManifest.results[i];
+                const wasm = wasmResults[i];
+                assert.strictEqual(nat.swf, wasm.swf);
+                const diffs = ["logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a"].filter(
+                    (k) => nat[k] !== wasm[k],
+                );
+                if (diffs.length > 0) {
+                    mismatches.push({ swf: nat.swf, diffs, nat, wasm });
+                }
+            }
+            if (mismatches.length > 0) {
+                for (const m of mismatches) {
+                    console.error(`  MISMATCH ${m.swf}: ${m.diffs.join(", ")}`);
+                    for (const k of m.diffs) {
+                        console.error(`    ${k}: native(${refManifest.arch})=${m.nat[k]} vs wasm32=${m.wasm[k]}`);
+                    }
+                }
+            }
+            assert.strictEqual(
+                mismatches.length,
+                0,
+                `Native (${refManifest.arch}) vs wasm32 (${wasmEngine}) diverged on ${mismatches.length}/${refManifest.results.length} Tier 1 SWFs`,
+            );
+            console.log(
+                `  [${wasmEngine}] 100% bit-exact parity across ALL ${refManifest.results.length} Tier 1 SWFs vs native ${refManifest.arch}!`,
+            );
+        }
+    }
+
+    // 7. Long-Horizon Chaos & Memory-Leak Soak (periodic save/load, rollback, rewind & replay check)
+    if (CHAOS_FRAMES > 0) {
+        console.log(`\n=== Section 7: Chaos & Memory-Leak Soak (${CHAOS_FRAMES} frames) ===`);
+        const chaosEngine = BROWSERS[0];
+        const chaosReport = await runInBrowser(chaosEngine, "/", async (page) => {
+            return await page.evaluate(async (totalFrames) => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(p);
+                const cfg = {
+                    seed: 0xc4a05001n,
+                    startEpochMs: 1_710_000_000_000,
+                    fixedFps: 60,
+                    checkpointIntervalFrames: 60,
+                };
+                p.configureDeterminism(cfg);
+                p.enableRollbackBuffer(16, 1);
+                await p.load({ url: "/swfs/avm1/mouse_events/test.swf" });
+
+                let warmupWasmBytes = 0;
+                let maxShapes = 0;
+                let maxBitmaps = 0;
+                let saveOps = 0;
+                let rollbackOps = 0;
+
+                for (let f = 0; f < totalFrames; f++) {
+                    const evs =
+                        f % 11 === 0
+                            ? [{ kind: "mouse_move", x: (f * 17) % 500, y: (f * 23) % 350 }]
+                            : f % 29 === 3
+                              ? [{ kind: "mouse_down", x: 150, y: 120, button: 0 }]
+                              : f % 29 === 6
+                                ? [{ kind: "mouse_up", x: 150, y: 120, button: 0 }]
+                                : [];
+                    p.stepFrame(evs, { render: f % 10 === 0 || f + 1 === totalFrames, playAudio: false });
+
+                    if (f === Math.min(60, Math.floor(totalFrames / 3))) {
+                        warmupWasmBytes = p.getMemoryStats().wasmBytes;
+                    }
+                    if (f > 20 && f % 75 === 0) {
+                        const preHash = p.getLogicalStateHash();
+                        const snap = await p.saveStateDelta({ includeRecipe: true });
+                        p.stepFrames(3, { renderLastOnly: false, playAudio: false });
+                        await p.loadStateDelta(snap);
+                        if (p.getLogicalStateHash() !== preHash) {
+                            throw new Error(`Chaos save/load diverged at frame ${f}`);
+                        }
+                        saveOps++;
+                    }
+                    if (f > 25 && f % 90 === 0) {
+                        const cur = p.getFrameIndex();
+                        await p.rollbackAndResimulate(
+                            cur - 5,
+                            { [cur - 4]: [{ kind: "mouse_move", x: 222, y: 144 }] },
+                            { renderIntermediate: false },
+                        );
+                        rollbackOps++;
+                    }
+                    if (f % 100 === 0) {
+                        await p.renderFrameRgba();
+                        const m = p.getMemoryStats();
+                        maxShapes = Math.max(maxShapes, m.shapeCount);
+                        maxBitmaps = Math.max(maxBitmaps, m.bitmapCount);
+                    }
+                }
+
+                const finalMem = p.getMemoryStats();
+                const finalFrame = p.getFrameIndex();
+                const finalLogical = p.getLogicalStateHash();
+                const { rgba: finalRgba } = await p.renderFrameRgba();
+                const replayBlob = await p.exportReplay();
+                p.remove();
+
+                // Verify bit-exact replay parity from frame 0 -> finalFrame on a completely fresh player
+                const p2 = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(p2);
+                p2.configureDeterminism(cfg);
+                await p2.load({ url: "/swfs/avm1/mouse_events/test.swf" });
+                await p2.loadReplay(replayBlob);
+                await p2.seekReplay(finalFrame);
+                const replayLogical = p2.getLogicalStateHash();
+                const { rgba: replayRgba } = await p2.renderFrameRgba();
+                let rgbaDiffs = 0;
+                for (let i = 0; i < finalRgba.length; i++) {
+                    if (finalRgba[i] !== replayRgba[i]) rgbaDiffs++;
+                }
+                p2.remove();
+
+                return {
+                    finalFrame,
+                    finalLogical,
+                    replayLogical,
+                    rgbaDiffs,
+                    replayBytes: replayBlob.byteLength,
+                    warmupWasmBytes,
+                    finalWasmBytes: finalMem.wasmBytes,
+                    maxShapes,
+                    maxBitmaps,
+                    saveOps,
+                    rollbackOps,
+                };
+            }, CHAOS_FRAMES);
+        });
+        assert.strictEqual(chaosReport.finalFrame, CHAOS_FRAMES);
+        assert.strictEqual(
+            chaosReport.replayLogical,
+            chaosReport.finalLogical,
+            `Chaos soak replay diverged after ${CHAOS_FRAMES} frames`,
+        );
+        assert.strictEqual(
+            chaosReport.rgbaDiffs,
+            0,
+            `Chaos soak RGBA diverged (${chaosReport.rgbaDiffs} differing bytes)`,
+        );
+        const memGrowthBytes = chaosReport.finalWasmBytes - chaosReport.warmupWasmBytes;
+        assert.ok(
+            memGrowthBytes <= 8 * 1024 * 1024,
+            `Chaos soak leaked WASM memory: warmup=${chaosReport.warmupWasmBytes}B -> final=${chaosReport.finalWasmBytes}B (+${memGrowthBytes}B)`,
+        );
+        console.log(
+            `  [${chaosEngine}] Chaos soak ${CHAOS_FRAMES}f OK (saves=${chaosReport.saveOps}, rollbacks=${chaosReport.rollbackOps}, replay=${chaosReport.replayBytes}B, wasm=${(chaosReport.finalWasmBytes / 1048576).toFixed(1)}MB, +${(memGrowthBytes / 1024).toFixed(0)}KB post-warmup)`,
+        );
     }
 
     // 5. Normal non-deterministic <ruffle-player> sanity check in every browser engine

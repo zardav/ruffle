@@ -3230,6 +3230,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         ) {
             return;
         }
+        // det-allow: host rAF frame pacing only (never enters deterministic VM state)
         this.#lastRafMs = performance.now();
         this.#accumulatorMs = 0;
 

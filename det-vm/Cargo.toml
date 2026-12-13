@@ -36,5 +36,8 @@ chrono = { workspace = true, features = ["wasmbind", "clock"] }
 getrandom = "0.4"
 console_error_panic_hook = "0.1.7"
 
+[dev-dependencies]
+png = { workspace = true }
+
 [package.metadata.cargo-machete]
 ignored = ["getrandom"]

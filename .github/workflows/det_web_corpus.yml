@@ -1,4 +1,4 @@
-name: Deterministic Ruffle Corpus Sweep & Cross-Arch Parity
+name: Deterministic Ruffle Corpus Sweep, 3-Way Cross-Arch Parity & Deep Fuzz
 
 on:
   workflow_dispatch:
@@ -11,6 +11,10 @@ on:
         description: "Optional per-shard SWF cap (empty = all 5,068 SWFs)"
         required: false
         default: ""
+      chaos_frames:
+        description: "Frames for long-horizon Playwright chaos & memory-leak soak"
+        required: false
+        default: "5000"
   schedule:
     - cron: "0 6 * * *"
 
@@ -32,21 +36,17 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
       - name: Cache Cargo output
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "det-tier1-${{ matrix.label }}"
-
       - name: Compute Tier 1 canonical hashes (${{ matrix.label }})
         env:
           TIER1_HASH_OUT: tier1-hashes-${{ matrix.label }}.json
         run: |
           cargo test -p ruffle_det_vm --release --test real_swf_matrix tier1_export_arch_hashes -- --ignored --nocapture
-
       - name: Upload Tier 1 hash manifest
         uses: actions/upload-artifact@v4
         with:
@@ -54,9 +54,100 @@ jobs:
           path: tier1-hashes-${{ matrix.label }}.json
           if-no-files-found: error
 
+  build-wasm-for-nightly:
+    name: Build Deterministic WASM Bundle + Deep JS State-Machine Fuzz
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache Cargo output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "det-web-wasm"
+      - name: Install wasm-bindgen-cli 0.2.127
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.127
+      - name: Install wasm-opt
+        uses: sigoden/install-binary@v1
+        with:
+          repo: WebAssembly/binaryen
+          tag: version_133
+          name: wasm-opt
+      - name: Install web npm dependencies
+        working-directory: web
+        run: npm ci
+      - name: Build ruffle-core & ruffle-selfhosted drop-in bundle
+        working-directory: web
+        run: |
+          npm run build --workspace=ruffle-core
+          npm run build:det-vm --workspace=ruffle-core
+          npm run build --workspace=ruffle-selfhosted
+      - name: Deep JS model-based state-machine fuzz (15 seeds x 80 ops)
+        working-directory: web/packages/core
+        env:
+          DET_FUZZ_SEEDS: "15"
+          DET_FUZZ_OPS: "80"
+        run: npx mocha test/deterministic-state-machine.ts test/deterministic-codec-diff.ts
+      - name: Upload nightly selfhosted dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-selfhosted-dist
+          path: web/packages/selfhosted/dist/
+          if-no-files-found: error
+
+  wasm32-tier1-and-chaos-soak:
+    name: Tier 1 wasm32 Hash Export & 5,000-Frame Chaos Memory-Leak Soak
+    needs: [ build-wasm-for-nightly, cross-arch-tier1-hashes ]
+    runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
+      options: --ipc=host
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download nightly selfhosted dist
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-selfhosted-dist
+          path: downloaded-selfhosted-dist
+      - name: Download x86_64 hashes
+        uses: actions/download-artifact@v4
+        with:
+          name: tier1-hashes-x86_64
+          path: downloaded-hashes
+      - name: Install matching playwright-core driver
+        run: |
+          mkdir -p /tmp/pw-runner
+          npm --prefix /tmp/pw-runner install --no-save playwright-core@1.65.2
+      - name: Export wasm32 Tier 1 hashes & run long-horizon chaos soak
+        env:
+          HOME: /root
+          PLAYWRIGHT_MODULE: /tmp/pw-runner/node_modules/playwright-core
+        run: |
+          node web/packages/selfhosted/test/cross-browser-determinism.mjs \
+            --dist=downloaded-selfhosted-dist \
+            --swfs=tests/tests/swfs \
+            --browsers=chromium \
+            --compare-native-hashes=downloaded-hashes/tier1-hashes-x86_64.json \
+            --export-wasm-hashes=tier1-hashes-wasm32.json \
+            --chaos-frames=${{ github.event.inputs.chaos_frames || '5000' }}
+      - name: Upload Tier 1 wasm32 hash manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier1-hashes-wasm32
+          path: tier1-hashes-wasm32.json
+          if-no-files-found: error
+
   cross-arch-tier1-compare:
-    name: Compare x86_64 vs ARM64 Bit-Exact Parity (41 Tier 1 SWFs)
-    needs: [ cross-arch-tier1-hashes ]
+    name: Compare 3-Way x86_64 vs ARM64 vs wasm32 Bit-Exact Parity (41 Tier 1 SWFs)
+    needs: [ cross-arch-tier1-hashes, wasm32-tier1-and-chaos-soak ]
     runs-on: ubuntu-24.04
     steps:
       - name: Download x86_64 hashes
@@ -64,37 +155,55 @@ jobs:
         with:
           name: tier1-hashes-x86_64
           path: hashes
-
       - name: Download ARM64 hashes
         uses: actions/download-artifact@v4
         with:
           name: tier1-hashes-arm64
           path: hashes
-
-      - name: Verify 100% bit-exact parity across x86_64 and ARM64
+      - name: Download wasm32 hashes
+        uses: actions/download-artifact@v4
+        with:
+          name: tier1-hashes-wasm32
+          path: hashes
+      - name: Verify 100% 3-way bit-exact parity across x86_64, ARM64 & wasm32
         run: |
           python3 - <<'PY'
           import json, sys
-
           x86 = json.load(open("hashes/tier1-hashes-x86_64.json"))
           arm = json.load(open("hashes/tier1-hashes-arm64.json"))
-          assert x86["count"] == arm["count"] and x86["count"] > 0
-
+          wasm = json.load(open("hashes/tier1-hashes-wasm32.json"))
+          assert x86["count"] == arm["count"] == wasm["count"] and x86["count"] > 0
           mismatches = []
-          for a, b in zip(x86["results"], arm["results"]):
-              assert a["swf"] == b["swf"]
-              diffs = [k for k in ("logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a", "rgba_xx64") if a[k] != b[k]]
+          for a, b, c in zip(x86["results"], arm["results"], wasm["results"]):
+              assert a["swf"] == b["swf"] == c["swf"]
+              diffs = [k for k in ("logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a") if not (a[k] == b[k] == c[k])]
               if diffs:
-                  mismatches.append((a["swf"], diffs, a, b))
-
-          print(f"Compared {x86['count']} Tier 1 SWFs across x86_64 vs ARM64: {len(mismatches)} mismatches")
-          for swf, diffs, a, b in mismatches:
+                  mismatches.append((a["swf"], diffs, a, b, c))
+          print(f"Compared {x86['count']} Tier 1 SWFs across x86_64 vs ARM64 vs wasm32: {len(mismatches)} mismatches")
+          for swf, diffs, a, b, c in mismatches:
               print(f"  MISMATCH {swf}: {diffs}")
               for k in diffs:
-                  print(f"    {k}: x86_64={a[k]} vs arm64={b[k]}")
+                  print(f"    {k}: x86_64={a[k]} | arm64={b[k]} | wasm32={c[k]}")
           if mismatches:
               sys.exit(1)
           PY
+
+  deep-rust-state-machine-fuzz:
+    name: Deep Rust State-Machine Fuzzer (15 seeds x 100 ops)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo output
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "det-vm-release"
+      - name: Run deep Rust model-based state-machine fuzzer
+        env:
+          DET_RUST_FUZZ_SEEDS: "15"
+          DET_RUST_FUZZ_OPS: "100"
+        run: cargo test -p ruffle_det_vm --release --test state_machine_fuzz -- --nocapture
 
   mass-corpus-sweep:
     name: Mass 5,068-SWF Determinism Sweep (Shard ${{ matrix.shard }}/4)
@@ -105,15 +214,12 @@ jobs:
         shard: [ 0, 1, 2, 3 ]
     steps:
       - uses: actions/checkout@v7
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
       - name: Cache Cargo output
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "det-corpus-release"
-
       - name: Run corpus determinism sweep (shard ${{ matrix.shard }}/4)
         env:
           CORPUS_SHARD: "${{ matrix.shard }}/4"
@@ -124,14 +230,12 @@ jobs:
           CORPUS_REPORT_MD: "corpus-shard-${{ matrix.shard }}.md"
         run: |
           cargo test -p ruffle_det_vm --release --test corpus_sweep -- --ignored --nocapture
-
       - name: Publish shard summary
         if: always()
         run: |
           if [ -f "corpus-shard-${{ matrix.shard }}.md" ]; then
             cat "corpus-shard-${{ matrix.shard }}.md" >> "$GITHUB_STEP_SUMMARY"
           fi
-
       - name: Upload shard report
         if: always()
         uses: actions/upload-artifact@v4

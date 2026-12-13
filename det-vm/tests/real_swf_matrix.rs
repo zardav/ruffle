@@ -421,6 +421,7 @@ fn tier1_export_arch_hashes() {
         rows.push(serde_json::json!({
             "swf": case.rel_path,
             "frames": case.frames,
+            "load_siblings": case.load_siblings,
             "logical_state_hash": format_hex_u64(vm.logical_state_hash()),
             "render_digest": format_hex_u64(vm.last_render_digest()),
             "audio_digest": format_hex_u64(vm.last_audio_digest()),

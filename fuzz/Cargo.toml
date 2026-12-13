@@ -14,6 +14,7 @@ cargo-fuzz = true
 libfuzzer-sys = { version = "0.4", optional = true }
 afl = { version = "0.15", optional = true }
 swf = { path = "../swf" }
+ruffle_det_vm = { path = "../det-vm" }
 [features]
 default = ["libfuzzer"]
 libfuzzer = ["dep:libfuzzer-sys"]
@@ -30,3 +31,27 @@ name = "parse_swf_afl"
 path = "fuzz_targets_afl/parse_swf.rs"
 doc = false
 required-features = ["afl"]
+
+[[bin]]
+name = "det_replay_decode"
+path = "fuzz_targets/det_replay_decode.rs"
+doc = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "det_savestate_decode"
+path = "fuzz_targets/det_savestate_decode.rs"
+doc = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "det_page_delta_decode"
+path = "fuzz_targets/det_page_delta_decode.rs"
+doc = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "det_input_batch_decode"
+path = "fuzz_targets/det_input_batch_decode.rs"
+doc = false
+required-features = ["libfuzzer"]
