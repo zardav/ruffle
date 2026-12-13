@@ -4815,7 +4815,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
     it("Multi-peer rollback netplay, wire input batching, and Layer-2/Layer-1 mid-match drop-in sync across interactive SWFs", async function () {
         this.timeout(90_000);
-        const wasmLoader = createNodeWasmLoader();
+        const wasmLoader = makeNodeWasmLoader();
         const cases = [
             {
                 name: "avm2_textfield_input",
@@ -5149,7 +5149,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
     it("Adversarial save-state/replay corruption resilience and SOL/held-input save-load isolation", async function () {
         this.timeout(60_000);
-        const wasmLoader = createNodeWasmLoader();
+        const wasmLoader = makeNodeWasmLoader();
         const swfBytes = new Uint8Array(
             fs.readFileSync(
                 path.join(repoRoot, "tests/tests/swfs/avm2/shared_object/test.swf"),

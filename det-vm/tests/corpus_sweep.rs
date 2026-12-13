@@ -406,9 +406,9 @@ fn corpus_determinism_sweep() {
                 panicked.push((rel, msg));
             }
         }
-        if (i + 1) % 200 == 0 || i + 1 == selected.len() {
+        if (i + 1) % 25 == 0 || i + 1 == selected.len() {
             println!(
-                "  progress {}/{}: passed={passed}, boot_errors={boot_errors}, timeout_capped={timeout_capped}, diverged={}, panicked={}",
+                "  progress {}/{}: last={rel} passed={passed}, boot_errors={boot_errors}, timeout_capped={timeout_capped}, diverged={}, panicked={}",
                 i + 1,
                 selected.len(),
                 diverged.len(),
