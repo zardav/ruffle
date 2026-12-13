@@ -1687,7 +1687,9 @@ export class CanvasAudioBridge {
             this.#nextAudioTime = 0;
         }
         if (this.#audioCtx.state === "suspended") {
-            void this.#audioCtx.resume();
+            // Firefox rejects pending resume() promises if destroy() calls close() before
+            // resume settles (e.g. without an autoplay gesture), so swallow rejections cleanly.
+            void this.#audioCtx.resume().catch(() => {});
         }
     }
 
@@ -1726,8 +1728,11 @@ export class CanvasAudioBridge {
         this.#alphaMaskScratchPairs = [];
         this.#layerScratchStack = [];
         if (this.#audioCtx) {
-            void this.#audioCtx.close();
+            const ctx = this.#audioCtx;
             this.#audioCtx = null;
+            if (ctx.state !== "closed") {
+                void ctx.close().catch(() => {});
+            }
         }
     }
 }
