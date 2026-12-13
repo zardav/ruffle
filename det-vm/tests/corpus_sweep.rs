@@ -226,7 +226,8 @@ fn run_single_swf(
 
         let (_, _, rgba_a) = vm_a.render_frame_rgba();
         let (_, _, rgba_b) = vm_b.render_frame_rgba();
-        if xxhash64(&rgba_a, 0) != xxhash64(&rgba_b, 0) {
+        let rgba_a_xx = xxhash64(&rgba_a, 0);
+        if rgba_a_xx != xxhash64(&rgba_b, 0) {
             return SwfOutcome::Diverged {
                 reason: "Peer A vs B render_frame_rgba diverged".into(),
             };
@@ -271,10 +272,34 @@ fn run_single_swf(
                     if rebuilt.logical_state_hash() != vm_a.logical_state_hash() {
                         return SwfOutcome::Diverged {
                             reason: format!(
-                                "Save-state rebuild diverged at frame {frames} ({:016x} != {:016x})",
+                                "Save-state rebuild logical_state_hash diverged at frame {frames} ({:016x} != {:016x})",
                                 rebuilt.logical_state_hash(),
                                 vm_a.logical_state_hash()
                             ),
+                        };
+                    }
+                    if rebuilt.last_render_digest() != vm_a.last_render_digest() {
+                        return SwfOutcome::Diverged {
+                            reason: format!(
+                                "Save-state rebuild render_digest diverged at frame {frames} ({:016x} != {:016x})",
+                                rebuilt.last_render_digest(),
+                                vm_a.last_render_digest()
+                            ),
+                        };
+                    }
+                    if rebuilt.last_audio_digest() != vm_a.last_audio_digest() {
+                        return SwfOutcome::Diverged {
+                            reason: format!(
+                                "Save-state rebuild audio_digest diverged at frame {frames} ({:016x} != {:016x})",
+                                rebuilt.last_audio_digest(),
+                                vm_a.last_audio_digest()
+                            ),
+                        };
+                    }
+                    let (_, _, rebuilt_rgba) = rebuilt.render_frame_rgba();
+                    if xxhash64(&rebuilt_rgba, 0) != rgba_a_xx {
+                        return SwfOutcome::Diverged {
+                            reason: format!("Save-state rebuild render_frame_rgba diverged at frame {frames}"),
                         };
                     }
                 }
@@ -312,14 +337,38 @@ fn run_single_swf(
             DEFAULT_WASM_BUILD_ID.into(),
             "corpus".into(),
         ) {
-            Ok(replayed) => {
+            Ok(mut replayed) => {
                 if replayed.logical_state_hash() != vm_a.logical_state_hash() {
                     return SwfOutcome::Diverged {
                         reason: format!(
-                            "RFRP replay diverged at frame {frames} ({:016x} != {:016x})",
+                            "RFRP replay logical_state_hash diverged at frame {frames} ({:016x} != {:016x})",
                             replayed.logical_state_hash(),
                             vm_a.logical_state_hash()
                         ),
+                    };
+                }
+                if replayed.last_render_digest() != vm_a.last_render_digest() {
+                    return SwfOutcome::Diverged {
+                        reason: format!(
+                            "RFRP replay render_digest diverged at frame {frames} ({:016x} != {:016x})",
+                            replayed.last_render_digest(),
+                            vm_a.last_render_digest()
+                        ),
+                    };
+                }
+                if replayed.last_audio_digest() != vm_a.last_audio_digest() {
+                    return SwfOutcome::Diverged {
+                        reason: format!(
+                            "RFRP replay audio_digest diverged at frame {frames} ({:016x} != {:016x})",
+                            replayed.last_audio_digest(),
+                            vm_a.last_audio_digest()
+                        ),
+                    };
+                }
+                let (_, _, replayed_rgba) = replayed.render_frame_rgba();
+                if xxhash64(&replayed_rgba, 0) != rgba_a_xx {
+                    return SwfOutcome::Diverged {
+                        reason: format!("RFRP replay render_frame_rgba diverged at frame {frames}"),
                     };
                 }
             }

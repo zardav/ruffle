@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Static determinism guardrail scanner for deterministic Ruffle (`det-vm`, `core`, `web`).
+"""Static determinism guardrails for Ruffle deterministic VM & Web controller.
 
-Fails CI (exit 1) if banned non-deterministic APIs are introduced into deterministic
-runtime code without an explicit `// det-allow: <reason>` justification.
+Fails CI if banned non-deterministic APIs (HashMap/HashSet, Instant::now,
+SystemTime, chrono::Utc/Local::now, web_time::Instant/SystemTime, OS RNG,
+getrandom/fastrand/ahash, js_sys Date/Math.random, std::env, Math.random,
+crypto.getRandomValues) are introduced into deterministic production code
+without an explicit `// det-allow: <reason>` annotation.
+
+With `--diff-core <base-ref>`, additionally scans newly added production lines
+in `core/src/` (e.g. from upstream Ruffle merges or PRs) for all banned
+nondeterministic APIs plus platform-specific `target_family`/`target_os`/
+`target_arch`/`target_pointer_width`/`target_endian` cfgs.
 """
 
 from __future__ import annotations
@@ -30,8 +38,8 @@ RUST_RULES: list[tuple[str, re.Pattern[str], str]] = [
 CORE_DIFF_EXTRA_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "platform_cfg",
-        re.compile(r"(?:#\[\s*cfg|cfg!)\s*\([^)]*\btarget_(?:family|os|arch)\b"),
-        "Platform-specific cfg in core/src/ risks Native-vs-WASM divergence (audit & annotate with `// det-allow:` if safe)",
+        re.compile(r"\btarget_(?:family|os|arch|pointer_width|endian)\b"),
+        "Platform-specific target cfg in core/src/ risks Native-vs-WASM divergence (audit & annotate with `// det-allow:` if safe)",
     ),
 ]
 
@@ -43,28 +51,35 @@ TS_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("crypto.getRandomValues", re.compile(r"\bcrypto\.(?:getRandomValues|randomUUID)\s*\("), "OS crypto randomness is forbidden in deterministic core"),
 ]
 
+CFG_TEST_RE = re.compile(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
 
 class RustLexerState:
-    """Minimal stateful Rust lexer to count `{` / `}` while skipping comments and literals."""
+    """Minimal stateful Rust lexer to count `{` / `}` and strip comments accurately."""
 
     def __init__(self) -> None:
         self.block_comment_depth: int = 0
         self.in_string: bool = False
         self.raw_string_hashes: int | None = None
 
-    def brace_delta(self, line: str) -> int:
+    def analyze_line(self, line: str) -> tuple[int, str]:
+        """Returns `(brace_delta, code_without_comments)` for `line`."""
         delta = 0
+        out: list[str] = []
         i = 0
         n = len(line)
         while i < n:
             if self.block_comment_depth > 0:
                 if line.startswith("/*", i):
                     self.block_comment_depth += 1
+                    out.append("  ")
                     i += 2
                 elif line.startswith("*/", i):
                     self.block_comment_depth -= 1
+                    out.append("  ")
                     i += 2
                 else:
+                    out.append(" ")
                     i += 1
                 continue
             if self.raw_string_hashes is not None:
@@ -76,16 +91,20 @@ class RustLexerState:
                         j += 1
                     if end_hashes == self.raw_string_hashes:
                         self.raw_string_hashes = None
+                        out.append(line[i:j])
                         i = j
                         continue
+                out.append(line[i])
                 i += 1
                 continue
             if self.in_string:
-                if line[i] == "\\":
+                if line[i] == "\\" and i + 1 < n:
+                    out.append(line[i : i + 2])
                     i += 2
                     continue
                 if line[i] == '"':
                     self.in_string = False
+                out.append(line[i])
                 i += 1
                 continue
 
@@ -94,6 +113,7 @@ class RustLexerState:
                 break
             if line.startswith("/*", i):
                 self.block_comment_depth += 1
+                out.append("  ")
                 i += 2
                 continue
             # Raw string literal: r"...", r#"..."#, br#"..."#
@@ -107,10 +127,12 @@ class RustLexerState:
                         # Ensure `r` is not part of an identifier
                         if i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_"):
                             self.raw_string_hashes = j - start
+                            out.append(line[i : j + 1])
                             i = j + 1
                             continue
             if line[i] == '"':
                 self.in_string = True
+                out.append('"')
                 i += 1
                 continue
             # Char literal (distinguished from lifetime `'a`)
@@ -118,50 +140,80 @@ class RustLexerState:
                 if line[i + 1] == "\\":
                     end_q = line.find("'", i + 3)
                     if end_q != -1 and end_q - i <= 12:
+                        out.append(line[i : end_q + 1])
                         i = end_q + 1
                         continue
                 elif i + 2 < n and line[i + 2] == "'":
+                    out.append(line[i : i + 3])
                     i += 3
                     continue
-            if line[i] == "{":
+            ch = line[i]
+            if ch == "{":
                 delta += 1
-            elif line[i] == "}":
+            elif ch == "}":
                 delta -= 1
+            out.append(ch)
             i += 1
-        return delta
+        return delta, "".join(out)
 
 
 def strip_rust_test_module(lines: list[str]) -> list[tuple[int, str]]:
-    """Return (1-based line_no, text) excluding `#[cfg(test)] mod ... { ... }` blocks."""
+    """Return `(1-based line_no, code_without_comments)` excluding `#[cfg(test)]` items
+    (`mod ... { ... }`, standalone `fn ... { ... }`, `impl`/`struct`/`enum`, `use ...;`).
+    """
     out: list[tuple[int, str]] = []
     lexer = RustLexerState()
-    in_test_mod = False
+    in_test_block = False
     pending_cfg_test = False
     brace_depth = 0
+
     for idx, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        delta = lexer.brace_delta(line)
-        if not in_test_mod:
-            if stripped.startswith("#[cfg(test)]"):
-                pending_cfg_test = True
-                continue
-            if pending_cfg_test:
-                if "mod " in stripped and delta > 0:
-                    in_test_mod = True
-                    brace_depth = delta
-                    pending_cfg_test = False
-                    if brace_depth <= 0:
-                        in_test_mod = False
-                    continue
-                elif stripped.startswith("#[") or stripped == "":
-                    continue
-                else:
-                    pending_cfg_test = False
-            out.append((idx, line))
-        else:
+        delta, code = lexer.analyze_line(line)
+        stripped = code.strip()
+
+        if in_test_block:
             brace_depth += delta
             if brace_depth <= 0:
-                in_test_mod = False
+                in_test_block = False
+            continue
+
+        if not pending_cfg_test:
+            m = CFG_TEST_RE.match(stripped)
+            if m:
+                rest = stripped[m.end() :].strip()
+                if not rest:
+                    pending_cfg_test = True
+                    continue
+                # Same-line `#[cfg(test)] fn foo() { ... }` or `#[cfg(test)] use ...;`
+                if delta > 0:
+                    in_test_block = True
+                    brace_depth = delta
+                elif "{" in rest and delta == 0:
+                    # Single-line braced test item opened and closed on the same line
+                    pass
+                elif ";" in rest:
+                    # Single-line statement item (`use`, `mod foo;`, `const`)
+                    pass
+                else:
+                    pending_cfg_test = True
+                continue
+            out.append((idx, code))
+            continue
+
+        # pending_cfg_test == True: waiting for the item attached to #[cfg(test)] to finish
+        if not stripped or stripped.startswith("#["):
+            continue
+        if delta > 0:
+            in_test_block = True
+            brace_depth = delta
+            pending_cfg_test = False
+        elif "{" in stripped and delta == 0:
+            # Single-line braced item (e.g. `fn helper() { ... }`)
+            pending_cfg_test = False
+        elif ";" in stripped:
+            # Statement item (e.g. `mod tests;`, `use ...;`, `const ...;`)
+            pending_cfg_test = False
+        # Otherwise: multi-line signature before `{` or `;` — stay in pending_cfg_test
     return out
 
 
@@ -184,10 +236,20 @@ def has_allow(lines: list[str], lineno: int) -> bool:
 
 def scan_text(rel_label: str, text: str, rules: list[tuple[str, re.Pattern[str], str]], rust: bool) -> list[str]:
     all_lines = text.splitlines()
-    entries = strip_rust_test_module(all_lines) if rust else list(enumerate(all_lines, start=1))
     violations: list[str] = []
+    if rust:
+        entries = strip_rust_test_module(all_lines)
+        for lineno, code in entries:
+            if not code.strip():
+                continue
+            raw = all_lines[lineno - 1]
+            for name, pat, msg in rules:
+                if pat.search(code) and not has_allow(all_lines, lineno):
+                    violations.append(f"{rel_label}:{lineno}: [{name}] {msg}\n    {raw.strip()}")
+        return violations
+
     in_block_comment = False
-    for lineno, raw in entries:
+    for lineno, raw in enumerate(all_lines, start=1):
         line = raw
         if in_block_comment:
             end = line.find("*/")
@@ -226,28 +288,29 @@ def scan_core_diff_text(
     violations: list[str] = []
     current_file: str | None = None
     cur_line = 0
-    prod_lines_cache: dict[str, set[int] | None] = {}
+    prod_code_cache: dict[str, dict[int, str] | None] = {}
     all_lines_cache: dict[str, list[str] | None] = {}
+    fallback_lexers: dict[str, RustLexerState] = {}
 
-    def load_file_info(rel_path: str) -> tuple[set[int] | None, list[str] | None]:
-        if rel_path in prod_lines_cache:
-            return prod_lines_cache[rel_path], all_lines_cache[rel_path]
+    def load_file_info(rel_path: str) -> tuple[dict[int, str] | None, list[str] | None]:
+        if rel_path in prod_code_cache:
+            return prod_code_cache[rel_path], all_lines_cache[rel_path]
         text: str | None = None
         if file_texts is not None and rel_path in file_texts:
             text = file_texts[rel_path]
-        else:
+        elif file_texts is None:
             full = ROOT / rel_path
             if full.is_file():
                 text = full.read_text(encoding="utf-8", errors="replace")
         if text is None:
-            prod_lines_cache[rel_path] = None
+            prod_code_cache[rel_path] = None
             all_lines_cache[rel_path] = None
             return None, None
         lines = text.splitlines()
-        prod_set = {ln for ln, _ in strip_rust_test_module(lines)}
-        prod_lines_cache[rel_path] = prod_set
+        prod_map = {ln: code for ln, code in strip_rust_test_module(lines)}
+        prod_code_cache[rel_path] = prod_map
         all_lines_cache[rel_path] = lines
-        return prod_set, lines
+        return prod_map, lines
 
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
     for raw in diff_text.splitlines():
@@ -255,6 +318,7 @@ def scan_core_diff_text(
             rel = raw[6:].strip()
             if rel.startswith("core/src/") and rel.endswith(".rs") and "/tests/" not in rel and not rel.endswith("_test.rs"):
                 current_file = rel
+                fallback_lexers[rel] = RustLexerState()
             else:
                 current_file = None
             continue
@@ -268,10 +332,13 @@ def scan_core_diff_text(
             added = raw[1:]
             lineno = cur_line
             cur_line += 1
-            prod_set, all_lines = load_file_info(current_file)
-            if prod_set is not None and lineno not in prod_set:
-                continue
-            code = strip_comment(added)
+            prod_map, all_lines = load_file_info(current_file)
+            if prod_map is not None:
+                if lineno not in prod_map:
+                    continue
+                code = prod_map[lineno]
+            else:
+                _, code = fallback_lexers[current_file].analyze_line(added)
             if not code.strip():
                 continue
             allowed = "det-allow:" in added or (
@@ -319,6 +386,20 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+fn standalone_test_helper(
+    _x: u32,
+) {
+    let _t = Instant::now();
+    let _m: HashMap<u32, u32> = Default::default();
+}
+
+#[cfg(test)]
+use std::collections::HashMap;
+
+/*
+ * Block comment mentioning HashMap, Instant::now(), and chrono::Utc::now()
+ */
 pub fn prod_bad() {
     let _t1 = chrono::Utc::now();
     let _t2 = web_time::Instant::now();
@@ -331,17 +412,59 @@ pub fn prod_bad() {
     hits = scan_text("sample.rs", sample, RUST_RULES, rust=True)
     assert len(hits) == 7, f"Expected 7 violations in self-test, got {len(hits)}: {hits}"
 
+    sample_file = """/*
+ * Leading block comment:
+ * HashMap::new()
+ * Instant::now()
+ * target_arch = "wasm32"
+ */
+#[cfg(test)]
+fn test_only_helper() {
+    let _t = Instant::now();
+}
+#[cfg(all(
+    target_family = "wasm",
+    feature = "foo"
+))]
+pub fn wasm_only() {}
+#[cfg(target_pointer_width = "32")]
+pub fn ptr32() {}
+pub fn ok_prod() {
+    let _t = Instant::now();
+    let _allowed = Instant::now(); // det-allow: non-deterministic host path only
+}
+"""
     sample_diff = """+++ b/core/src/avm2/globals/example.rs
-@@ -1,0 +1,5 @@
-+let _ok_removed_check = 1;
-+let _t = Instant::now();
-+let _p = if cfg!(target_family = "wasm") { "PlugIn" } else { "StandAlone" };
-+let _allowed = Instant::now(); // det-allow: non-deterministic host path only
+@@ -1,0 +1,21 @@
++/*
++ * Leading block comment:
++ * HashMap::new()
++ * Instant::now()
++ * target_arch = "wasm32"
++ */
++#[cfg(test)]
++fn test_only_helper() {
++    let _t = Instant::now();
++}
++#[cfg(all(
++    target_family = "wasm",
++    feature = "foo"
++))]
++pub fn wasm_only() {}
++#[cfg(target_pointer_width = "32")]
++pub fn ptr32() {}
++pub fn ok_prod() {
++    let _t = Instant::now();
++    let _allowed = Instant::now(); // det-allow: non-deterministic host path only
++}
 -let _old = HashMap::new();
 """
-    diff_hits = scan_core_diff_text(sample_diff, file_texts={})
-    assert len(diff_hits) == 2, f"Expected 2 diff-core violations, got {len(diff_hits)}: {diff_hits}"
-    print("Guardrail self-test passed (7/7 full-scan + 2/2 core-diff detections, 0 false positives).")
+    diff_hits = scan_core_diff_text(
+        sample_diff,
+        file_texts={"core/src/avm2/globals/example.rs": sample_file},
+    )
+    assert len(diff_hits) == 3, f"Expected 3 diff-core violations (multiline target_family, target_pointer_width, Instant::now), got {len(diff_hits)}: {diff_hits}"
+    print("Guardrail self-test passed (7/7 full-scan + 3/3 core-diff detections, 0 false positives).")
 
 
 def main() -> int:

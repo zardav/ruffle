@@ -1791,9 +1791,23 @@ try {
                 const nat = refManifest.results[i];
                 const wasm = wasmResults[i];
                 assert.strictEqual(nat.swf, wasm.swf);
-                const compareKeys = ["logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a"];
-                if ("trace_count" in nat && "trace_fnv1a" in nat) {
-                    compareKeys.push("trace_count", "trace_fnv1a");
+                const compareKeys = [
+                    "logical_state_hash",
+                    "render_digest",
+                    "audio_digest",
+                    "rgba_fnv1a",
+                    "trace_count",
+                    "trace_fnv1a",
+                ];
+                for (const k of compareKeys) {
+                    assert.ok(k in nat, `${nat.swf}: native manifest missing required key "${k}"`);
+                    assert.ok(k in wasm, `${wasm.swf}: wasm result missing required key "${k}"`);
+                }
+                if (nat.expect_nonzero_traces) {
+                    assert.ok(
+                        nat.trace_count > 0 && wasm.trace_count > 0,
+                        `${nat.swf}: expected non-zero traces (native=${nat.trace_count}, wasm=${wasm.trace_count})`,
+                    );
                 }
                 const diffs = compareKeys.filter((k) => nat[k] !== wasm[k]);
                 if (diffs.length > 0) {
@@ -1984,14 +1998,37 @@ try {
                     const truth = (f) => [...p1Evs(f), ...p2Evs(f)];
                     const mount = document.getElementById("mount");
                     mount.innerHTML = "";
-                    const p = window.RufflePlayer.newest().createPlayer();
-                    mount.appendChild(p);
-                    p.configureDeterminism({
+                    const detCfg = {
                         seed: 0x0e7b12345n,
                         startEpochMs: 1_715_000_000_000,
                         fixedFps: 60,
                         timezoneOffsetSecs: -18_000,
-                    });
+                    };
+
+                    // Reference oracle: steps authoritative timeline cleanly with zero mispredictions & zero rollbacks
+                    const pRef = window.RufflePlayer.newest().createPlayer();
+                    mount.appendChild(pRef);
+                    pRef.configureDeterminism(detCfg);
+                    await pRef.load(swfUrl);
+                    for (let f = 0; f < totalFrames; f++) {
+                        pRef.stepFrame(truth(f), { render: f + 1 === totalFrames, playAudio: false });
+                    }
+                    const { rgba: refRgba } = await pRef.renderFrameRgba();
+                    const refDigests = pRef.getLastFrameDigests();
+                    const refSols = (await pRef.exportSols()).map(([k, v]) => [k, Array.from(v)]);
+                    const refOut = {
+                        frame: pRef.getFrameIndex(),
+                        logical: pRef.getLogicalStateHash(),
+                        renderDigest: refDigests?.renderDigest ?? "",
+                        audioDigest: refDigests?.audioDigest ?? "",
+                        rgbaFnv: fnv(refRgba),
+                        sols: refSols,
+                    };
+                    pRef.remove();
+
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    mount.appendChild(p);
+                    p.configureDeterminism(detCfg);
                     await p.load(swfUrl);
                     p.enableRollbackBuffer(64, 4);
 
@@ -2042,6 +2079,7 @@ try {
                         rgbaFnv: fnv(rgba),
                         sols,
                         midSaveB64,
+                        ref: refOut,
                     };
                     p.remove();
                     return out;
@@ -2126,12 +2164,20 @@ try {
             );
         });
 
-        assert.strictEqual(peer2.frame, peer1.frame);
-        assert.strictEqual(peer2.logical, peer1.logical, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay logical hash diverged`);
-        assert.strictEqual(peer2.renderDigest, peer1.renderDigest, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay renderDigest diverged`);
-        assert.strictEqual(peer2.audioDigest, peer1.audioDigest, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay audioDigest diverged`);
-        assert.strictEqual(peer2.rgbaFnv, peer1.rgbaFnv, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay RGBA diverged`);
-        assert.deepStrictEqual(peer2.sols, peer1.sols);
+        // First verify Peer 1 (with live rollbacks) matches the zero-rollback reference oracle bit-for-bit
+        assert.strictEqual(peer1.frame, peer1.ref.frame);
+        assert.strictEqual(peer1.logical, peer1.ref.logical, `${BROWSERS[0]} rollback peer diverged from zero-rollback reference oracle`);
+        assert.strictEqual(peer1.renderDigest, peer1.ref.renderDigest, `${BROWSERS[0]} rollback peer renderDigest diverged from reference oracle`);
+        assert.strictEqual(peer1.audioDigest, peer1.ref.audioDigest, `${BROWSERS[0]} rollback peer audioDigest diverged from reference oracle`);
+        assert.strictEqual(peer1.rgbaFnv, peer1.ref.rgbaFnv, `${BROWSERS[0]} rollback peer RGBA diverged from reference oracle`);
+        assert.deepStrictEqual(peer1.sols, peer1.ref.sols);
+
+        assert.strictEqual(peer2.frame, peer1.ref.frame);
+        assert.strictEqual(peer2.logical, peer1.ref.logical, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay logical hash diverged`);
+        assert.strictEqual(peer2.renderDigest, peer1.ref.renderDigest, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay renderDigest diverged`);
+        assert.strictEqual(peer2.audioDigest, peer1.ref.audioDigest, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay audioDigest diverged`);
+        assert.strictEqual(peer2.rgbaFnv, peer1.ref.rgbaFnv, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay RGBA diverged`);
+        assert.deepStrictEqual(peer2.sols, peer1.ref.sols);
 
         // Peer 3 (BROWSERS[2] if available, else BROWSERS[1]): drop-in mid-match using Peer 1's save blob + rollback!
         const dropEngine = BROWSERS[2] ?? BROWSERS[1];
@@ -2221,7 +2267,7 @@ try {
         assert.strictEqual(peer3.rgbaFnv, peer1.rgbaFnv, `${dropEngine} drop-in peer RGBA diverged`);
         assert.deepStrictEqual(peer3.sols, peer1.sols);
         console.log(
-            `  [PASS] Cross-browser rollback netplay (${BROWSERS[0]} <-> ${BROWSERS[1]}) + mid-match fast-delta drop-in (${dropEngine}): 100% bit-exact (logical=${peer1.logical}, rgba=${peer1.rgbaFnv})`,
+            `  [PASS] Cross-browser rollback netplay (${BROWSERS[0]} ref/rb <-> ${BROWSERS[1]} rb) + mid-match fast-delta drop-in (${dropEngine}): 100% bit-exact (logical=${peer1.logical}, rgba=${peer1.rgbaFnv})`,
         );
     }
 

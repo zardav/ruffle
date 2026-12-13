@@ -18,13 +18,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-      - name: Static determinism guardrails (full + PR core/src diff gate)
+          fetch-depth: 0
+      - name: Static determinism guardrails (full + PR/push core/src diff gate)
         run: |
           python3 tools/check_determinism_guardrails.py --self-test
           python3 tools/check_determinism_guardrails.py
+          DIFF_BASE=""
           if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ]; then
-            python3 tools/check_determinism_guardrails.py --diff-core "${{ github.event.pull_request.base.sha }}"
+            DIFF_BASE="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            DIFF_BASE="${{ github.event.before }}"
+          fi
+          if [ -n "$DIFF_BASE" ]; then
+            if ! git cat-file -e "${DIFF_BASE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=2 origin "$DIFF_BASE" || true
+            fi
+            if git cat-file -e "${DIFF_BASE}^{commit}" 2>/dev/null; then
+              python3 tools/check_determinism_guardrails.py --diff-core "$DIFF_BASE"
+            else
+              echo "Skipping --diff-core: base commit $DIFF_BASE is no longer reachable (e.g. force-push GC)"
+            fi
           fi
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

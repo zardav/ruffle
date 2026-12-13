@@ -17,74 +17,75 @@ struct SwfCase {
     frames: u32,
     expect_nonzero_audio: bool,
     load_siblings: bool,
+    expect_nonzero_traces: bool,
 }
 
 const TIER1_SWFS: &[SwfCase] = &[
     // AVM1 & AVM2 Core + Time / Date / RNG / Dictionary / Large Vector
-    SwfCase { rel_path: "from_gnash/actionscript.all/Date-v8/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_gnash/misc-ming.all/getTimer_test/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm1/array_sort_random/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/array_sort_random/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/dictionary_foreach/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_avmplus/as3/Vector/initializer_large_vector/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "from_gnash/actionscript.all/Date-v8/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/getTimer_test/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm1/array_sort_random/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/array_sort_random/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/dictionary_foreach/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_avmplus/as3/Vector/initializer_large_vector/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // SharedObject (.sol)
-    SwfCase { rel_path: "avm2/shared_object/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_shumway/flash_net_SharedObject/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/shared_object/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_shumway/flash_net_SharedObject/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // EditText & Keyboard / TextControl
-    SwfCase { rel_path: "avm2/textfield_input_events/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/edittext_mouse_selection/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_gnash/actionscript.all/TextField-v8/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_shumway/acid/acid-textfield/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/textfield_input_events/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/edittext_mouse_selection/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/actionscript.all/TextField-v8/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_shumway/acid/acid-textfield/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // Mouse, Buttons & Keyboard
-    SwfCase { rel_path: "from_gnash/misc-ming.all/ButtonEventsTest/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_gnash/misc-ming.all/key_event_test/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_shumway/bitmapbuttons/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/ButtonEventsTest/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/key_event_test/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_shumway/bitmapbuttons/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // Audio (Stream, Multi-Sound, Mixing)
-    SwfCase { rel_path: "audio/stream_incomplete_loop/test.swf", frames: 30, expect_nonzero_audio: true, load_siblings: false },
-    SwfCase { rel_path: "avm2/sound_load_multiple/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: true },
-    SwfCase { rel_path: "from_gnash/actionscript.all/Sound-v8/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true },
+    SwfCase { rel_path: "audio/stream_incomplete_loop/test.swf", frames: 30, expect_nonzero_audio: true, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/sound_load_multiple/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/actionscript.all/Sound-v8/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
     // BitmapData, SoftCanvas & Filters
-    SwfCase { rel_path: "avm2/bitmapdata_copychannel/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/bitmapdata_accuracy/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/bitmapdata_pixeldissolve/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm1/bitmap_data_thorough/pixelDissolve/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_gnash/misc-ming.all/BitmapDataDraw/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "visual/cache_as_bitmap/cab_mask_alpha/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "visual/cache_as_bitmap/cab_mask_filters/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/bitmapdata_copychannel/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/bitmapdata_accuracy/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/bitmapdata_pixeldissolve/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm1/bitmap_data_thorough/pixelDissolve/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/BitmapDataDraw/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "visual/cache_as_bitmap/cab_mask_alpha/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "visual/cache_as_bitmap/cab_mask_filters/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // Blends, Masks, Gradients & Heavy Vector
-    SwfCase { rel_path: "from_shumway/acid/acid-blend/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_shumway/acid/acid-blend-2/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_shumway/acid/acid-color/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_gnash/misc-ming.all/masks_test/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "visual/simple_shapes/heavy_tesselation/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_gnash/misc-ming.all/matrix_test/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "from_shumway/acid/acid-blend/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_shumway/acid/acid-blend-2/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_shumway/acid/acid-color/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/masks_test/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "visual/simple_shapes/heavy_tesselation/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/matrix_test/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // Multi-SWF / Virtual Assets / Mixed AVM
-    SwfCase { rel_path: "from_gnash/misc-ming.all/loading/loadMovieTest/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true },
-    SwfCase { rel_path: "avm2/large_preload_from_bytes/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "mixed_avm/avm2_loads_avm1_events/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true },
-    SwfCase { rel_path: "mixed_avm/avm2_loads_avm1/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/loading/loadMovieTest/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/large_preload_from_bytes/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "mixed_avm/avm2_loads_avm1_events/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
+    SwfCase { rel_path: "mixed_avm/avm2_loads_avm1/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
     // XML / NetStream / PixelBender / Stage3D Fallback
-    SwfCase { rel_path: "from_gnash/actionscript.all/XML-v8/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: true },
-    SwfCase { rel_path: "from_gnash/misc-ming.all/NetStream-SquareTest/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: true },
-    SwfCase { rel_path: "avm2/pixelbender_effect_glassDisplace/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/away3d_advanced_shallow_water_demo/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "stage3d/draw_to_bitmap_data_unconfigured/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "from_gnash/actionscript.all/XML-v8/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
+    SwfCase { rel_path: "from_gnash/misc-ming.all/NetStream-SquareTest/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/pixelbender_effect_glassDisplace/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/away3d_advanced_shallow_water_demo/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "stage3d/draw_to_bitmap_data_unconfigured/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // Platform-Fingerprint & Core Nondeterminism-Prone APIs
     // (Capabilities, Crypto RNG, Font enumeration, describeType, AVM2 Date/Timers, SOLs, Clipboard)
-    SwfCase { rel_path: "avm1/capabilities_resolution/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/capabilities_resolution/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "from_gnash/actionscript.all/System-v8/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: true },
-    SwfCase { rel_path: "avm2/generate_random_bytes/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/font_enumeratefonts_order/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: true },
-    SwfCase { rel_path: "avm2/describe_type_basic/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/describe_type_json/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/timer_tie_order/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/get_timer/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/date/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm1/shared_object_serialize_typed_objects/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
-    SwfCase { rel_path: "avm2/system_setclipboard_null/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm1/capabilities_resolution/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/capabilities_resolution/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "from_gnash/actionscript.all/System-v8/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/generate_random_bytes/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/font_enumeratefonts_order/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/describe_type_basic/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/describe_type_json/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/timer_tie_order/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/get_timer/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/date/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm1/shared_object_serialize_typed_objects/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
+    SwfCase { rel_path: "avm2/system_setclipboard_null/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: true },
     // Heavy Stress Acid Test (3.3 MB)
-    SwfCase { rel_path: "from_shumway/acid/acid-large/test.swf", frames: 10, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "from_shumway/acid/acid-large/test.swf", frames: 10, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
 ];
 
 fn swf_root() -> PathBuf {
@@ -283,12 +284,21 @@ fn tier1_real_swf_matrix_determinism_headless_save_and_replay() {
             "[{}] Peer A vs B SOLs diverged",
             case.rel_path
         );
+        let traces_a = vm_a.drain_traces();
+        let traces_b = vm_b.drain_traces();
         assert_eq!(
-            vm_a.drain_traces(),
-            vm_b.drain_traces(),
+            traces_a,
+            traces_b,
             "[{}] Peer A vs B traces diverged",
             case.rel_path
         );
+        if case.expect_nonzero_traces {
+            assert!(
+                !traces_a.is_empty(),
+                "[{}] expected non-zero ActionScript traces for fingerprint/probe oracle",
+                case.rel_path
+            );
+        }
 
         if case.expect_nonzero_audio {
             assert_ne!(
@@ -432,6 +442,13 @@ fn tier1_export_arch_hashes() {
             vm.step_frame(&evs, f + 1 == case.frames);
         }
         let traces = vm.drain_traces();
+        if case.expect_nonzero_traces {
+            assert!(
+                !traces.is_empty(),
+                "[{}] expected non-zero ActionScript traces in arch hash export",
+                case.rel_path
+            );
+        }
         let trace_joined = traces.join("\n");
         let trace_fnv = fnv1a_32(trace_joined.as_bytes());
         let (_, _, rgba) = vm.render_frame_rgba();
@@ -440,6 +457,7 @@ fn tier1_export_arch_hashes() {
             "swf": case.rel_path,
             "frames": case.frames,
             "load_siblings": case.load_siblings,
+            "expect_nonzero_traces": case.expect_nonzero_traces,
             "logical_state_hash": format_hex_u64(vm.logical_state_hash()),
             "render_digest": format_hex_u64(vm.last_render_digest()),
             "audio_digest": format_hex_u64(vm.last_audio_digest()),
