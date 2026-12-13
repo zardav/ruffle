@@ -1626,7 +1626,7 @@ fn full_config_parity_invariant_across_replay_and_save_state() {
         &swf_bytes,
         "https://game.example.test/v3/arena.swf",
         cfg,
-        init_sols.clone(),
+        init_sols,
         assets.clone(),
         params.clone(),
         "build-x".into(),
