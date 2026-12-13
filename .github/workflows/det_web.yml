@@ -17,10 +17,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Static determinism guardrails
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+      - name: Static determinism guardrails (full + PR core/src diff gate)
         run: |
           python3 tools/check_determinism_guardrails.py --self-test
           python3 tools/check_determinism_guardrails.py
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            python3 tools/check_determinism_guardrails.py --diff-core "${{ github.event.pull_request.base.sha }}"
+          fi
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -58,6 +63,12 @@ jobs:
           shared-key: "det-vm-release"
       - name: Run ruffle_det_vm unit, integration, matrix, state-machine fuzz & visual oracle tests (release)
         run: cargo test -p ruffle_det_vm --release -- --nocapture
+      - name: Run stratified PR corpus determinism gate (~300 diverse SWFs: peer, trace, RGBA, save & replay parity)
+        env:
+          CORPUS_SHARD: "0/16"
+          CORPUS_FRAMES: "15"
+        run: |
+          cargo test -p ruffle_det_vm --release --test corpus_sweep -- --ignored --nocapture
       - name: Export Tier 1 x86_64 canonical hashes for Native-vs-WASM parity
         env:
           TIER1_HASH_OUT: ${{ github.workspace }}/tier1-hashes-x86_64.json

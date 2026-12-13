@@ -1735,12 +1735,20 @@ try {
                         ...(Object.keys(virtualAssets).length > 0 ? { virtualAssets } : {}),
                     });
                     await p.load({ data: b64ToU8(item.swfB64) });
+                    const traces = [];
+                    p.traceObserver = (msg) => {
+                        if (traces.length < 4096) {
+                            traces.push(msg);
+                        }
+                    };
                     for (let f = 0; f < item.frames; f++) {
                         p.stepFrame(scriptedInputs(f), {
                             render: f + 1 === item.frames,
                             playAudio: false,
                         });
                     }
+                    p.traceObserver = null;
+                    const traceBytes = new TextEncoder().encode(traces.join("\n"));
                     const digests = p.getLastFrameDigests();
                     const { rgba } = await p.renderFrameRgba();
                     rows.push({
@@ -1750,6 +1758,8 @@ try {
                         render_digest: digests ? digests.renderDigest : "0000000000000000",
                         audio_digest: digests ? digests.audioDigest : "0000000000000000",
                         rgba_fnv1a: fnv(rgba),
+                        trace_count: traces.length,
+                        trace_fnv1a: fnv(traceBytes),
                     });
                     p.remove();
                 }
@@ -1781,9 +1791,11 @@ try {
                 const nat = refManifest.results[i];
                 const wasm = wasmResults[i];
                 assert.strictEqual(nat.swf, wasm.swf);
-                const diffs = ["logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a"].filter(
-                    (k) => nat[k] !== wasm[k],
-                );
+                const compareKeys = ["logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a"];
+                if ("trace_count" in nat && "trace_fnv1a" in nat) {
+                    compareKeys.push("trace_count", "trace_fnv1a");
+                }
+                const diffs = compareKeys.filter((k) => nat[k] !== wasm[k]);
                 if (diffs.length > 0) {
                     mismatches.push({ swf: nat.swf, diffs, nat, wasm });
                 }
@@ -1929,6 +1941,287 @@ try {
         );
         console.log(
             `  [${chaosEngine}] Chaos soak ${CHAOS_FRAMES}f OK (saves=${chaosReport.saveOps}, rollbacks=${chaosReport.rollbackOps}, replay=${chaosReport.replayBytes}B, wasm=${(chaosReport.finalWasmBytes / 1048576).toFixed(1)}MB, +${(memGrowthBytes / 1024).toFixed(0)}KB post-warmup)`,
+        );
+    }
+
+    // 8. Cross-Browser Live Rollback Netplay & Mid-Match Drop-In Transfer (Chromium <-> Firefox <-> WebKit)
+    if (BROWSERS.length >= 2) {
+        console.log(
+            `\n=== Section 8: Cross-Browser Live Rollback Netplay & Drop-In Transfer (${BROWSERS.join(" <-> ")}) ===`,
+        );
+        const netSwfUrl = "/swfs/avm2/textfield_input_events/test.swf";
+        const netTotalFrames = 32;
+        const netMidFrame = 16;
+
+        // Peer 1 (BROWSERS[0], e.g. Chromium): runs with 3-frame late P2 corrections + exports mid-match save
+        const peer1 = await runInBrowser(BROWSERS[0], "/", async (page) => {
+            return await page.evaluate(
+                async ({ swfUrl, totalFrames, midFrame }) => {
+                    const fnv = (u8) => {
+                        let h = 2166136261 >>> 0;
+                        for (let i = 0; i < u8.length; i++) {
+                            h ^= u8[i];
+                            h = Math.imul(h, 16777619) >>> 0;
+                        }
+                        return h.toString(16).padStart(8, "0");
+                    };
+                    const p1Evs = (f) => {
+                        if (f === 2) return [{ kind: "focus_gained" }, { kind: "mouse_down", x: 90.5, y: 60.25, button: 0 }];
+                        if (f === 4) return [{ kind: "mouse_up", x: 90.5, y: 60.25, button: 0 }];
+                        if (f === 8) return [{ kind: "key_down", code: "KeyX", key: "x", location: 0 }, { kind: "text_input", codepoint: 120 }];
+                        if (f === 11) return [{ kind: "key_up", code: "KeyX", key: "x", location: 0 }];
+                        if (f === 20) return [{ kind: "key_down", code: "KeyY", key: "y", location: 0 }, { kind: "text_input", codepoint: 121 }];
+                        if (f === 23) return [{ kind: "key_up", code: "KeyY", key: "y", location: 0 }];
+                        return [];
+                    };
+                    const p2Evs = (f) => {
+                        if (f === 5) return [{ kind: "text_input", codepoint: 49 }];
+                        if (f === 10) return [{ kind: "text_input", codepoint: 50 }];
+                        if (f === 18) return [{ kind: "text_input", codepoint: 51 }];
+                        if (f === 22) return [{ kind: "text_control", code: 20 }];
+                        return [];
+                    };
+                    const truth = (f) => [...p1Evs(f), ...p2Evs(f)];
+                    const mount = document.getElementById("mount");
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    mount.appendChild(p);
+                    p.configureDeterminism({
+                        seed: 0x0e7b12345n,
+                        startEpochMs: 1_715_000_000_000,
+                        fixedFps: 60,
+                        timezoneOffsetSecs: -18_000,
+                    });
+                    await p.load(swfUrl);
+                    p.enableRollbackBuffer(64, 4);
+
+                    let midSaveB64 = null;
+                    for (let f = 0; f < totalFrames; f++) {
+                        p.stepFrame(p1Evs(f), { render: f + 1 === totalFrames, playAudio: false });
+                        const late = f - 3;
+                        if (late >= 0 && p2Evs(late).length > 0) {
+                            await p.rollbackAndResimulate(late, { [late]: truth(late) }, { renderFinal: f + 1 === totalFrames });
+                        }
+                        if (f + 1 === midFrame) {
+                            const settle = {};
+                            let earliest = midFrame;
+                            for (let k = Math.max(0, midFrame - 3); k < midFrame; k++) {
+                                if (p2Evs(k).length > 0) {
+                                    settle[k] = truth(k);
+                                    earliest = Math.min(earliest, k);
+                                }
+                            }
+                            if (Object.keys(settle).length > 0) {
+                                await p.rollbackAndResimulate(earliest, settle, { renderFinal: false });
+                            }
+                            const blob = await p.saveStateDelta({ includeRecipe: true, preserveLiveState: true });
+                            let bin = "";
+                            for (let i = 0; i < blob.length; i++) bin += String.fromCharCode(blob[i]);
+                            midSaveB64 = btoa(bin);
+                        }
+                    }
+                    const tail = {};
+                    let earliest = totalFrames;
+                    for (let k = Math.max(0, totalFrames - 3); k < totalFrames; k++) {
+                        if (p2Evs(k).length > 0) {
+                            tail[k] = truth(k);
+                            earliest = Math.min(earliest, k);
+                        }
+                    }
+                    if (Object.keys(tail).length > 0) {
+                        await p.rollbackAndResimulate(earliest, tail, { renderFinal: true });
+                    }
+                    const { rgba } = await p.renderFrameRgba();
+                    const digests = p.getLastFrameDigests();
+                    const sols = (await p.exportSols()).map(([k, v]) => [k, Array.from(v)]);
+                    const out = {
+                        frame: p.getFrameIndex(),
+                        logical: p.getLogicalStateHash(),
+                        renderDigest: digests?.renderDigest ?? "",
+                        audioDigest: digests?.audioDigest ?? "",
+                        rgbaFnv: fnv(rgba),
+                        sols,
+                        midSaveB64,
+                    };
+                    p.remove();
+                    return out;
+                },
+                { swfUrl: netSwfUrl, totalFrames: netTotalFrames, midFrame: netMidFrame },
+            );
+        });
+
+        // Peer 2 (BROWSERS[1], e.g. Firefox): independent rollback schedule (predicts P1=empty, burst corrections)
+        const peer2 = await runInBrowser(BROWSERS[1], "/", async (page) => {
+            return await page.evaluate(
+                async ({ swfUrl, totalFrames }) => {
+                    const fnv = (u8) => {
+                        let h = 2166136261 >>> 0;
+                        for (let i = 0; i < u8.length; i++) {
+                            h ^= u8[i];
+                            h = Math.imul(h, 16777619) >>> 0;
+                        }
+                        return h.toString(16).padStart(8, "0");
+                    };
+                    const p1Evs = (f) => {
+                        if (f === 2) return [{ kind: "focus_gained" }, { kind: "mouse_down", x: 90.5, y: 60.25, button: 0 }];
+                        if (f === 4) return [{ kind: "mouse_up", x: 90.5, y: 60.25, button: 0 }];
+                        if (f === 8) return [{ kind: "key_down", code: "KeyX", key: "x", location: 0 }, { kind: "text_input", codepoint: 120 }];
+                        if (f === 11) return [{ kind: "key_up", code: "KeyX", key: "x", location: 0 }];
+                        if (f === 20) return [{ kind: "key_down", code: "KeyY", key: "y", location: 0 }, { kind: "text_input", codepoint: 121 }];
+                        if (f === 23) return [{ kind: "key_up", code: "KeyY", key: "y", location: 0 }];
+                        return [];
+                    };
+                    const p2Evs = (f) => {
+                        if (f === 5) return [{ kind: "text_input", codepoint: 49 }];
+                        if (f === 10) return [{ kind: "text_input", codepoint: 50 }];
+                        if (f === 18) return [{ kind: "text_input", codepoint: 51 }];
+                        if (f === 22) return [{ kind: "text_control", code: 20 }];
+                        return [];
+                    };
+                    const truth = (f) => [...p1Evs(f), ...p2Evs(f)];
+                    const mount = document.getElementById("mount");
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    mount.appendChild(p);
+                    p.configureDeterminism({
+                        seed: 0x0e7b12345n,
+                        startEpochMs: 1_715_000_000_000,
+                        fixedFps: 60,
+                        timezoneOffsetSecs: -18_000,
+                    });
+                    await p.load(swfUrl);
+                    p.enableRollbackBuffer(64, 4);
+
+                    for (let f = 0; f < totalFrames; f++) {
+                        p.stepFrame(p2Evs(f), { render: f + 1 === totalFrames, playAudio: false });
+                        if ((f + 1) % 6 === 0 || f + 1 === totalFrames) {
+                            const corr = {};
+                            let earliest = totalFrames;
+                            for (let k = Math.max(0, f - 5); k <= f; k++) {
+                                if (p1Evs(k).length > 0) {
+                                    corr[k] = truth(k);
+                                    earliest = Math.min(earliest, k);
+                                }
+                            }
+                            if (Object.keys(corr).length > 0) {
+                                await p.rollbackAndResimulate(earliest, corr, { renderFinal: f + 1 === totalFrames });
+                            }
+                        }
+                    }
+                    const { rgba } = await p.renderFrameRgba();
+                    const digests = p.getLastFrameDigests();
+                    const sols = (await p.exportSols()).map(([k, v]) => [k, Array.from(v)]);
+                    const out = {
+                        frame: p.getFrameIndex(),
+                        logical: p.getLogicalStateHash(),
+                        renderDigest: digests?.renderDigest ?? "",
+                        audioDigest: digests?.audioDigest ?? "",
+                        rgbaFnv: fnv(rgba),
+                        sols,
+                    };
+                    p.remove();
+                    return out;
+                },
+                { swfUrl: netSwfUrl, totalFrames: netTotalFrames },
+            );
+        });
+
+        assert.strictEqual(peer2.frame, peer1.frame);
+        assert.strictEqual(peer2.logical, peer1.logical, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay logical hash diverged`);
+        assert.strictEqual(peer2.renderDigest, peer1.renderDigest, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay renderDigest diverged`);
+        assert.strictEqual(peer2.audioDigest, peer1.audioDigest, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay audioDigest diverged`);
+        assert.strictEqual(peer2.rgbaFnv, peer1.rgbaFnv, `${BROWSERS[0]} vs ${BROWSERS[1]} rollback netplay RGBA diverged`);
+        assert.deepStrictEqual(peer2.sols, peer1.sols);
+
+        // Peer 3 (BROWSERS[2] if available, else BROWSERS[1]): drop-in mid-match using Peer 1's save blob + rollback!
+        const dropEngine = BROWSERS[2] ?? BROWSERS[1];
+        const peer3 = await runInBrowser(dropEngine, "/", async (page) => {
+            return await page.evaluate(
+                async ({ swfUrl, totalFrames, midFrame, midSaveB64 }) => {
+                    const b64ToU8 = (b64) => {
+                        const bin = atob(b64);
+                        const out = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+                        return out;
+                    };
+                    const fnv = (u8) => {
+                        let h = 2166136261 >>> 0;
+                        for (let i = 0; i < u8.length; i++) {
+                            h ^= u8[i];
+                            h = Math.imul(h, 16777619) >>> 0;
+                        }
+                        return h.toString(16).padStart(8, "0");
+                    };
+                    const p1Evs = (f) => {
+                        if (f === 20) return [{ kind: "key_down", code: "KeyY", key: "y", location: 0 }, { kind: "text_input", codepoint: 121 }];
+                        if (f === 23) return [{ kind: "key_up", code: "KeyY", key: "y", location: 0 }];
+                        return [];
+                    };
+                    const p2Evs = (f) => {
+                        if (f === 18) return [{ kind: "text_input", codepoint: 51 }];
+                        if (f === 22) return [{ kind: "text_control", code: 20 }];
+                        return [];
+                    };
+                    const truth = (f) => [...p1Evs(f), ...p2Evs(f)];
+                    const mount = document.getElementById("mount");
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    mount.appendChild(p);
+                    p.configureDeterminism({
+                        seed: 0x0e7b12345n,
+                        startEpochMs: 1_715_000_000_000,
+                        fixedFps: 60,
+                        timezoneOffsetSecs: -18_000,
+                    });
+                    await p.load(swfUrl);
+                    p.enableRollbackBuffer(64, 4);
+                    const loadRes = await p.loadStateDelta(b64ToU8(midSaveB64));
+                    for (let f = midFrame; f < totalFrames; f++) {
+                        const isLast = f + 1 === totalFrames;
+                        // Mispredict frame 18 & 22, then roll back at frame 25
+                        const evs = f === 18 || f === 22 ? [] : truth(f);
+                        p.stepFrame(evs, { render: isLast, playAudio: false });
+                        if (f === 25) {
+                            await p.rollbackAndResimulate(
+                                18,
+                                { 18: truth(18), 22: truth(22) },
+                                { renderFinal: isLast },
+                            );
+                        }
+                    }
+                    const { rgba } = await p.renderFrameRgba();
+                    const digests = p.getLastFrameDigests();
+                    const sols = (await p.exportSols()).map(([k, v]) => [k, Array.from(v)]);
+                    const out = {
+                        loadMode: loadRes.mode,
+                        frame: p.getFrameIndex(),
+                        logical: p.getLogicalStateHash(),
+                        renderDigest: digests?.renderDigest ?? "",
+                        audioDigest: digests?.audioDigest ?? "",
+                        rgbaFnv: fnv(rgba),
+                        sols,
+                    };
+                    p.remove();
+                    return out;
+                },
+                {
+                    swfUrl: netSwfUrl,
+                    totalFrames: netTotalFrames,
+                    midFrame: netMidFrame,
+                    midSaveB64: peer1.midSaveB64,
+                },
+            );
+        });
+
+        assert.strictEqual(peer3.loadMode, "fast-delta");
+        assert.strictEqual(peer3.frame, peer1.frame);
+        assert.strictEqual(peer3.logical, peer1.logical, `${dropEngine} drop-in peer logical hash diverged from ${BROWSERS[0]}`);
+        assert.strictEqual(peer3.renderDigest, peer1.renderDigest, `${dropEngine} drop-in peer renderDigest diverged`);
+        assert.strictEqual(peer3.audioDigest, peer1.audioDigest, `${dropEngine} drop-in peer audioDigest diverged`);
+        assert.strictEqual(peer3.rgbaFnv, peer1.rgbaFnv, `${dropEngine} drop-in peer RGBA diverged`);
+        assert.deepStrictEqual(peer3.sols, peer1.sols);
+        console.log(
+            `  [PASS] Cross-browser rollback netplay (${BROWSERS[0]} <-> ${BROWSERS[1]}) + mid-match fast-delta drop-in (${dropEngine}): 100% bit-exact (logical=${peer1.logical}, rgba=${peer1.rgbaFnv})`,
         );
     }
 

@@ -69,6 +69,20 @@ const TIER1_SWFS: &[SwfCase] = &[
     SwfCase { rel_path: "avm2/pixelbender_effect_glassDisplace/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
     SwfCase { rel_path: "avm2/away3d_advanced_shallow_water_demo/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
     SwfCase { rel_path: "stage3d/draw_to_bitmap_data_unconfigured/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
+    // Platform-Fingerprint & Core Nondeterminism-Prone APIs
+    // (Capabilities, Crypto RNG, Font enumeration, describeType, AVM2 Date/Timers, SOLs, Clipboard)
+    SwfCase { rel_path: "avm1/capabilities_resolution/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/capabilities_resolution/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "from_gnash/actionscript.all/System-v8/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: true },
+    SwfCase { rel_path: "avm2/generate_random_bytes/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/font_enumeratefonts_order/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: true },
+    SwfCase { rel_path: "avm2/describe_type_basic/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/describe_type_json/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/timer_tie_order/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/get_timer/test.swf", frames: 20, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/date/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm1/shared_object_serialize_typed_objects/test.swf", frames: 16, expect_nonzero_audio: false, load_siblings: false },
+    SwfCase { rel_path: "avm2/system_setclipboard_null/test.swf", frames: 12, expect_nonzero_audio: false, load_siblings: false },
     // Heavy Stress Acid Test (3.3 MB)
     SwfCase { rel_path: "from_shumway/acid/acid-large/test.swf", frames: 10, expect_nonzero_audio: false, load_siblings: false },
 ];
@@ -412,10 +426,14 @@ fn tier1_export_arch_hashes() {
             "arch-check".into(),
         )
         .expect("boot vm");
+        vm.set_capture_traces(true);
         for f in 0..case.frames {
             let evs = scripted_inputs(f);
             vm.step_frame(&evs, f + 1 == case.frames);
         }
+        let traces = vm.drain_traces();
+        let trace_joined = traces.join("\n");
+        let trace_fnv = fnv1a_32(trace_joined.as_bytes());
         let (_, _, rgba) = vm.render_frame_rgba();
         let rgba_xx = xxhash64(&rgba, 0);
         rows.push(serde_json::json!({
@@ -427,6 +445,8 @@ fn tier1_export_arch_hashes() {
             "audio_digest": format_hex_u64(vm.last_audio_digest()),
             "rgba_fnv1a": format!("{:08x}", fnv1a_32(&rgba)),
             "rgba_xx64": format_hex_u64(rgba_xx),
+            "trace_count": traces.len(),
+            "trace_fnv1a": format!("{trace_fnv:08x}"),
         }));
     }
 

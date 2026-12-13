@@ -4812,4 +4812,465 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             ctrlDst.destroy();
         }
     });
+
+    it("Multi-peer rollback netplay, wire input batching, and Layer-2/Layer-1 mid-match drop-in sync across interactive SWFs", async function () {
+        this.timeout(90_000);
+        const wasmLoader = createNodeWasmLoader();
+        const cases = [
+            {
+                name: "avm2_textfield_input",
+                rel: "tests/tests/swfs/avm2/textfield_input_events/test.swf",
+                frames: 36,
+                midFrame: 18,
+            },
+            {
+                name: "avm1_mouse_events",
+                rel: "tests/tests/swfs/avm1/mouse_events/test.swf",
+                frames: 36,
+                midFrame: 18,
+            },
+            {
+                name: "avm2_shared_object",
+                rel: "tests/tests/swfs/avm2/shared_object/test.swf",
+                frames: 32,
+                midFrame: 16,
+            },
+        ];
+
+        // Ground-truth per-frame combined inputs for P1 (local) + P2 (remote)
+        const p1Inputs = (f: number): ReplayInputEvent[] => {
+            switch (f) {
+                case 2:
+                    return [
+                        { kind: "focus_gained" },
+                        { kind: "mouse_move", x: 110.25, y: 75.5 },
+                        { kind: "mouse_down", x: 110.25, y: 75.5, button: 0 },
+                    ];
+                case 4:
+                    return [{ kind: "mouse_up", x: 110.25, y: 75.5, button: 0 }];
+                case 8:
+                    return [
+                        { kind: "key_down", code: "KeyA", key: "a", location: 0 },
+                        { kind: "text_input", codepoint: 97 },
+                    ];
+                case 12:
+                    return [{ kind: "key_up", code: "KeyA", key: "a", location: 0 }];
+                case 22:
+                    return [
+                        { kind: "mouse_move", x: 195.5, y: 120.75 },
+                        { kind: "mouse_wheel", delta_lines: -2.0 },
+                    ];
+                case 26:
+                    return [
+                        { kind: "key_down", code: "KeyB", key: "b", location: 0 },
+                        { kind: "text_input", codepoint: 98 },
+                    ];
+                case 29:
+                    return [{ kind: "key_up", code: "KeyB", key: "b", location: 0 }];
+                default:
+                    return [];
+            }
+        };
+        const p2Inputs = (f: number): ReplayInputEvent[] => {
+            switch (f) {
+                case 6:
+                    return [
+                        { kind: "mouse_move", x: 150.0, y: 95.0 },
+                        { kind: "mouse_down", x: 150.0, y: 95.0, button: 0 },
+                    ];
+                case 9:
+                    return [{ kind: "mouse_up", x: 150.0, y: 95.0, button: 0 }];
+                case 14:
+                    return [
+                        { kind: "key_down", code: "ArrowRight", key: "ArrowRight", location: 0 },
+                        { kind: "text_input", codepoint: 122 },
+                    ];
+                case 16:
+                    return [
+                        { kind: "key_up", code: "ArrowRight", key: "ArrowRight", location: 0 },
+                        { kind: "text_control", code: 20 },
+                    ];
+                case 23:
+                    return [
+                        { kind: "key_down", code: "KeyC", key: "c", location: 0 },
+                        { kind: "text_input", codepoint: 99 },
+                    ];
+                case 27:
+                    return [{ kind: "key_up", code: "KeyC", key: "c", location: 0 }];
+                default:
+                    return [];
+            }
+        };
+
+        for (const tc of cases) {
+            const swfBytes = new Uint8Array(
+                fs.readFileSync(path.join(repoRoot, tc.rel)),
+            );
+            const baseCfg = {
+                seed: 0x0e7c0de1234n,
+                startEpochMs: 1_715_000_000_000,
+                fixedFps: 60,
+                timezoneOffsetSecs: -18_000,
+                maxTimeoutChecks: 2_000,
+                wasmLoader,
+            };
+
+            const peerRef = new DeterministicController();
+            const peerA = new DeterministicController();
+            const peerB = new DeterministicController();
+            const peerDropL2 = new DeterministicController();
+            const peerDropL1 = new DeterministicController();
+            try {
+                for (const c of [peerRef, peerA, peerB, peerDropL2, peerDropL1]) {
+                    c.configureDeterminism(baseCfg);
+                    await c.loadSwf(swfBytes);
+                }
+                peerA.enableRollbackBuffer(64, 4);
+                peerB.enableRollbackBuffer(64, 4);
+                peerDropL2.enableRollbackBuffer(64, 4);
+
+                let midSaveBlob: Uint8Array | null = null;
+                const truthByFrame = new Map<number, ReplayInputEvent[]>();
+                for (let f = 0; f < tc.frames; f++) {
+                    const combined = [...p1Inputs(f), ...p2Inputs(f)];
+                    // Wire-format sanity check: identical combined batch encodes identically
+                    assert.deepStrictEqual(
+                        encodeInputBatch(combined),
+                        encodeInputBatch(JSON.parse(JSON.stringify(combined))),
+                    );
+                    truthByFrame.set(f, combined);
+                }
+
+                // 1. Reference peer plays linearly with zero rollbacks
+                for (let f = 0; f < tc.frames; f++) {
+                    peerRef.stepFrame(truthByFrame.get(f) ?? [], {
+                        render: f + 1 === tc.frames,
+                        playAudio: false,
+                    });
+                }
+
+                // 2. Peer A (predicts P2=empty, receives P2 inputs 4 frames late -> overlapping rollbacks)
+                for (let f = 0; f < tc.frames; f++) {
+                    // Mispredict P2 as empty (or bogus mouse move on frame 23!)
+                    const pred =
+                        f === 23
+                            ? [
+                                  ...p1Inputs(f),
+                                  { kind: "mouse_move" as const, x: 5.0, y: 5.0 },
+                              ]
+                            : p1Inputs(f);
+                    peerA.stepFrame(pred, {
+                        render: f + 1 === tc.frames,
+                        playAudio: false,
+                    });
+
+                    // Deliver delayed remote P2 packets 4 frames late
+                    const arriveFrame = f - 4;
+                    if (arriveFrame >= 0 && (p2Inputs(arriveFrame).length > 0 || arriveFrame === 23)) {
+                        const corr = new Map<number, ReplayInputEvent[]>();
+                        corr.set(arriveFrame, truthByFrame.get(arriveFrame) ?? []);
+                        await peerA.rollbackAndResimulate(arriveFrame, corr, {
+                            renderFinal: f + 1 === tc.frames,
+                        });
+                    }
+
+                    // At midFrame + 4, flush any remaining late packets <= midFrame so midFrame is settled,
+                    // then export an observation-pure drop-in save for Peers C & D!
+                    if (f + 1 === tc.midFrame) {
+                        // First settle all frames 0..midFrame-1 on Peer A so midSaveBlob has ground truth
+                        const settle = new Map<number, ReplayInputEvent[]>();
+                        let earliest = tc.midFrame;
+                        for (let k = Math.max(0, tc.midFrame - 4); k < tc.midFrame; k++) {
+                            if (p2Inputs(k).length > 0) {
+                                settle.set(k, truthByFrame.get(k) ?? []);
+                                earliest = Math.min(earliest, k);
+                            }
+                        }
+                        if (settle.size > 0) {
+                            await peerA.rollbackAndResimulate(earliest, settle, {
+                                renderFinal: false,
+                            });
+                        }
+                        midSaveBlob = await peerA.saveStateDelta({
+                            includeRecipe: true,
+                            preserveLiveState: true,
+                        });
+                    }
+                }
+                // Flush any late remote packets from the last 4 frames on Peer A
+                {
+                    const tail = new Map<number, ReplayInputEvent[]>();
+                    let earliest = tc.frames;
+                    for (let k = Math.max(0, tc.frames - 4); k < tc.frames; k++) {
+                        if (p2Inputs(k).length > 0 || k === 23) {
+                            tail.set(k, truthByFrame.get(k) ?? []);
+                            earliest = Math.min(earliest, k);
+                        }
+                    }
+                    if (tail.size > 0) {
+                        await peerA.rollbackAndResimulate(earliest, tail, {
+                            renderFinal: true,
+                        });
+                    }
+                }
+
+                // 3. Peer B (different latency: predicts P1=empty, receives P1 inputs 5 frames late in bursts)
+                for (let f = 0; f < tc.frames; f++) {
+                    peerB.stepFrame(p2Inputs(f), {
+                        render: f + 1 === tc.frames,
+                        playAudio: false,
+                    });
+                    if ((f + 1) % 7 === 0 || f + 1 === tc.frames) {
+                        const batch = new Map<number, ReplayInputEvent[]>();
+                        let earliest = tc.frames;
+                        const startK = Math.max(0, f - 6);
+                        for (let k = startK; k <= f; k++) {
+                            if (p1Inputs(k).length > 0) {
+                                batch.set(k, truthByFrame.get(k) ?? []);
+                                earliest = Math.min(earliest, k);
+                            }
+                        }
+                        if (batch.size > 0) {
+                            await peerB.rollbackAndResimulate(earliest, batch, {
+                                renderFinal: f + 1 === tc.frames,
+                            });
+                        }
+                    }
+                }
+
+                // 4. Drop-in Peer C joins mid-match via Layer-2 fast-delta AND rolls back once later!
+                assert.ok(midSaveBlob !== null, `${tc.name}: expected midSaveBlob`);
+                const l2Res = await peerDropL2.loadStateDelta(midSaveBlob);
+                assert.strictEqual(l2Res.mode, "fast-delta", `${tc.name}: expected fast-delta drop-in`);
+                assert.strictEqual(peerDropL2.getFrameIndex(), tc.midFrame);
+
+                // 5. Drop-in Peer D joins mid-match via forced Layer-1 recipe-replay (different wasm_build_id)
+                const parsedMid = parseSaveStateEnvelope(midSaveBlob);
+                const l1Blob = encodeSaveStateEnvelope({
+                    frameIndex: parsedMid.header.frame_index,
+                    seed: parsedMid.header.seed,
+                    startEpochMs: parsedMid.header.start_epoch_ms,
+                    fixedFps: parsedMid.header.fixed_fps,
+                    timezoneOffsetSecs: parsedMid.header.timezone_offset_secs,
+                    maxTimeoutChecks: parsedMid.header.max_timeout_checks ?? undefined,
+                    swfSha256Hex: parsedMid.header.swf_sha256_hex,
+                    swfUrl: parsedMid.header.swf_url,
+                    wasmBuildId: "forced-cross-version-build",
+                    ruffleCommit: parsedMid.header.ruffle_commit,
+                    rawMemLen: parsedMid.header.raw_mem_len,
+                    rawMemSha256Hex: parsedMid.header.raw_mem_sha256_hex,
+                    pageDeltaGzip: null,
+                    recipeReplayBytes: parsedMid.recipeReplayBytes,
+                    sols: parsedMid.sols,
+                });
+                const l1Res = await peerDropL1.loadStateDelta(l1Blob);
+                assert.strictEqual(l1Res.mode, "recipe-replay", `${tc.name}: expected recipe-replay drop-in`);
+                assert.strictEqual(peerDropL1.getFrameIndex(), tc.midFrame);
+
+                // Advance Drop-In Peers C & D from midFrame..frames (with Peer C doing a rollback at frame 23!)
+                for (let f = tc.midFrame; f < tc.frames; f++) {
+                    const isLast = f + 1 === tc.frames;
+                    peerDropL1.stepFrame(truthByFrame.get(f) ?? [], {
+                        render: isLast,
+                        playAudio: false,
+                    });
+                    if (f === 23) {
+                        // Intentionally mispredict on Peer C, then roll back at frame 27
+                        peerDropL2.stepFrame(p1Inputs(f), { render: false, playAudio: false });
+                    } else {
+                        peerDropL2.stepFrame(truthByFrame.get(f) ?? [], {
+                            render: isLast,
+                            playAudio: false,
+                        });
+                    }
+                    if (f === 27 && tc.midFrame <= 23) {
+                        const corr = new Map<number, ReplayInputEvent[]>();
+                        corr.set(23, truthByFrame.get(23) ?? []);
+                        await peerDropL2.rollbackAndResimulate(23, corr, {
+                            renderFinal: isLast,
+                        });
+                    }
+                }
+
+                // HARD ORACLE ASSERTIONS: ALL 5 PEERS MUST MATCH BIT-FOR-BIT!
+                const refLogical = peerRef.getLogicalStateHash();
+                const refDigests = peerRef.getLastFrameDigests();
+                const refRgba = (await peerRef.renderFrameRgba()).rgba;
+                const refSols = await peerRef.exportSols();
+
+                for (const [label, peer] of [
+                    ["peerA (4f rollback)", peerA],
+                    ["peerB (burst rollback)", peerB],
+                    ["peerDropL2 (fast-delta + rollback)", peerDropL2],
+                    ["peerDropL1 (recipe-replay)", peerDropL1],
+                ] as const) {
+                    assert.strictEqual(
+                        peer.getFrameIndex(),
+                        tc.frames,
+                        `${tc.name} ${label}: frame index mismatch`,
+                    );
+                    assert.strictEqual(
+                        peer.getLogicalStateHash(),
+                        refLogical,
+                        `${tc.name} ${label}: logicalStateHash diverged from reference`,
+                    );
+                    const d = peer.getLastFrameDigests();
+                    assert.strictEqual(
+                        d?.renderDigest,
+                        refDigests?.renderDigest,
+                        `${tc.name} ${label}: renderDigest diverged`,
+                    );
+                    assert.strictEqual(
+                        d?.audioDigest,
+                        refDigests?.audioDigest,
+                        `${tc.name} ${label}: audioDigest diverged`,
+                    );
+                    const rgba = (await peer.renderFrameRgba()).rgba;
+                    assert.deepStrictEqual(
+                        rgba,
+                        refRgba,
+                        `${tc.name} ${label}: renderFrameRgba pixels diverged`,
+                    );
+                    assert.deepStrictEqual(
+                        await peer.exportSols(),
+                        refSols,
+                        `${tc.name} ${label}: SOLs diverged`,
+                    );
+                }
+            } finally {
+                peerRef.destroy();
+                peerA.destroy();
+                peerB.destroy();
+                peerDropL2.destroy();
+                peerDropL1.destroy();
+            }
+        }
+    });
+
+    it("Adversarial save-state/replay corruption resilience and SOL/held-input save-load isolation", async function () {
+        this.timeout(60_000);
+        const wasmLoader = createNodeWasmLoader();
+        const swfBytes = new Uint8Array(
+            fs.readFileSync(
+                path.join(repoRoot, "tests/tests/swfs/avm2/shared_object/test.swf"),
+            ),
+        );
+        const cfg = {
+            seed: 0x5a7e57a7en,
+            startEpochMs: 1_716_000_000_000,
+            fixedFps: 60,
+            wasmLoader,
+        };
+
+        const live = new DeterministicController();
+        const control = new DeterministicController();
+        try {
+            live.configureDeterminism(cfg);
+            control.configureDeterminism(cfg);
+            await live.loadSwf(swfBytes);
+            await control.loadSwf(swfBytes);
+
+            // Step to frame 10 with a held key + SOL write at frame 6
+            for (let f = 0; f < 10; f++) {
+                const evs: ReplayInputEvent[] =
+                    f === 6
+                        ? [
+                              { kind: "focus_gained" },
+                              { kind: "key_down", code: "KeyW", key: "w", location: 0 },
+                          ]
+                        : [];
+                live.stepFrame(evs, { render: f === 9, playAudio: false });
+                control.stepFrame(evs, { render: f === 9, playAudio: false });
+            }
+            const saveFrame10 = await live.saveStateDelta({
+                includeRecipe: true,
+                preserveLiveState: true,
+            });
+            const replayFrame10 = await live.exportReplay();
+            const solsAtFrame10 = await live.exportSols();
+            const preCorruptHash = live.getStateHash();
+            const preCorruptLogical = live.getLogicalStateHash();
+            assert.strictEqual(preCorruptLogical, control.getLogicalStateHash());
+
+            // 1. Feed 8 distinct corrupted/truncated save & replay blobs into `live` —
+            //    every single one MUST reject cleanly and NEVER perturb the live VM!
+            const flipByte = (buf: Uint8Array, idx: number): Uint8Array => {
+                const c = new Uint8Array(buf);
+                c[Math.min(idx, c.length - 1)] ^= 0xff;
+                return c;
+            };
+            const badSaves: Uint8Array[] = [
+                new Uint8Array(0),
+                new Uint8Array([0x52, 0x46, 0x53]), // truncated magic
+                flipByte(saveFrame10, 0), // bad magic
+                flipByte(saveFrame10, 5), // bad version/header
+                saveFrame10.slice(0, Math.floor(saveFrame10.length / 2)), // truncated body
+                flipByte(saveFrame10, saveFrame10.length - 5), // corrupted tail/payload
+                new Uint8Array(64).fill(0xaa), // garbage
+            ];
+            for (const bad of badSaves) {
+                await assert.rejects(async () => {
+                    await live.loadStateDelta(bad);
+                });
+            }
+            const badReplays: Uint8Array[] = [
+                new Uint8Array(0),
+                flipByte(replayFrame10, 0),
+                replayFrame10.slice(0, Math.floor(replayFrame10.length / 2)),
+                flipByte(replayFrame10, replayFrame10.length - 3),
+                new Uint8Array(32).fill(0x55),
+            ];
+            for (const bad of badReplays) {
+                await assert.rejects(async () => {
+                    await live.loadReplay(bad);
+                });
+            }
+            assert.strictEqual(live.getFrameIndex(), 10);
+            assert.strictEqual(live.getStateHash(), preCorruptHash);
+            assert.strictEqual(live.getLogicalStateHash(), preCorruptLogical);
+
+            // Continue stepping 5 frames (releasing KeyW on frame 12) and assert ZERO contamination vs control!
+            for (let f = 10; f < 15; f++) {
+                const evs: ReplayInputEvent[] =
+                    f === 12
+                        ? [{ kind: "key_up", code: "KeyW", key: "w", location: 0 }]
+                        : [];
+                live.stepFrame(evs, { render: f === 14, playAudio: false });
+                control.stepFrame(evs, { render: f === 14, playAudio: false });
+            }
+            assert.strictEqual(live.getLogicalStateHash(), control.getLogicalStateHash());
+            assert.strictEqual(live.getStateHash(), control.getStateHash());
+
+            // 2. SOL rollback isolation: mutate SOL at frame 15, then reload frame-10 save —
+            //    frame-15 SOL mutation MUST vanish completely and restored VM must match control!
+            await live.importSols([["ephemeral_future_slot", new Uint8Array([0, 0xbf, 9, 9, 9])]]);
+            const mutatedSols = await live.exportSols();
+            assert.ok(
+                mutatedSols.some(([k]) => k === "ephemeral_future_slot"),
+                "expected temporary future SOL to be present before reload",
+            );
+            const reloadRes = await live.loadStateDelta(saveFrame10);
+            assert.strictEqual(reloadRes.mode, "fast-delta");
+            assert.strictEqual(live.getFrameIndex(), 10);
+            assert.deepStrictEqual(await live.exportSols(), solsAtFrame10);
+
+            // Re-step frames 10..15 after reload and verify bit-exact match with control!
+            for (let f = 10; f < 15; f++) {
+                const evs: ReplayInputEvent[] =
+                    f === 12
+                        ? [{ kind: "key_up", code: "KeyW", key: "w", location: 0 }]
+                        : [];
+                live.stepFrame(evs, { render: f === 14, playAudio: false });
+            }
+            assert.strictEqual(live.getLogicalStateHash(), control.getLogicalStateHash());
+            assert.deepStrictEqual(
+                (await live.renderFrameRgba()).rgba,
+                (await control.renderFrameRgba()).rgba,
+            );
+            assert.deepStrictEqual(await live.exportSols(), await control.exportSols());
+        } finally {
+            live.destroy();
+            control.destroy();
+        }
+    });
 });

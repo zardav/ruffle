@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -24,6 +25,14 @@ RUST_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("getrandom_fastrand_ahash", re.compile(r"\b(?:getrandom|fastrand|ahash)::"), "Do not use OS-seeded RNG or randomized hashing (getrandom/fastrand/ahash)"),
     ("js_sys_clock_rng", re.compile(r"\bjs_sys::(?:Date|Math::random)\b"), "Do not read JS wall-clock or Math.random inside deterministic Rust"),
     ("std::env", re.compile(r"\bstd::env::(?:var|vars|var_os)\b"), "Host environment variables must not leak into deterministic VM"),
+]
+
+CORE_DIFF_EXTRA_RULES: list[tuple[str, re.Pattern[str], str]] = [
+    (
+        "platform_cfg",
+        re.compile(r"(?:#\[\s*cfg|cfg!)\s*\([^)]*\btarget_(?:family|os|arch)\b"),
+        "Platform-specific cfg in core/src/ risks Native-vs-WASM divergence (audit & annotate with `// det-allow:` if safe)",
+    ),
 ]
 
 TS_RULES: list[tuple[str, re.Pattern[str], str]] = [
@@ -208,6 +217,96 @@ def scan_file(path: pathlib.Path, rules: list[tuple[str, re.Pattern[str], str]],
     return scan_text(str(path.relative_to(ROOT)), text, rules, rust=rust)
 
 
+def scan_core_diff_text(
+    diff_text: str,
+    file_texts: dict[str, str] | None = None,
+) -> list[str]:
+    """Scans newly added production lines in `core/src/` from a unified-0 git diff."""
+    rules = RUST_RULES + CORE_DIFF_EXTRA_RULES
+    violations: list[str] = []
+    current_file: str | None = None
+    cur_line = 0
+    prod_lines_cache: dict[str, set[int] | None] = {}
+    all_lines_cache: dict[str, list[str] | None] = {}
+
+    def load_file_info(rel_path: str) -> tuple[set[int] | None, list[str] | None]:
+        if rel_path in prod_lines_cache:
+            return prod_lines_cache[rel_path], all_lines_cache[rel_path]
+        text: str | None = None
+        if file_texts is not None and rel_path in file_texts:
+            text = file_texts[rel_path]
+        else:
+            full = ROOT / rel_path
+            if full.is_file():
+                text = full.read_text(encoding="utf-8", errors="replace")
+        if text is None:
+            prod_lines_cache[rel_path] = None
+            all_lines_cache[rel_path] = None
+            return None, None
+        lines = text.splitlines()
+        prod_set = {ln for ln, _ in strip_rust_test_module(lines)}
+        prod_lines_cache[rel_path] = prod_set
+        all_lines_cache[rel_path] = lines
+        return prod_set, lines
+
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+    for raw in diff_text.splitlines():
+        if raw.startswith("+++ b/"):
+            rel = raw[6:].strip()
+            if rel.startswith("core/src/") and rel.endswith(".rs") and "/tests/" not in rel and not rel.endswith("_test.rs"):
+                current_file = rel
+            else:
+                current_file = None
+            continue
+        if current_file is None:
+            continue
+        m = hunk_re.match(raw)
+        if m:
+            cur_line = int(m.group(1))
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            added = raw[1:]
+            lineno = cur_line
+            cur_line += 1
+            prod_set, all_lines = load_file_info(current_file)
+            if prod_set is not None and lineno not in prod_set:
+                continue
+            code = strip_comment(added)
+            if not code.strip():
+                continue
+            allowed = "det-allow:" in added or (
+                all_lines is not None and has_allow(all_lines, lineno)
+            )
+            if allowed:
+                continue
+            for name, pat, msg in rules:
+                if pat.search(code):
+                    violations.append(
+                        f"{current_file}:{lineno}: [{name}] {msg}\n    {added.strip()}"
+                    )
+        elif raw.startswith(" "):
+            cur_line += 1
+    return violations
+
+
+def run_diff_core(base_ref: str) -> int:
+    cmd = ["git", "-C", str(ROOT), "diff", "--unified=0", f"{base_ref}...HEAD", "--", "core/src/"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        # Fallback to two-dot diff when shallow clones lack a merge-base
+        cmd2 = ["git", "-C", str(ROOT), "diff", "--unified=0", base_ref, "HEAD", "--", "core/src/"]
+        proc = subprocess.run(cmd2, capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"git diff failed for base ref {base_ref!r}: {proc.stderr}", file=sys.stderr)
+            return 2
+    violations = scan_core_diff_text(proc.stdout)
+    print(f"Upstream core/src/ diff guardrail ({base_ref}..HEAD): {len(violations)} violation(s).")
+    if violations:
+        print("\n".join(violations), file=sys.stderr)
+        return 1
+    return 0
+
+
 def run_self_test() -> None:
     sample = """
 #[cfg(test)]
@@ -230,15 +329,31 @@ pub fn prod_bad() {
 }
 """
     hits = scan_text("sample.rs", sample, RUST_RULES, rust=True)
-    # All 6 violations in prod_bad must be caught; none inside #[cfg(test)] mod tests
     assert len(hits) == 7, f"Expected 7 violations in self-test, got {len(hits)}: {hits}"
-    print("Guardrail self-test passed (7/7 detections, 0 false positives in #[cfg(test)]).")
+
+    sample_diff = """+++ b/core/src/avm2/globals/example.rs
+@@ -1,0 +1,5 @@
++let _ok_removed_check = 1;
++let _t = Instant::now();
++let _p = if cfg!(target_family = "wasm") { "PlugIn" } else { "StandAlone" };
++let _allowed = Instant::now(); // det-allow: non-deterministic host path only
+-let _old = HashMap::new();
+"""
+    diff_hits = scan_core_diff_text(sample_diff, file_texts={})
+    assert len(diff_hits) == 2, f"Expected 2 diff-core violations, got {len(diff_hits)}: {diff_hits}"
+    print("Guardrail self-test passed (7/7 full-scan + 2/2 core-diff detections, 0 false positives).")
 
 
 def main() -> int:
     if "--self-test" in sys.argv:
         run_self_test()
         return 0
+    if "--diff-core" in sys.argv:
+        idx = sys.argv.index("--diff-core")
+        if idx + 1 >= len(sys.argv):
+            print("Usage: check_determinism_guardrails.py --diff-core <base-ref>", file=sys.stderr)
+            return 2
+        return run_diff_core(sys.argv[idx + 1])
 
     violations: list[str] = []
 

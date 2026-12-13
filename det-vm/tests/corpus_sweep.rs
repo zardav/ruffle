@@ -153,6 +153,8 @@ fn run_single_swf(
             Ok(vm) => vm,
             Err(_) => return SwfOutcome::BootError,
         };
+        vm_a.set_capture_traces(true);
+        vm_b.set_capture_traces(true);
 
         let mid = (frames / 2).max(1);
         let mut mid_save = None;
@@ -203,6 +205,17 @@ fn run_single_swf(
         if vm_a.last_audio_digest() != vm_b.last_audio_digest() {
             return SwfOutcome::Diverged {
                 reason: "Peer A vs B audio_digest diverged".into(),
+            };
+        }
+        let traces_a = vm_a.drain_traces();
+        let traces_b = vm_b.drain_traces();
+        if traces_a != traces_b {
+            return SwfOutcome::Diverged {
+                reason: format!(
+                    "Peer A vs B traces diverged ({} vs {} lines)",
+                    traces_a.len(),
+                    traces_b.len()
+                ),
             };
         }
 

@@ -176,7 +176,7 @@ jobs:
           mismatches = []
           for a, b, c in zip(x86["results"], arm["results"], wasm["results"]):
               assert a["swf"] == b["swf"] == c["swf"]
-              diffs = [k for k in ("logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a") if not (a[k] == b[k] == c[k])]
+              diffs = [k for k in ("logical_state_hash", "render_digest", "audio_digest", "rgba_fnv1a", "trace_count", "trace_fnv1a") if not (a.get(k) == b.get(k) == c.get(k))]
               if diffs:
                   mismatches.append((a["swf"], diffs, a, b, c))
           print(f"Compared {x86['count']} Tier 1 SWFs across x86_64 vs ARM64 vs wasm32: {len(mismatches)} mismatches")
