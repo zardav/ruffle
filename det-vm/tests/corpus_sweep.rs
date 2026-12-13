@@ -414,7 +414,7 @@ fn corpus_determinism_sweep() {
         }
     }
 
-    slowest.sort_by(|a, b| b.0.cmp(&a.0));
+    slowest.sort_by_key(|a| std::cmp::Reverse(a.0));
     slowest.truncate(15);
 
     let elapsed_secs = sweep_start.elapsed().as_secs_f64();

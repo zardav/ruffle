@@ -40,7 +40,7 @@ use ruffle_render::bitmap::{
 use ruffle_render::commands::{Command, CommandList, RenderBlendMode};
 use ruffle_render::error::Error;
 use ruffle_render::matrix::Matrix;
-use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
+use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle, PixelBenderShaderImpl};
 use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
@@ -106,6 +106,14 @@ struct ProxySyncHandle {
     stride_bytes: u32,
 }
 impl SyncHandle for ProxySyncHandle {}
+
+#[derive(Debug)]
+struct ProxyPixelBenderShader(PixelBenderShader);
+impl PixelBenderShaderImpl for ProxyPixelBenderShader {
+    fn parsed_shader(&self) -> &PixelBenderShader {
+        &self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ProxyMatrix {
@@ -2487,18 +2495,45 @@ impl RenderBackend for ProxyRenderBackend {
 
     fn compile_pixelbender_shader(
         &mut self,
-        _shader: PixelBenderShader,
+        shader: PixelBenderShader,
     ) -> Result<PixelBenderShaderHandle, Error> {
-        Err(Error::Unimplemented("Pixel bender shader compilation".into()))
+        Ok(PixelBenderShaderHandle(Arc::new(ProxyPixelBenderShader(
+            shader,
+        ))))
     }
 
     fn run_pixelbender_shader(
         &mut self,
-        _handle: PixelBenderShaderHandle,
+        handle: PixelBenderShaderHandle,
         _arguments: &[PixelBenderShaderArgument],
-        _target: &PixelBenderTarget,
+        target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, Error> {
-        Err(Error::Unimplemented("Pixel bender shader".into()))
+        match target {
+            PixelBenderTarget::Bitmap(bmp_handle) => {
+                let (width, rgba) = if let Some(id) = extract_bitmap_id(bmp_handle) {
+                    let st = self.state.lock().unwrap();
+                    if let Some(bmp) = st.bitmaps.get(&id) {
+                        (bmp.width, bmp.rgba.clone())
+                    } else {
+                        (0, Vec::new())
+                    }
+                } else {
+                    (0, Vec::new())
+                };
+                Ok(PixelBenderOutput::Bitmap(Box::new(ProxySyncHandle {
+                    rgba,
+                    stride_bytes: width.saturating_mul(4),
+                })))
+            }
+            PixelBenderTarget::Bytes { width, height } => {
+                let channels = handle.0.parsed_shader().output_channels().unwrap_or(4);
+                let byte_len = (*width as usize)
+                    .saturating_mul(*height as usize)
+                    .saturating_mul(channels)
+                    .saturating_mul(4);
+                Ok(PixelBenderOutput::Bytes(vec![0u8; byte_len]))
+            }
+        }
     }
 
     fn resolve_sync_handle(

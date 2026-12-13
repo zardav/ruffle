@@ -350,8 +350,8 @@ fn tier1_seed_epoch_and_timezone_sensitivity() {
     }
     assert_ne!(vm1.logical_state_hash(), vm2.logical_state_hash());
 
-    // Date / Timezone sensitivity (Date-v8)
-    let date_swf = std::fs::read(root.join("from_gnash/actionscript.all/Date-v8/test.swf")).unwrap();
+    // Date / Timezone sensitivity (avm1/date prints explicit GMT+HHMM offsets)
+    let date_swf = std::fs::read(root.join("avm1/date/test.swf")).unwrap();
     let cfg_tz1 = DeterministicConfig::new(7, 1_700_000_000_000)
         .with_fixed_fps(Some(60.0))
         .with_timezone_offset_secs(0);
@@ -362,14 +362,24 @@ fn tier1_seed_epoch_and_timezone_sensitivity() {
     let mut d2 = DeterministicVm::new(&date_swf, "", cfg_tz2, Vec::new(), "b".into(), "c".into()).unwrap();
     d1.set_capture_traces(true);
     d2.set_capture_traces(true);
-    for _ in 0..8 {
+    for _ in 0..4 {
         d1.step_frame(&[], false);
         d2.step_frame(&[], false);
     }
     let t1 = d1.drain_traces();
     let t2 = d2.drain_traces();
-    assert!(!t1.is_empty(), "Date-v8 should emit traces");
-    assert_ne!(t1, t2, "Different timezoneOffsetSecs must affect Date-v8 output");
+    assert!(!t1.is_empty(), "avm1/date should emit traces");
+    assert!(
+        t1.iter().any(|l| l.contains("GMT+0000")),
+        "expected GMT+0000 in UTC traces: {:?}",
+        &t1[..t1.len().min(5)]
+    );
+    assert!(
+        t2.iter().any(|l| l.contains("GMT+0900")),
+        "expected GMT+0900 in UTC+9 traces: {:?}",
+        &t2[..t2.len().min(5)]
+    );
+    assert_ne!(t1, t2, "Different timezoneOffsetSecs must affect Date output");
 }
 
 /// Cross-architecture parity emitter (invoked by `.github/workflows/det_web_corpus.yml` on

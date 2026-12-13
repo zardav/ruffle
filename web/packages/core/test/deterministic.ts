@@ -4333,7 +4333,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         assert.strictEqual(ctrlA.getPlaybackSpeed(), 1);
         ctrlA.setPlaybackSpeed(0.5);
         assert.strictEqual(ctrlA.getPlaybackSpeed(), 0.5);
-        ctrlA.setPlaybackSpeed(-2); // ignored
+        assert.throws(() => ctrlA.setPlaybackSpeed(-2), RangeError);
         assert.strictEqual(ctrlA.getPlaybackSpeed(), 0.5);
 
         const targetAfterAsync = await ctrlA.stepUntilAsync((ctx) => ctx.frameIndex >= 11);
