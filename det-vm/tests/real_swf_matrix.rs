@@ -312,10 +312,11 @@ fn tier1_real_swf_matrix_determinism_headless_save_and_replay() {
         // RFRP replay export + full replay verification
         let replay_bytes = vm_a.export_replay_bytes().expect("export replay");
         let replay_env = ReplayEnvelope::decode(&replay_bytes).expect("decode replay");
-        let mut replayed = DeterministicVm::replay_from_envelope_with_assets(
+        let mut replayed = DeterministicVm::rebuild_from_replay_with_assets(
             &swf_bytes,
             "",
             &replay_env,
+            case.frames,
             assets,
             DEFAULT_WASM_BUILD_ID.into(),
             "tier1".into(),

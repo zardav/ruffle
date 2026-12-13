@@ -266,10 +266,11 @@ fn run_single_swf(
                 };
             }
         };
-        match DeterministicVm::replay_from_envelope_with_assets(
+        match DeterministicVm::rebuild_from_replay_with_assets(
             &swf_bytes,
             "",
             &replay_env,
+            frames,
             assets,
             DEFAULT_WASM_BUILD_ID.into(),
             "corpus".into(),

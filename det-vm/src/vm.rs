@@ -465,6 +465,14 @@ impl DeterministicVm {
         format_hex_u64(self.logical_state_hash())
     }
 
+    pub fn last_render_digest(&self) -> u64 {
+        self.render_handle.last_render_digest()
+    }
+
+    pub fn last_audio_digest(&self) -> u64 {
+        self.audio_handle.last_audio_digest()
+    }
+
     pub fn frame_index(&self) -> u32 {
         self.frame_index
     }
