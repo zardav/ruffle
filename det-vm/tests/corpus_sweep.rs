@@ -20,11 +20,41 @@ use ruffle_det_vm::format::{ReplayEnvelope, ReplayInputEvent, xxhash64};
 use ruffle_det_vm::vm::{DEFAULT_WASM_BUILD_ID, DeterministicVm};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-fn collect_swfs(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Returns `true` if a sibling `test.toml` marks this upstream test with top-level `ignore = true`
+/// (e.g. intentionally OOMing ByteArray tests or infinite-recursion stack-overflow tests).
+fn is_ignored_in_test_toml(swf_path: &Path) -> bool {
+    let Some(dir) = swf_path.parent() else {
+        return false;
+    };
+    let toml_path = dir.join("test.toml");
+    let Ok(text) = std::fs::read_to_string(&toml_path) else {
+        return false;
+    };
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            // Stop at the first TOML table header; `ignore = true` is a top-level key.
+            break;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "ignore"
+            && v.trim() == "true"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_swfs(dir: &Path, out: &mut Vec<PathBuf>, ignored_toml: &mut usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -32,13 +62,17 @@ fn collect_swfs(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort();
     for p in entries {
         if p.is_dir() {
-            collect_swfs(&p, out);
+            collect_swfs(&p, out, ignored_toml);
         } else if p
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("swf"))
         {
-            out.push(p);
+            if is_ignored_in_test_toml(&p) {
+                *ignored_toml += 1;
+            } else {
+                out.push(p);
+            }
         }
     }
 }
@@ -352,7 +386,8 @@ fn corpus_determinism_sweep() {
         .unwrap_or((0, 1));
 
     let mut all_swfs = Vec::new();
-    collect_swfs(&root, &mut all_swfs);
+    let mut ignored_toml = 0usize;
+    collect_swfs(&root, &mut all_swfs, &mut ignored_toml);
     let mut selected: Vec<PathBuf> = all_swfs
         .into_iter()
         .enumerate()
@@ -364,10 +399,11 @@ fn corpus_determinism_sweep() {
     }
 
     println!(
-        "Corpus sweep shard {shard_idx}/{shard_total}: {} SWFs from {} (frames={frames}, max_timeout_checks={max_timeout_checks})",
+        "Corpus sweep shard {shard_idx}/{shard_total}: {} SWFs from {} (skipped_ignored_toml={ignored_toml}, frames={frames}, max_timeout_checks={max_timeout_checks})",
         selected.len(),
         root.display()
     );
+    let _ = std::io::stdout().flush();
 
     let sweep_start = Instant::now();
     let mut passed = 0usize;
@@ -414,6 +450,7 @@ fn corpus_determinism_sweep() {
                 diverged.len(),
                 panicked.len()
             );
+            let _ = std::io::stdout().flush();
         }
     }
 

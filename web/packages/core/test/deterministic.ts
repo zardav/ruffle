@@ -5067,7 +5067,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                     sols: [],
                 });
                 const l1Res = await peerDropL1.loadStateDelta(l1Blob);
-                assert.strictEqual(l1Res.mode, "recipe-replay", `${tc.name}: expected recipe-replay drop-in`);
+                assert.strictEqual(l1Res.mode, "cross-version-recipe", `${tc.name}: expected cross-version-recipe drop-in`);
                 assert.strictEqual(peerDropL1.getFrameIndex(), tc.midFrame);
 
                 // Advance Drop-In Peers C & D from midFrame..frames (with Peer C doing a rollback at frame 23!)
