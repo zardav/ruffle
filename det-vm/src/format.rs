@@ -2072,8 +2072,11 @@ mod tests {
         let crafted: Vec<Vec<u8>> = vec![
             vec![],
             vec![0xFF; 32],
-            b"RFRP ".to_vec(),
-            b"RFSS ÿÿÿÿÿÿÿÿÿÿ".to_vec(),
+            vec![b'R', b'F', b'R', b'P', 1, 0],
+            vec![
+                b'R', b'F', b'S', b'S', 1, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ],
             vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
             {
                 // Overflowing 10th-byte varuint
@@ -2086,10 +2089,9 @@ mod tests {
             let _ = ReplayEnvelope::decode(buf);
             let _ = SaveStateEnvelope::decode(buf);
             let _ = decode_input_batch(buf);
-            let _ = unpack_assets_bundle(buf);
+            let _ = parse_assets_bin(buf);
             let _ = parse_checkpoints_bin(buf);
-            let mut target = baseline.clone();
-            let _ = PageDeltaCodec::apply_raw(&baseline, buf, &mut target);
+            let _ = PageDeltaCodec::decode_raw(&baseline, buf);
         }
 
         // 2. Bit-flipped & truncated mutations of valid envelopes + raw random buffers
@@ -2107,7 +2109,7 @@ mod tests {
                 let flips = 1 + (next_u64() % 4) as usize;
                 for _ in 0..flips {
                     let pos = (next_u64() as usize) % buf.len();
-                    buf[pos] ^= (1u8 << (next_u64() % 8)) as u8;
+                    buf[pos] ^= 1u8 << (next_u64() % 8);
                 }
                 if (next_u64() & 3) == 0 {
                     let new_len = (next_u64() as usize) % buf.len();
@@ -2117,10 +2119,9 @@ mod tests {
             let _ = ReplayEnvelope::decode(&buf);
             let _ = SaveStateEnvelope::decode(&buf);
             let _ = decode_input_batch(&buf);
-            let _ = unpack_assets_bundle(&buf);
+            let _ = parse_assets_bin(&buf);
             let _ = parse_checkpoints_bin(&buf);
-            let mut target = baseline.clone();
-            let _ = PageDeltaCodec::apply_raw(&baseline, &buf, &mut target);
+            let _ = PageDeltaCodec::decode_raw(&baseline, &buf);
         }
     }
 }

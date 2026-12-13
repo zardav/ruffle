@@ -3720,7 +3720,7 @@ mod tests {
             spread: 0,
             interpolation: 0,
         };
-        let ct = ProxyColorTransform::default();
+        let ct = ProxyColorTransform::identity();
         let bitmaps = BTreeMap::new();
         // At focal point (0.5 * 819.2, 0), t == 0 -> black
         let (at_focal, _) = sample_fill_style(&style, 409.6, 0.0, ct, &bitmaps);
