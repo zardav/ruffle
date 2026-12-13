@@ -58,7 +58,7 @@ jobs:
         run: cargo test -p ruffle_det_vm --release -- --nocapture
       - name: Export Tier 1 x86_64 canonical hashes for Native-vs-WASM parity
         env:
-          TIER1_HASH_OUT: tier1-hashes-x86_64.json
+          TIER1_HASH_OUT: ${{ github.workspace }}/tier1-hashes-x86_64.json
         run: |
           cargo test -p ruffle_det_vm --release --test real_swf_matrix tier1_export_arch_hashes -- --ignored --nocapture
       - name: Upload Tier 1 x86_64 hash manifest

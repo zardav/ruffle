@@ -44,7 +44,7 @@ jobs:
           shared-key: "det-tier1-${{ matrix.label }}"
       - name: Compute Tier 1 canonical hashes (${{ matrix.label }})
         env:
-          TIER1_HASH_OUT: tier1-hashes-${{ matrix.label }}.json
+          TIER1_HASH_OUT: ${{ github.workspace }}/tier1-hashes-${{ matrix.label }}.json
         run: |
           cargo test -p ruffle_det_vm --release --test real_swf_matrix tier1_export_arch_hashes -- --ignored --nocapture
       - name: Upload Tier 1 hash manifest
