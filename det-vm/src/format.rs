@@ -6,7 +6,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use ruffle_core::events::{
     KeyDescriptor, KeyLocation, LogicalKey, MouseButton, MouseWheelDelta, NamedKey, PhysicalKey,
-    PlayerEvent,
+    PlayerEvent, TextControlCode,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -168,6 +168,7 @@ pub enum ReplayInputEvent {
     TextInput { codepoint: u32 },
     FocusGained,
     FocusLost,
+    TextControl { code: u8 },
 }
 
 #[inline]
@@ -225,6 +226,9 @@ impl ReplayInputEvent {
             }
             Self::FocusGained => Some(PlayerEvent::FocusGained),
             Self::FocusLost => Some(PlayerEvent::FocusLost),
+            Self::TextControl { code } => {
+                map_text_control_code(*code).map(|c| PlayerEvent::TextControl { code: c })
+            }
         }
     }
 
@@ -278,6 +282,10 @@ impl ReplayInputEvent {
             }
             Self::FocusGained => out.push(8),
             Self::FocusLost => out.push(9),
+            Self::TextControl { code } => {
+                out.push(10);
+                out.push(*code);
+            }
         }
     }
 
@@ -317,6 +325,9 @@ impl ReplayInputEvent {
             }),
             8 => Ok(Self::FocusGained),
             9 => Ok(Self::FocusLost),
+            10 => Ok(Self::TextControl {
+                code: cur.read_u8()?,
+            }),
             other => Err(format!("Unknown replay input event kind: {other}")),
         }
     }
@@ -520,6 +531,7 @@ impl ReplayEnvelope {
                         ev.player_id = pid;
                     }
                 } else {
+                    validate_utf8_tlv(tag, &val)?;
                     extensions.push((tag, val));
                 }
             }
@@ -744,6 +756,9 @@ impl SaveStateEnvelope {
         } else {
             Vec::new()
         };
+        for (tag, val) in &extensions {
+            validate_utf8_tlv(*tag, val)?;
+        }
         // `TLV_SOL_COUNT` is synthesized during `encode()` so pure-JS header inspection can
         // report `sol_count` without decompressing `sols_gz`; strip it here (mirroring
         // `TLV_PLAYER_IDS` in `ReplayEnvelope::decode`) so decode(encode(env)) == env.
@@ -1247,6 +1262,48 @@ impl<'a> Cursor<'a> {
     fn read_str(&mut self) -> Result<String, String> {
         let bytes = self.read_bytes()?;
         String::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 string: {e}"))
+    }
+}
+
+fn validate_utf8_tlv(tag: u16, value: &[u8]) -> Result<(), String> {
+    match tag {
+        TLV_REPLAY_METADATA_JSON | TLV_PARAMETERS_JSON | TLV_SWF_URL => {
+            std::str::from_utf8(value)
+                .map(|_| ())
+                .map_err(|_| format!("Invalid UTF-8 in TLV 0x{tag:04x}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn map_text_control_code(code: u8) -> Option<TextControlCode> {
+    match code {
+        0 => Some(TextControlCode::MoveLeft),
+        1 => Some(TextControlCode::MoveLeftWord),
+        2 => Some(TextControlCode::MoveLeftLine),
+        3 => Some(TextControlCode::MoveLeftDocument),
+        4 => Some(TextControlCode::MoveRight),
+        5 => Some(TextControlCode::MoveRightWord),
+        6 => Some(TextControlCode::MoveRightLine),
+        7 => Some(TextControlCode::MoveRightDocument),
+        8 => Some(TextControlCode::SelectLeft),
+        9 => Some(TextControlCode::SelectLeftWord),
+        10 => Some(TextControlCode::SelectLeftLine),
+        11 => Some(TextControlCode::SelectLeftDocument),
+        12 => Some(TextControlCode::SelectRight),
+        13 => Some(TextControlCode::SelectRightWord),
+        14 => Some(TextControlCode::SelectRightLine),
+        15 => Some(TextControlCode::SelectRightDocument),
+        16 => Some(TextControlCode::SelectAll),
+        17 => Some(TextControlCode::Copy),
+        18 => Some(TextControlCode::Paste),
+        19 => Some(TextControlCode::Cut),
+        20 => Some(TextControlCode::Backspace),
+        21 => Some(TextControlCode::BackspaceWord),
+        22 => Some(TextControlCode::Enter),
+        23 => Some(TextControlCode::Delete),
+        24 => Some(TextControlCode::DeleteWord),
+        _ => None,
     }
 }
 
@@ -1877,6 +1934,193 @@ mod tests {
                 assert_eq!(y, 0.0);
             }
             other => panic!("unexpected player event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_control_event_round_trip_and_strict_utf8_tlvs() {
+        let mut events = Vec::new();
+        for code in 0u8..=24u8 {
+            let ev = ReplayInputEvent::TextControl { code };
+            assert!(
+                matches!(ev.to_player_event(), Some(PlayerEvent::TextControl { .. })),
+                "code {code} must map to TextControl"
+            );
+            events.push(ev);
+        }
+        assert!(ReplayInputEvent::TextControl { code: 25 }.to_player_event().is_none());
+
+        let batch = encode_input_batch(&events);
+        let decoded = decode_input_batch(&batch).expect("decode TextControl batch");
+        assert_eq!(decoded, events);
+
+        // Strict UTF-8 validation on TLV 0x0002 / 0x0007 / 0x0008
+        for bad_tag in [TLV_REPLAY_METADATA_JSON, TLV_PARAMETERS_JSON, TLV_SWF_URL] {
+            let mut env = ReplayEnvelope {
+                format_version: REPLAY_FORMAT_VERSION,
+                wasm_build_id: "b".into(),
+                ruffle_commit: "c".into(),
+                swf_sha256: [1u8; 32],
+                seed: 1,
+                start_epoch_ms: 0,
+                fixed_fps: 60.0,
+                total_frames: 1,
+                initial_sols: Vec::new(),
+                checkpoints: Vec::new(),
+                events: Vec::new(),
+                extensions: vec![(bad_tag, vec![0xFF, 0xFE, 0x80])],
+            };
+            let encoded = env.encode().expect("encode");
+            assert!(
+                ReplayEnvelope::decode(&encoded).is_err(),
+                "ReplayEnvelope::decode must reject invalid UTF-8 in TLV 0x{bad_tag:04x}"
+            );
+            env.extensions.clear();
+
+            let save = SaveStateEnvelope {
+                format_version: SAVESTATE_FORMAT_VERSION,
+                wasm_build_id: "b".into(),
+                ruffle_commit: "c".into(),
+                swf_sha256: [1u8; 32],
+                frame_index: 0,
+                seed: 1,
+                start_epoch_ms: 0,
+                fixed_fps: 60.0,
+                raw_mem_len: 0,
+                state_hash: 0,
+                canonical_recipe: Vec::new(),
+                page_delta_gz: None,
+                sols: Vec::new(),
+                extensions: vec![(bad_tag, vec![0xFF, 0xFE])],
+            };
+            let enc_s = save.encode().expect("encode save");
+            assert!(
+                SaveStateEnvelope::decode(&enc_s).is_err(),
+                "SaveStateEnvelope::decode must reject invalid UTF-8 in TLV 0x{bad_tag:04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn codec_fuzz_crafted_and_mutated_inputs_never_panic() {
+        // Deterministic xorshift64 pseudo-random fuzzer over all binary decoders
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // Valid seed blobs to mutate
+        let base_replay = ReplayEnvelope {
+            format_version: REPLAY_FORMAT_VERSION,
+            wasm_build_id: "fuzz-build".into(),
+            ruffle_commit: "fuzz-commit".into(),
+            swf_sha256: [0xAB; 32],
+            seed: 42,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            total_frames: 5,
+            initial_sols: vec![("slot".into(), vec![1, 2, 3])],
+            checkpoints: Vec::new(),
+            events: vec![
+                StampedEvent {
+                    frame: 1,
+                    player_id: 0,
+                    event: ReplayInputEvent::TextControl { code: 20 },
+                },
+                StampedEvent {
+                    frame: 2,
+                    player_id: 1,
+                    event: ReplayInputEvent::MouseDown {
+                        x: 12.5,
+                        y: 34.5,
+                        button: 0,
+                    },
+                },
+            ],
+            extensions: vec![(TLV_SWF_URL, b"https://example.test/a.swf".to_vec())],
+        }
+        .encode()
+        .unwrap();
+
+        let baseline = vec![0u8; PAGE_SIZE * 2];
+        let mut modified = baseline.clone();
+        modified[0] = 9;
+        let (base_delta, _) = PageDeltaCodec::encode_raw(&baseline, &modified);
+        let base_save = SaveStateEnvelope {
+            format_version: SAVESTATE_FORMAT_VERSION,
+            wasm_build_id: "fuzz-build".into(),
+            ruffle_commit: "fuzz-commit".into(),
+            swf_sha256: [0xAB; 32],
+            frame_index: 2,
+            seed: 42,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            raw_mem_len: modified.len() as u32,
+            state_hash: 0x1234,
+            canonical_recipe: base_replay.clone(),
+            page_delta_gz: Some(gzip_compress(&base_delta).unwrap()),
+            sols: vec![("s".into(), vec![7, 8])],
+            extensions: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+
+        // 1. Random & crafted varint/length-prefix payloads
+        let crafted: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0xFF; 32],
+            b"RFRP ".to_vec(),
+            b"RFSS ÿÿÿÿÿÿÿÿÿÿ".to_vec(),
+            vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            {
+                // Overflowing 10th-byte varuint
+                let mut v = vec![0x80; 9];
+                v.push(0x02);
+                v
+            },
+        ];
+        for buf in &crafted {
+            let _ = ReplayEnvelope::decode(buf);
+            let _ = SaveStateEnvelope::decode(buf);
+            let _ = decode_input_batch(buf);
+            let _ = unpack_assets_bundle(buf);
+            let _ = parse_checkpoints_bin(buf);
+            let mut target = baseline.clone();
+            let _ = PageDeltaCodec::apply_raw(&baseline, buf, &mut target);
+        }
+
+        // 2. Bit-flipped & truncated mutations of valid envelopes + raw random buffers
+        for i in 0..400 {
+            let mut buf = match i % 4 {
+                0 => base_replay.clone(),
+                1 => base_save.clone(),
+                2 => base_delta.clone(),
+                _ => {
+                    let len = (next_u64() % 96) as usize;
+                    (0..len).map(|_| (next_u64() & 0xFF) as u8).collect()
+                }
+            };
+            if !buf.is_empty() {
+                let flips = 1 + (next_u64() % 4) as usize;
+                for _ in 0..flips {
+                    let pos = (next_u64() as usize) % buf.len();
+                    buf[pos] ^= (1u8 << (next_u64() % 8)) as u8;
+                }
+                if (next_u64() & 3) == 0 {
+                    let new_len = (next_u64() as usize) % buf.len();
+                    buf.truncate(new_len);
+                }
+            }
+            let _ = ReplayEnvelope::decode(&buf);
+            let _ = SaveStateEnvelope::decode(&buf);
+            let _ = decode_input_batch(&buf);
+            let _ = unpack_assets_bundle(&buf);
+            let _ = parse_checkpoints_bin(&buf);
+            let mut target = baseline.clone();
+            let _ = PageDeltaCodec::apply_raw(&baseline, &buf, &mut target);
         }
     }
 }

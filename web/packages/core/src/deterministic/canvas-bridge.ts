@@ -6,7 +6,7 @@
  * Canvas, WebGL, AudioContext, or DOM event listener externrefs.
  */
 
-import { formatHex64 } from "./codec.js";
+import { formatHex64, mapWebKeyToTextControl } from "./codec.js";
 import type { FrameDigests, HeldInputsSnapshot, ReplayInputEvent } from "./types.js";
 
 export interface ProxyMatrix {
@@ -640,52 +640,105 @@ export class CanvasAudioBridge {
         this.#ctx = canvas.getContext("2d");
         this.#onInput = onInput;
 
+        const parsePx = (v: string | undefined): number => {
+            const n = v ? Number.parseFloat(v) : 0;
+            return Number.isFinite(n) ? n : 0;
+        };
+        const parseObjectPos = (
+            token: string | undefined,
+            freeSpace: number,
+        ): number => {
+            if (!token) {
+                return freeSpace * 0.5;
+            }
+            if (token === "left" || token === "top") {
+                return 0;
+            }
+            if (token === "right" || token === "bottom") {
+                return freeSpace;
+            }
+            if (token === "center") {
+                return freeSpace * 0.5;
+            }
+            if (token.endsWith("%")) {
+                const pct = Number.parseFloat(token);
+                return Number.isFinite(pct) ? freeSpace * (pct / 100) : freeSpace * 0.5;
+            }
+            if (token.endsWith("px")) {
+                const px = Number.parseFloat(token);
+                return Number.isFinite(px) ? px : freeSpace * 0.5;
+            }
+            return freeSpace * 0.5;
+        };
         const toLogical = (clientX: number, clientY: number): [number, number] => {
             const rect = canvas.getBoundingClientRect();
             const sw = this.#stageWidth || 1;
             const sh = this.#stageHeight || 1;
-            const rw = rect.width || sw;
-            const rh = rect.height || sh;
-            let contentLeft = rect.left;
-            let contentTop = rect.top;
-            let contentW = rw;
-            let contentH = rh;
 
             let objectFit = "";
+            let objectPosition = "";
+            let padLeft = 0;
+            let padRight = 0;
+            let padTop = 0;
+            let padBottom = 0;
             if (
                 typeof getComputedStyle === "function" &&
                 typeof Element !== "undefined" &&
                 canvas instanceof Element
             ) {
-                objectFit = getComputedStyle(canvas).objectFit || "";
-            } else if (canvas.style && typeof canvas.style.objectFit === "string") {
-                objectFit = canvas.style.objectFit;
+                const cs = getComputedStyle(canvas);
+                objectFit = cs.objectFit || "";
+                objectPosition = cs.objectPosition || "";
+                padLeft = parsePx(cs.borderLeftWidth) + parsePx(cs.paddingLeft);
+                padRight = parsePx(cs.borderRightWidth) + parsePx(cs.paddingRight);
+                padTop = parsePx(cs.borderTopWidth) + parsePx(cs.paddingTop);
+                padBottom = parsePx(cs.borderBottomWidth) + parsePx(cs.paddingBottom);
+            } else if (canvas.style) {
+                if (typeof canvas.style.objectFit === "string") {
+                    objectFit = canvas.style.objectFit;
+                }
+                if (typeof canvas.style.objectPosition === "string") {
+                    objectPosition = canvas.style.objectPosition;
+                }
             }
 
+            const boxLeft = rect.left + padLeft;
+            const boxTop = rect.top + padTop;
+            const boxW = Math.max(1, (rect.width || sw) - padLeft - padRight);
+            const boxH = Math.max(1, (rect.height || sh) - padTop - padBottom);
+            let contentLeft = boxLeft;
+            let contentTop = boxTop;
+            let contentW = boxW;
+            let contentH = boxH;
+
+            const posParts = objectPosition.trim().split(/\s+/).filter(Boolean);
+            const posXToken = posParts[0];
+            const posYToken = posParts[1] ?? posParts[0];
+
             if (objectFit === "contain" || objectFit === "scale-down") {
-                let scale = Math.min(rw / sw, rh / sh);
+                let scale = Math.min(boxW / sw, boxH / sh);
                 if (objectFit === "scale-down") {
                     scale = Math.min(scale, 1);
                 }
                 if (scale > 0 && Number.isFinite(scale)) {
                     contentW = sw * scale;
                     contentH = sh * scale;
-                    contentLeft = rect.left + (rw - contentW) * 0.5;
-                    contentTop = rect.top + (rh - contentH) * 0.5;
+                    contentLeft = boxLeft + parseObjectPos(posXToken, boxW - contentW);
+                    contentTop = boxTop + parseObjectPos(posYToken, boxH - contentH);
                 }
             } else if (objectFit === "cover") {
-                const scale = Math.max(rw / sw, rh / sh);
+                const scale = Math.max(boxW / sw, boxH / sh);
                 if (scale > 0 && Number.isFinite(scale)) {
                     contentW = sw * scale;
                     contentH = sh * scale;
-                    contentLeft = rect.left + (rw - contentW) * 0.5;
-                    contentTop = rect.top + (rh - contentH) * 0.5;
+                    contentLeft = boxLeft + parseObjectPos(posXToken, boxW - contentW);
+                    contentTop = boxTop + parseObjectPos(posYToken, boxH - contentH);
                 }
             } else if (objectFit === "none") {
                 contentW = sw;
                 contentH = sh;
-                contentLeft = rect.left + (rw - contentW) * 0.5;
-                contentTop = rect.top + (rh - contentH) * 0.5;
+                contentLeft = boxLeft + parseObjectPos(posXToken, boxW - contentW);
+                contentTop = boxTop + parseObjectPos(posYToken, boxH - contentH);
             }
 
             return [
@@ -811,14 +864,22 @@ export class CanvasAudioBridge {
                 key,
                 location,
             });
-            // Use `Array.from(ke.key).length === 1` so surrogate-pair astral Unicode
-            // characters (length 2 in UTF-16) emit their full codepoint cleanly.
-            if (
+            const ctrlOrMeta = Boolean(ke.ctrlKey || ke.metaKey);
+            const controlCode = mapWebKeyToTextControl(
+                key,
+                code,
+                ctrlOrMeta,
+                Boolean(ke.shiftKey),
+            );
+            if (controlCode !== null) {
+                onInput({ kind: "text_control", code: controlCode });
+            } else if (
                 ke.key &&
                 Array.from(ke.key).length === 1 &&
-                !ke.ctrlKey &&
-                !ke.metaKey
+                !ctrlOrMeta
             ) {
+                // Use `Array.from(ke.key).length === 1` so surrogate-pair astral Unicode
+                // characters (length 2 in UTF-16) emit their full codepoint cleanly.
                 const cp = ke.key.codePointAt(0);
                 if (cp !== undefined) {
                     onInput({ kind: "text_input", codepoint: cp });
@@ -1246,14 +1307,63 @@ export class CanvasAudioBridge {
                             continue;
                         }
                         if (path.kind === "fill") {
-                            const style = this.#resolveStyle(
-                                ctx,
-                                path.style,
-                                cmd.color_transform,
-                            );
-                            if (style !== null) {
-                                ctx.fillStyle = style;
-                                ctx.fill(path.even_odd ? "evenodd" : "nonzero");
+                            const rule = path.even_odd ? "evenodd" : "nonzero";
+                            if (
+                                (path.style.type === "radial_gradient" ||
+                                    path.style.type === "linear_gradient") &&
+                                Math.abs(
+                                    path.style.matrix.a * path.style.matrix.d -
+                                        path.style.matrix.b * path.style.matrix.c,
+                                ) > 1e-12
+                            ) {
+                                // Canvas2D stores the current path in device coordinates when built,
+                                // while transforming gradient fillStyle coordinates by the CTM at fill()
+                                // time — applying the gradient matrix here faithfully renders elliptical,
+                                // skewed, rotated, and focal-point Flash gradients.
+                                const gm = path.style.matrix;
+                                ctx.save();
+                                ctx.transform(gm.a, gm.b, gm.c, gm.d, gm.tx, gm.ty);
+                                let grad: CanvasGradient;
+                                if (path.style.type === "radial_gradient") {
+                                    const f = Math.max(
+                                        -0.999,
+                                        Math.min(0.999, path.style.focal_point),
+                                    );
+                                    grad = ctx.createRadialGradient(
+                                        f * 819.2,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        819.2,
+                                    );
+                                } else {
+                                    grad = ctx.createLinearGradient(
+                                        -819.2,
+                                        0,
+                                        819.2,
+                                        0,
+                                    );
+                                }
+                                for (const s of path.style.stops) {
+                                    grad.addColorStop(
+                                        Math.max(0, Math.min(1, s.ratio)),
+                                        rgbaCss(s.color, cmd.color_transform),
+                                    );
+                                }
+                                ctx.fillStyle = grad;
+                                ctx.fill(rule);
+                                ctx.restore();
+                            } else {
+                                const style = this.#resolveStyle(
+                                    ctx,
+                                    path.style,
+                                    cmd.color_transform,
+                                );
+                                if (style !== null) {
+                                    ctx.fillStyle = style;
+                                    ctx.fill(rule);
+                                }
                             }
                         } else {
                             if (path.is_closed) {
@@ -1265,8 +1375,30 @@ export class CanvasAudioBridge {
                                 cmd.color_transform,
                             );
                             if (style !== null) {
+                                const ctm =
+                                    typeof ctx.getTransform === "function"
+                                        ? ctx.getTransform()
+                                        : null;
+                                const scale = ctm
+                                    ? Math.sqrt(
+                                          Math.abs(
+                                              ctm.a * ctm.d - ctm.b * ctm.c,
+                                          ),
+                                      ) ||
+                                      Math.hypot(ctm.a, ctm.b) ||
+                                      1
+                                    : Math.sqrt(
+                                          Math.abs(m.a * m.d - m.b * m.c),
+                                      ) ||
+                                      Math.hypot(m.a, m.b) ||
+                                      1;
                                 ctx.strokeStyle = style;
-                                ctx.lineWidth = Math.max(1, path.width);
+                                // SWF width == 0 is a scale-invariant 1px hairline; positive widths
+                                // preserve fractional local thickness under parent transforms.
+                                ctx.lineWidth =
+                                    path.width <= 0
+                                        ? 1 / scale
+                                        : Math.max(0.5 / scale, path.width);
                                 ctx.lineCap = path.cap as CanvasLineCap;
                                 ctx.lineJoin = path.join as CanvasLineJoin;
                                 ctx.miterLimit = path.miter_limit;

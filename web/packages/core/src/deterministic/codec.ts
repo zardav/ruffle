@@ -237,6 +237,7 @@ export interface PageDeltaRawResult {
     raw: Uint8Array;
     dirtyPages: number;
     stateHash: bigint;
+    targetLen: number;
 }
 
 /**
@@ -299,6 +300,7 @@ export function encodePageDeltaRaw(
         raw,
         dirtyPages: dirtyIndices.length,
         stateHash,
+        targetLen: effLen,
     };
 }
 
@@ -831,6 +833,129 @@ export async function decodeSaveStateSols(
     return sols;
 }
 
+export const TEXT_CONTROL_CODE = {
+    MoveLeft: 0,
+    MoveLeftWord: 1,
+    MoveLeftLine: 2,
+    MoveLeftDocument: 3,
+    MoveRight: 4,
+    MoveRightWord: 5,
+    MoveRightLine: 6,
+    MoveRightDocument: 7,
+    SelectLeft: 8,
+    SelectLeftWord: 9,
+    SelectLeftLine: 10,
+    SelectLeftDocument: 11,
+    SelectRight: 12,
+    SelectRightWord: 13,
+    SelectRightLine: 14,
+    SelectRightDocument: 15,
+    SelectAll: 16,
+    Copy: 17,
+    Paste: 18,
+    Cut: 19,
+    Backspace: 20,
+    BackspaceWord: 21,
+    Enter: 22,
+    Delete: 23,
+    DeleteWord: 24,
+} as const;
+
+/**
+ * Mirrors Ruffle's `web_to_ruffle_text_control` (`web/src/input.rs`) so deterministic
+ * `EditText` editing (Backspace, Delete, Enter, Arrows, Home/End, Ctrl+A/C/V/X) matches
+ * standard web Ruffle across keyboard layouts.
+ */
+export function mapWebKeyToTextControl(
+    key: string,
+    code: string,
+    ctrlOrMeta: boolean,
+    shiftKey: boolean,
+): number | null {
+    if (ctrlOrMeta) {
+        switch (code) {
+            case "KeyA":
+                return TEXT_CONTROL_CODE.SelectAll;
+            case "KeyC":
+                return TEXT_CONTROL_CODE.Copy;
+            case "KeyV":
+                return TEXT_CONTROL_CODE.Paste;
+            case "KeyX":
+                return TEXT_CONTROL_CODE.Cut;
+        }
+    }
+    const chars = Array.from(key);
+    if (chars.length === 1) {
+        if (ctrlOrMeta) {
+            switch (chars[0]) {
+                case "a":
+                    return TEXT_CONTROL_CODE.SelectAll;
+                case "c":
+                    return TEXT_CONTROL_CODE.Copy;
+                case "v":
+                    return TEXT_CONTROL_CODE.Paste;
+                case "x":
+                    return TEXT_CONTROL_CODE.Cut;
+            }
+        }
+        return null;
+    }
+    switch (key) {
+        case "Enter":
+            return TEXT_CONTROL_CODE.Enter;
+        case "Delete":
+            return ctrlOrMeta
+                ? TEXT_CONTROL_CODE.DeleteWord
+                : TEXT_CONTROL_CODE.Delete;
+        case "Backspace":
+            return ctrlOrMeta
+                ? TEXT_CONTROL_CODE.BackspaceWord
+                : TEXT_CONTROL_CODE.Backspace;
+        case "ArrowLeft":
+            if (ctrlOrMeta && shiftKey) {
+                return TEXT_CONTROL_CODE.SelectLeftWord;
+            }
+            if (ctrlOrMeta) {
+                return TEXT_CONTROL_CODE.MoveLeftWord;
+            }
+            return shiftKey
+                ? TEXT_CONTROL_CODE.SelectLeft
+                : TEXT_CONTROL_CODE.MoveLeft;
+        case "ArrowRight":
+            if (ctrlOrMeta && shiftKey) {
+                return TEXT_CONTROL_CODE.SelectRightWord;
+            }
+            if (ctrlOrMeta) {
+                return TEXT_CONTROL_CODE.MoveRightWord;
+            }
+            return shiftKey
+                ? TEXT_CONTROL_CODE.SelectRight
+                : TEXT_CONTROL_CODE.MoveRight;
+        case "Home":
+            if (ctrlOrMeta && shiftKey) {
+                return TEXT_CONTROL_CODE.SelectLeftDocument;
+            }
+            if (ctrlOrMeta) {
+                return TEXT_CONTROL_CODE.MoveLeftDocument;
+            }
+            return shiftKey
+                ? TEXT_CONTROL_CODE.SelectLeftLine
+                : TEXT_CONTROL_CODE.MoveLeftLine;
+        case "End":
+            if (ctrlOrMeta && shiftKey) {
+                return TEXT_CONTROL_CODE.SelectRightDocument;
+            }
+            if (ctrlOrMeta) {
+                return TEXT_CONTROL_CODE.MoveRightDocument;
+            }
+            return shiftKey
+                ? TEXT_CONTROL_CODE.SelectRightLine
+                : TEXT_CONTROL_CODE.MoveRightLine;
+        default:
+            return null;
+    }
+}
+
 const textEncoder = new TextEncoder();
 
 function pushVarUint(out: number[], val: number): void {
@@ -922,6 +1047,10 @@ export function encodeInputBatch(events: ReplayInputEvent[]): Uint8Array {
                 break;
             case "focus_lost":
                 out.push(9);
+                break;
+            case "text_control":
+                out.push(10);
+                out.push(ev.code & 0xff);
                 break;
         }
     }
@@ -1150,6 +1279,10 @@ class ByteWriter {
                 break;
             case "focus_lost":
                 this.writeU8(9);
+                break;
+            case "text_control":
+                this.writeU8(10);
+                this.writeU8(ev.code & 0xff);
                 break;
         }
     }
@@ -1497,6 +1630,9 @@ export async function parseReplayEnvelope(
                 break;
             case 9:
                 ev = { kind: "focus_lost" };
+                break;
+            case 10:
+                ev = { kind: "text_control", code: readU8() };
                 break;
             default:
                 throw new Error(`Unknown replay input event kind: ${kind}`);

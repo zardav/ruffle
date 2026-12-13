@@ -73,7 +73,7 @@ use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -359,6 +359,9 @@ pub struct Player {
     frame_rate: f64,
     forced_frame_rate: bool,
     actions_since_timeout_check: u32,
+    deterministic_max_timeout_checks: Option<u32>,
+    deterministic_timeout_checks_used: Cell<u32>,
+    deterministic_timed_out: Cell<bool>,
 
     frame_phase: FramePhase,
 
@@ -2024,6 +2027,9 @@ impl Player {
 
     #[instrument(level = "debug", skip_all)]
     pub fn run_frame(&mut self) {
+        if self.deterministic {
+            self.deterministic_timeout_checks_used.set(0);
+        }
         let frame_time = self.frame_time(750_000_000.0);
         let frame_time = Duration::from_nanos(frame_time as u64);
         let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
@@ -2079,6 +2085,9 @@ impl Player {
     /// When `render` is `false`, skips final draw submission (via `render_no_draw`)
     /// for high-speed headless fast-forward and rollback resimulation.
     pub fn step_frame(&mut self, dt_ms: f64, render: bool) {
+        self.deterministic_timeout_checks_used.set(0);
+        self.deterministic_timed_out.set(false);
+        self.actions_since_timeout_check = 0;
         let dt_ms = if dt_ms.is_finite() && dt_ms > 0.0 {
             dt_ms
         } else {
@@ -2462,6 +2471,9 @@ impl Player {
                 frame_rate: &mut this.frame_rate,
                 forced_frame_rate: this.forced_frame_rate,
                 actions_since_timeout_check: &mut this.actions_since_timeout_check,
+                deterministic_max_timeout_checks: this.deterministic_max_timeout_checks,
+                deterministic_timeout_checks_used: &this.deterministic_timeout_checks_used,
+                deterministic_timed_out: &this.deterministic_timed_out,
                 frame_phase: &mut this.frame_phase,
                 stub_tracker: &mut this.stub_tracker,
                 stream_manager,
@@ -2664,6 +2676,14 @@ impl Player {
 
     pub fn max_execution_duration(&self) -> Duration {
         self.max_execution_duration
+    }
+
+    pub fn set_deterministic_max_timeout_checks(&mut self, max_checks: Option<u32>) {
+        self.deterministic_max_timeout_checks = max_checks;
+    }
+
+    pub fn deterministic_execution_timed_out(&self) -> bool {
+        self.deterministic_timed_out.get()
     }
 
     pub fn set_max_execution_duration(&mut self, max_execution_duration: Duration) {
@@ -3273,6 +3293,11 @@ impl PlayerBuilder {
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,
                 actions_since_timeout_check: 0,
+                deterministic_max_timeout_checks: self
+                    .deterministic_config
+                    .and_then(|cfg| cfg.max_timeout_checks),
+                deterministic_timeout_checks_used: Cell::new(0),
+                deterministic_timed_out: Cell::new(false),
 
                 // Input
                 input: InputManager::new(self.gamepad_button_mapping),

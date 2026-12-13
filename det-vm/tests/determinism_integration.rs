@@ -1526,3 +1526,68 @@ fn rebuild_from_save_state_rejects_frame_index_beyond_recipe_and_evicts_sol_cach
         vec![("ruffle.det/movie/save".to_string(), vec![0, 0xBF, 9, 8, 7])]
     );
 }
+
+#[test]
+fn deterministic_op_count_limit_terminates_infinite_loop_cleanly() {
+    // Minimal AVM1 SWF whose frame 1 executes `Action::Jump(-5)` (infinite loop).
+    let header = Header {
+        compression: Compression::None,
+        version: 8,
+        stage_size: Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(200.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(200.0),
+        },
+        frame_rate: Fixed8::from_f32(30.0),
+        num_frames: 1,
+    };
+    let infinite_loop_actions: [u8; 6] = [0x99, 0x02, 0x00, 0xFB, 0xFF, 0x00];
+    let tags = vec![
+        Tag::SetBackgroundColor(Color::WHITE),
+        Tag::DoAction(&infinite_loop_actions),
+        Tag::ShowFrame,
+    ];
+    let mut swf_bytes = Vec::new();
+    write_swf(&header, &tags, &mut swf_bytes).expect("write infinite loop SWF");
+
+    let cfg = DeterministicConfig::new(0x100F_100F, 1_700_000_000_000)
+        .with_fixed_fps(Some(30.0))
+        .with_max_timeout_checks(Some(5));
+
+    let mut vm_a = DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into())
+        .expect("boot infinite loop vm A");
+    let mut vm_b = DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into())
+        .expect("boot infinite loop vm B");
+
+    vm_a.step_frame(&[], true);
+    vm_b.step_frame(&[], true);
+
+    assert!(
+        vm_a.did_last_frame_hit_op_limit(),
+        "infinite-loop SWF must deterministically hit max_timeout_checks"
+    );
+    assert!(vm_b.did_last_frame_hit_op_limit());
+    assert_eq!(vm_a.logical_state_hash(), vm_b.logical_state_hash());
+}
+
+#[test]
+fn logical_state_hash_is_invariant_between_render_true_and_false() {
+    let swf_bytes = repo_swf("avm2/bitmapdata_draw/test.swf");
+    let cfg = DeterministicConfig::new(0x9988_7766, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+    let mut vm_rendered =
+        DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into()).unwrap();
+    let mut vm_headless =
+        DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into()).unwrap();
+
+    for f in 0..10 {
+        vm_rendered.step_frame(&[], true);
+        vm_headless.step_frame(&[], false);
+        assert_eq!(
+            vm_rendered.logical_state_hash(),
+            vm_headless.logical_state_hash(),
+            "logical_state_hash must match between render:true and render:false at frame {}",
+            f + 1
+        );
+    }
+}

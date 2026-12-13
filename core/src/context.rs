@@ -53,6 +53,7 @@ use ruffle_render::commands::{CommandHandler, CommandList};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -224,6 +225,15 @@ pub struct UpdateContext<'gc> {
     /// Amount of actions performed since the last timeout check
     pub actions_since_timeout_check: &'gc mut u32,
 
+    /// Optional deterministic per-frame script timeout-check budget (`None` = unlimited).
+    pub deterministic_max_timeout_checks: Option<u32>,
+
+    /// Deterministic script timeout checks consumed during the current frame.
+    pub deterministic_timeout_checks_used: &'gc Cell<u32>,
+
+    /// Set to `true` whenever a deterministic script op-budget breach occurs in the current frame.
+    pub deterministic_timed_out: &'gc Cell<bool>,
+
     /// The current frame processing phase.
     ///
     /// If we are not doing frame processing, then this is `FramePhase::Enter`.
@@ -276,11 +286,23 @@ impl<'gc> UpdateContext<'gc> {
         }
     }
 
-    /// Returns whether the wall-clock execution time limit has been exceeded.
-    /// Always `false` in deterministic mode so fast/slow machines never diverge on script timeouts.
+    /// Returns whether the execution limit has been exceeded.
+    /// In deterministic mode this never consults a wall clock; if `deterministic_max_timeout_checks`
+    /// is configured, it enforces a 100% deterministic per-frame op-check budget instead.
     #[inline]
     pub fn is_execution_timed_out(&self, limit: Duration) -> bool {
         if self.deterministic {
+            if let Some(max_checks) = self.deterministic_max_timeout_checks {
+                let used = self
+                    .deterministic_timeout_checks_used
+                    .get()
+                    .saturating_add(1);
+                self.deterministic_timeout_checks_used.set(used);
+                if used > max_checks {
+                    self.deterministic_timed_out.set(true);
+                    return true;
+                }
+            }
             false
         } else if let Some(start) = self.update_start {
             start.elapsed() >= limit

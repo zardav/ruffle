@@ -103,7 +103,8 @@ export type ReplayInputEventBase =
     | { kind: "key_up"; code: string; key: string; location: number }
     | { kind: "text_input"; codepoint: number }
     | { kind: "focus_gained" }
-    | { kind: "focus_lost" };
+    | { kind: "focus_lost" }
+    | { kind: "text_control"; code: number };
 
 export type ReplayInputEvent = ReplayInputEventBase & {
     /** Optional netplay player slot (`0..255`, default `0`). Preserved in `RFRP` TLV `0x0003`. */

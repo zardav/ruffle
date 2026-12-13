@@ -12,7 +12,9 @@ import {
     countDirtyPages,
     decodeFramePacket,
     decodeSaveStateSols,
+    TEXT_CONTROL_CODE,
     diffRgbaFrames,
+    mapWebKeyToTextControl,
     encodeInputBatch,
     encodePageDeltaRaw,
     encodeReplayEnvelope,
@@ -4432,5 +4434,133 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
         ctrlA.destroy();
         ctrlB.destroy();
+    });
+
+    it("Round 6: TextControl codec/mapping, seekReplay after takeOverReplay, setPlaybackSpeed bounds, render-invariant logical hash, and effective rawMemLen", async function () {
+        // 1. mapWebKeyToTextControl + binary round-trip for TextControl (tag 10)
+        assert.strictEqual(
+            mapWebKeyToTextControl("Backspace", "Backspace", false, false),
+            TEXT_CONTROL_CODE.Backspace,
+        );
+        assert.strictEqual(
+            mapWebKeyToTextControl("Delete", "Delete", true, false),
+            TEXT_CONTROL_CODE.DeleteWord,
+        );
+        assert.strictEqual(
+            mapWebKeyToTextControl("ArrowLeft", "ArrowLeft", true, true),
+            TEXT_CONTROL_CODE.SelectLeftWord,
+        );
+        assert.strictEqual(
+            mapWebKeyToTextControl("ر", "KeyV", true, false),
+            TEXT_CONTROL_CODE.Paste,
+            "Ctrl+KeyV must map to Paste regardless of keyboard layout",
+        );
+        assert.strictEqual(
+            mapWebKeyToTextControl("a", "KeyA", false, false),
+            null,
+        );
+
+        const tcEvents: ReplayInputEvent[] = [
+            { kind: "text_input", codepoint: 0x41 },
+            { kind: "text_control", code: TEXT_CONTROL_CODE.Backspace },
+            { kind: "text_control", code: TEXT_CONTROL_CODE.SelectAll },
+            { kind: "text_control", code: TEXT_CONTROL_CODE.Enter },
+        ];
+        const batch = encodeInputBatch(tcEvents);
+        assert.ok(batch.byteLength > 0);
+        const encReplay = await encodeReplayEnvelope({
+            wasmBuildId: "r6-test",
+            ruffleCommit: "r6",
+            swfSha256Hex: "11".repeat(32),
+            seed: 42n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            totalFrames: 4,
+            initialSols: [],
+            checkpoints: [],
+            events: tcEvents.map((ev, i) => ({
+                frame: i,
+                player_id: 0,
+                event: ev,
+            })),
+        });
+        const parsedReplay = await parseReplayEnvelope(encReplay);
+        assert.deepStrictEqual(
+            (parsedReplay.header.stamped_events ?? []).map((s) => s.event),
+            tcEvents,
+        );
+
+        // 2. setPlaybackSpeed validation (RangeError + [0.1, 16] clamp)
+        const swfPath = path.join(repoRoot, "tests/tests/swfs/avm2/bitmapdata_draw/test.swf");
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const cfgBase = {
+            seed: 9001n,
+            startEpochMs: 1_700_000_000_000,
+            fixedFps: 60,
+            wasmLoader: makeNodeWasmLoader(),
+        };
+        const ctrl = new DeterministicController();
+        ctrl.configureDeterminism(cfgBase);
+        await ctrl.loadSwf(swfBytes);
+
+        assert.throws(() => ctrl.setPlaybackSpeed(0), RangeError);
+        assert.throws(() => ctrl.setPlaybackSpeed(-2), RangeError);
+        assert.throws(() => ctrl.setPlaybackSpeed(Number.NaN), RangeError);
+        assert.throws(() => ctrl.setPlaybackSpeed(Number.POSITIVE_INFINITY), RangeError);
+        ctrl.setPlaybackSpeed(0.01);
+        assert.strictEqual(ctrl.getPlaybackSpeed(), 0.1);
+        ctrl.setPlaybackSpeed(9999);
+        assert.strictEqual(ctrl.getPlaybackSpeed(), 16);
+        ctrl.setPlaybackSpeed(1);
+
+        // 3. Headless (render:false) vs rendered (render:true) logical_state_hash invariance
+        const ctrlHeadless = new DeterministicController();
+        ctrlHeadless.configureDeterminism(cfgBase);
+        await ctrlHeadless.loadSwf(swfBytes);
+        for (let f = 0; f < 8; f++) {
+            ctrl.stepFrame([], { render: true });
+            ctrlHeadless.stepFrame([], { render: false });
+            assert.strictEqual(
+                ctrl.getLogicalStateHash(),
+                ctrlHeadless.getLogicalStateHash(),
+                `Logical hash must match on frame ${f + 1} between render:true and render:false`,
+            );
+        }
+
+        // 4. seekReplay() after takeOverReplay() resets takenOver:false cleanly
+        const rpBytes = await ctrl.exportReplay();
+        await ctrl.loadReplay(rpBytes);
+        await ctrl.seekReplay(4);
+        ctrl.takeOverReplay();
+        assert.strictEqual(ctrl.getReplayState().takenOver, true);
+        await ctrl.seekReplay(2);
+        assert.strictEqual(
+            ctrl.getReplayState().takenOver,
+            false,
+            "seekReplay() after takeOverReplay() must restore replay mode",
+        );
+        ctrl.playReplay();
+        assert.strictEqual(ctrl.getReplayState().playing, true);
+        ctrl.pauseReplay();
+
+        // 5. saveStateDelta writes effective targetLen to RFSS.rawMemLen
+        const saveBytes = await ctrl.saveStateDelta({ preserveLiveState: true });
+        const parsedSave = parseSaveStateEnvelope(saveBytes);
+        assert.ok(parsedSave.header.raw_mem_len > 0);
+        assert.ok(parsedSave.pageDeltaGz !== null);
+        const rawDelta = await gzipDecompress(parsedSave.pageDeltaGz!);
+        const deltaTargetLen = new DataView(
+            rawDelta.buffer,
+            rawDelta.byteOffset,
+            4,
+        ).getUint32(0, true);
+        assert.strictEqual(
+            parsedSave.header.raw_mem_len,
+            deltaTargetLen,
+            "RFSS.raw_mem_len must match pageDelta effective targetLen",
+        );
+
+        ctrl.destroy();
+        ctrlHeadless.destroy();
     });
 });

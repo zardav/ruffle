@@ -423,6 +423,15 @@ impl WasmDeterministicVm {
         self.inner.sol_count() as u32
     }
 
+    pub fn set_max_timeout_checks(&mut self, max_checks: u32) {
+        self.inner
+            .set_max_timeout_checks(if max_checks == 0 { None } else { Some(max_checks) });
+    }
+
+    pub fn did_last_frame_hit_op_limit(&self) -> bool {
+        self.inner.did_last_frame_hit_op_limit()
+    }
+
     pub fn export_sols_json(&mut self) -> Result<String, JsValue> {
         let sols = self.inner.export_sols();
         serde_json::to_string(&sols).map_err(|e| JsValue::from_str(&e.to_string()))

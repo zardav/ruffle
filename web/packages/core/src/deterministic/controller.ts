@@ -1206,8 +1206,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
             // Capture the page delta BEFORE reading `.sol` JSON so `export_sols_json()`
             // allocations inside WASM linear memory never pollute the saved snapshot or live RAM.
             const memView = new Uint8Array(binding.memory.buffer);
-            rawMemLen = memView.byteLength;
+            const preExportMemLen = memView.byteLength;
             const encoded = encodePageDeltaRaw(this.#baselineT0, memView);
+            rawMemLen = encoded.targetLen;
             raw = encoded.raw;
             stateHash = encoded.stateHash;
 
@@ -1217,11 +1218,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 >;
             }
 
-            if (!preserveLiveState && solCount !== 0) {
-                // Scrub any WASM heap/shadow-stack allocations caused by `export_sols_json()`.
+            if (!preserveLiveState && (solCount !== 0 || mustForceShrink)) {
+                // Scrub any WASM heap/shadow-stack allocations caused by `export_sols_json()`
+                // and force a clean shrink-reboot if an earlier sync preview grew WASM memory.
                 if (
                     !mustForceShrink &&
-                    binding.memory.buffer.byteLength === rawMemLen
+                    binding.memory.buffer.byteLength === preExportMemLen
                 ) {
                     applyPageDeltaToWasmMemory(
                         this.#baselineT0,
@@ -1450,6 +1452,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     //     64 KB-aligned WASM memory size required for `targetLen`.
                     if (
                         (t0ConfigMismatch ||
+                            this.#memoryGrewDuringSyncPreview ||
                             binding.memory.buffer.byteLength >
                                 alignedTargetLen) &&
                         this.#config
@@ -2040,6 +2043,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         let active = this.#requireReady();
                         if (
                             (vmMaybePoisoned ||
+                                this.#memoryGrewDuringSyncPreview ||
                                 active.binding.memory.buffer.byteLength >
                                     alignedTargetLen) &&
                             this.#config
@@ -2114,6 +2118,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 true,
                             );
                         }
+                        this.#replayTakenOver = false;
+                        this.#pendingLiveInputs = [];
+                        this.#bridge.clearHeldInputs();
                         this.#lastSeekUsedCheckpoint = true;
                         return;
                     } catch (err) {
@@ -2127,6 +2134,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
             this.#lastSeekUsedCheckpoint = false;
             await this.#rebuildToFrame(this.#loadedReplay, clamped);
+            this.#replayTakenOver = false;
+            this.#pendingLiveInputs = [];
+            this.#bridge.clearHeldInputs();
         });
     }
 
@@ -2142,13 +2152,15 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     /**
-     * Sets the live playback speed multiplier for `startLiveLoop()` (e.g. `0.25`, `0.5`, `1`, `2`, `4`).
+     * Sets the live playback speed multiplier for `startLiveLoop()` (clamped to `[0.1, 16]`).
+     * Throws `RangeError` for non-finite or `<= 0` values.
      * Audio output is automatically muted when `speed !== 1` to avoid pitch/buffer artifacts.
      */
     setPlaybackSpeed(speed: number): void {
-        if (Number.isFinite(speed) && speed > 0) {
-            this.#playbackSpeed = speed;
+        if (!Number.isFinite(speed) || speed <= 0) {
+            throw new RangeError(`Invalid playback speed: ${speed}`);
         }
+        this.#playbackSpeed = Math.max(0.1, Math.min(16, speed));
     }
 
     getPlaybackSpeed(): number {
@@ -2780,8 +2792,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
      *   imported saves are persisted in Layer-1 `RFRP` replays, cross-version `RFSS` save
      *   states, and live `SharedObject.getLocal()` handles.
      * - **Mid-session (`frame > 0`)**: writes directly into the in-memory storage backend
-     *   (affects live / Layer-2 save states and unopened `SharedObject` handles only; does
-     *   not mutate Layer-1 `RFRP` recipes or already-cached `SharedObject` instances).
+     *   and evicts live AVM1/AVM2 `SharedObject` caches (`Player::evict_shared_objects`) so
+     *   subsequent `SharedObject.getLocal()` reads observe the imported data immediately
+     *   (does not retroactively mutate Layer-1 `RFRP` recipes).
      */
     async importSols(
         sols: Array<[string, Uint8Array | number[]]>,
@@ -3249,7 +3262,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#accumulatorMs += dt * speed;
 
                 let steps = 0;
-                const maxSteps = Math.max(1, Math.ceil(speed * 4));
+                const maxSteps = Math.min(64, Math.max(1, Math.ceil(speed * 4)));
                 const playAudio = Math.abs(speed - 1) < 1e-6;
                 try {
                     while (this.#accumulatorMs >= frameMs && steps < maxSteps) {

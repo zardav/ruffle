@@ -2,8 +2,9 @@
 
 use crate::backends::{
     CaptureFsCommandHandle, CaptureFsCommandProvider, CaptureLogBackend, CaptureLogHandle,
-    ProxyRenderBackend, ProxyRenderHandle, SyncAudioBackend, SyncAudioHandle,
-    TrackedStorageBackend, TrackedStorageHandle, VirtualNavigatorBackend, VirtualNavigatorHandle,
+    DeterministicUiBackend, ProxyRenderBackend, ProxyRenderHandle, SyncAudioBackend,
+    SyncAudioHandle, TrackedStorageBackend, TrackedStorageHandle, VirtualNavigatorBackend,
+    VirtualNavigatorHandle,
 };
 use crate::format::{
     REPLAY_FORMAT_VERSION, ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent,
@@ -13,7 +14,6 @@ use crate::format::{
     format_hex_bytes, format_hex_u64, xxhash64,
 };
 use serde::Serialize;
-use ruffle_core::backend::ui::NullUiBackend;
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::determinism::{DeterministicScopeGuard, VirtualClock};
 use ruffle_core::{DeterministicConfig, Player, PlayerBuilder};
@@ -213,7 +213,7 @@ impl DeterministicVm {
             .with_navigator(navigator)
             .with_log(log_backend)
             .with_fs_commands(Box::new(fscommand_provider))
-            .with_ui(NullUiBackend::new())
+            .with_ui(DeterministicUiBackend::new())
             .with_autoplay(true)
             .build();
 
@@ -410,21 +410,23 @@ impl DeterministicVm {
             .unwrap_or(self.config.start_epoch_ms);
         drop(lock);
 
-        let render_digest = self.render_handle.last_render_digest();
         let (shape_count, bitmap_count) = self.render_handle.resource_counts();
         let audio_digest = self.audio_handle.last_audio_digest();
         let (sol_count, sols_digest) = self.storage_handle.hash_sols(self.config.seed);
 
-        let mut buf = [0u8; 64];
+        // Intentionally exclude `last_render_digest` from `logical_state_hash` so headless
+        // (`render: false`) and rendered (`render: true`) peers report identical logical hashes
+        // on every frame; callers wanting render verification read `last_render_digest()` /
+        // `getLastFrameDigests()`.
+        let mut buf = [0u8; 56];
         buf[0..4].copy_from_slice(&self.frame_index.to_le_bytes());
         buf[4..8].copy_from_slice(&sol_count.to_le_bytes());
         buf[8..16].copy_from_slice(&elapsed_ms.to_bits().to_le_bytes());
         buf[16..24].copy_from_slice(&epoch_ms.to_le_bytes());
         buf[24..32].copy_from_slice(&u64::from(rng_u).to_le_bytes());
         buf[32..40].copy_from_slice(&rng_crypto.to_le_bytes());
-        buf[40..48].copy_from_slice(&render_digest.to_le_bytes());
-        buf[48..56].copy_from_slice(&audio_digest.to_le_bytes());
-        buf[56..64].copy_from_slice(&sols_digest.to_le_bytes());
+        buf[40..48].copy_from_slice(&audio_digest.to_le_bytes());
+        buf[48..56].copy_from_slice(&sols_digest.to_le_bytes());
         self.last_logical_state_hash = xxhash64(&buf, self.config.seed ^ 0x5246_4C53);
         self.last_virtual_elapsed_ms = elapsed_ms;
         self.last_virtual_epoch_ms = epoch_ms;
@@ -433,8 +435,26 @@ impl DeterministicVm {
         self.last_sol_count = sol_count as usize;
     }
 
+    /// Configures an optional deterministic per-frame script timeout-check budget
+    /// (`None` = unlimited, `Some(n)` = abort infinite loops after `n` checks per frame).
+    pub fn set_max_timeout_checks(&mut self, max_checks: Option<u32>) {
+        self.config.max_timeout_checks = max_checks;
+        self.player
+            .lock()
+            .unwrap()
+            .set_deterministic_max_timeout_checks(max_checks);
+    }
+
+    /// Returns `true` if the most recently executed frame hit the deterministic op-count cap.
+    pub fn did_last_frame_hit_op_limit(&self) -> bool {
+        self.player
+            .lock()
+            .unwrap()
+            .deterministic_execution_timed_out()
+    }
+
     /// Returns the cached deterministic 64-bit logical state digest over frame index,
-    /// virtual clock, PRNG state, render command digest, audio digest, and `.sol` SharedObjects.
+    /// virtual clock, PRNG state, audio digest, and `.sol` SharedObjects (render-invariant).
     /// Reading this field writes zero bytes to WASM linear memory (no heap or shadow-stack
     /// mutation), so observing `getLogicalStateHash()` never perturbs raw `getStateHash()`.
     pub fn logical_state_hash(&self) -> u64 {

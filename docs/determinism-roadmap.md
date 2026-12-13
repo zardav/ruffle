@@ -154,3 +154,34 @@ For the current architecture, binary formats (`RFRP` / `RFSS` / `RFD2`), and imp
 
 ### One-Call SWF Determinism & Compatibility Auditor (`auditSwfDeterminism()`)
 - Forward non-fatal compatibility diagnostics out-of-band (missing virtual asset URLs, Stage3D/PixelBender/bitmap-filter usage, `ExternalInterface` calls, `LocalConnection`/socket attempts) using the same zero-perturbation `Symbol.for("ruffle.det.hostCallbacks")` pattern as `traceObserver` for automated catalog-wide SWF triage.
+
+
+---
+
+## 10. Autonomous Bug-Finding & Next-Gen Testing Strategy
+
+To catch subtle determinism, rendering, memory, and state-machine bugs automatically without waiting for manual code reviews:
+
+### 1. Model-Based Randomized API State-Machine Testing (Stateful Property Testing)
+- Drive `DeterministicController` with a seeded random sequence of 50–200 arbitrary API calls (`stepFrame`, `stepFrames`, `stepUntil`, `stepUntilAsync`, `saveStateDelta({ includeRecipe, preserveLiveState })`, `loadStateDelta`, `exportReplay`, `loadReplay`, `seekReplay`, `playReplay`, `pauseReplay`, `takeOverReplay`, `rollbackAndResimulate`, `seekLiveFrame`, `rewindFrames`, `importSols`, `renderFrameRgba`, `setPlaybackSpeed`) against a **simple shadow oracle** (a fresh reference controller replaying canonical recorded inputs from frame 0).
+- After *every single transition*, assert all global invariants: `logicalStateHash === oracle.logicalStateHash`, `frameIndex === oracle.frameIndex`, `takenOver` / `playing` / `historyStartFrame` consistency, zero WASM memory drift on pure observers, and no leaked held inputs.
+- Automatically catches transition-interaction bugs like `takeOverReplay() -> seekReplay()` or `stepUntil` growth -> `saveStateDelta` -> `loadStateDelta` on the first run.
+
+### 2. Automated Differential Rendering Oracle (`SoftCanvas` vs `CanvasAudioBridge` vs Upstream Ruffle)
+- Render the same frame of high-complexity visual SWFs (`acid-blend`, `acid-color`, `cab_mask_alpha`, `masks_test`, radial/elliptical gradients, hairline strokes) through all three renderers: CPU `SoftCanvas` (`renderFrameRgba`), `CanvasAudioBridge` (`<canvas>`), and standard upstream Ruffle WebGL/Canvas2D.
+- Compute per-SWF SSIM / MAE / `diffRgbaFrames()` budgets in CI; fail whenever a code change regresses pixel error above the recorded baseline. Automatically catches rendering parity bugs (hairlines, focal gradients, blend modes, alpha masks) visually without human eyes.
+
+### 3. WASM-vs-Native 3-Way Cross-Target Parity (`x86_64` vs `ARM64` vs `wasm32`)
+- Extend `.github/workflows/det_web_corpus.yml`'s `x86_64` vs `ARM64` comparison to also ingest the `wasm32` browser hash manifest from Playwright so all three targets (`native x86_64`, `native ARM64`, `browser wasm32`) are diffed bit-for-bit on every Tier 1 SWF (flagging any `libm`, FMA, `usize` 32-vs-64 bit, or `hashbrown` SIMD width divergence immediately).
+
+### 4. Structured Coverage-Guided Fuzzing (`cargo-fuzz` / `libFuzzer`) & Rust↔JS Differential Codec Testing
+- Add continuous `cargo-fuzz` targets for `RFRP`, `RFSS`, `RFD2`, `PageDeltaCodec`, and `unpack_assets_bundle` with `ASAN`/`UBSAN` and a strict 32 MB allocator cap to catch integer overflows, panics, and memory amplification bugs.
+- Pair with a differential harness that feeds the exact same 1,000 mutated buffers to *both* Rust `det-vm` and JS `codec.ts`, asserting identical accept/reject decisions and byte-identical re-encoded output (would automatically catch Rust-vs-JS strictness mismatches like UTF-8 TLV handling or varuint bounds).
+
+### 5. Deterministic Non-Determinism Detector (Static + Runtime Guardrails)
+- **Static CI lint**: Fail PRs if any new unguarded `Instant::now`, `SystemTime::now`, `Utc::now`, `Local::now`, `HashMap::iter`, `HashSet::iter`, `as_ptr() as usize`, `thread_rng`, or `Math.random` enters `core/src` or `det-vm/src` without an explicit `// det-allow:` annotation.
+- **Allocator-perturbation torture test**: Run Peer A normally while Peer B injects adversarial observer calls (`getStateHash`, `getLogicalStateHash`, `renderFrameRgba`, `exportSols`, `saveStateDelta({ preserveLiveState: true })`, `traceObserver`, `stepUntilAsync`) on every single frame — asserting `Peer A.getStateHash() === Peer B.getStateHash()` (raw WASM linear memory!) and `Peer A.wasmBytes === Peer B.wasmBytes` at every frame.
+
+### 6. Long-Horizon Real-Game Soak & Chaos Testing (Memory Leak, GC & rAF Jitter)
+- Run 10,000-frame soaks on real Flash games with synthetic chaotic browser conditions in Playwright: randomized `rAF` frame deltas (4 ms–250 ms), sudden `visibilitychange` / `blur` mid-keypress, dynamic CSS container resizes (`object-fit: contain/cover` + DPR 1x↔2x), and simulated network/rollback bursts every 15 frames.
+- Assert bounded `getMemoryStats().wasmBytes`, bounded `dirtyPages`, zero leaked `shapes`/`bitmaps`, and bit-exact frame-10,000 replay equivalence.

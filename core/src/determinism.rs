@@ -29,6 +29,12 @@ pub struct DeterministicConfig {
 
     /// Fixed timezone offset in seconds east of UTC (default: `0` = UTC).
     pub timezone_offset_secs: i32,
+
+    /// Optional deterministic per-frame script timeout-check budget (each check corresponds
+    /// to 2,000 AVM1 actions or 10,000 AVM2 jump-backs/ops). `None` disables script timeouts
+    /// in deterministic mode; `Some(n)` terminates infinite-loop SWFs deterministically after
+    /// `n` checks per frame without consulting any wall clock.
+    pub max_timeout_checks: Option<u32>,
 }
 
 impl DeterministicConfig {
@@ -38,6 +44,7 @@ impl DeterministicConfig {
             start_epoch_ms,
             fixed_fps: None,
             timezone_offset_secs: 0,
+            max_timeout_checks: None,
         }
     }
 
@@ -48,6 +55,11 @@ impl DeterministicConfig {
 
     pub fn with_timezone_offset_secs(mut self, offset_secs: i32) -> Self {
         self.timezone_offset_secs = offset_secs;
+        self
+    }
+
+    pub fn with_max_timeout_checks(mut self, max_checks: Option<u32>) -> Self {
+        self.max_timeout_checks = max_checks;
         self
     }
 }

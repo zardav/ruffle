@@ -21,6 +21,11 @@ use ruffle_core::backend::navigator::{
 };
 use ruffle_core::backend::log::LogBackend;
 use ruffle_core::backend::storage::StorageBackend;
+use ruffle_core::backend::ui::{
+    DialogResultFuture, FileFilter, FontDefinition, FullscreenError, LanguageIdentifier,
+    MouseCursor, MultiDialogResultFuture, NullUiBackend, UiBackend,
+};
+use ruffle_core::font::FontQuery;
 use ruffle_core::external::FsCommandProvider;
 use ruffle_core::impl_audio_mixer_backend;
 use ruffle_core::loader::Error as LoaderError;
@@ -1515,9 +1520,23 @@ fn sample_fill_style(
         } => {
             let t = if let Some(inv) = matrix.invert() {
                 let (gx, gy) = inv.apply(local_x, local_y);
-                let nx = gx / 819.2 - *focal_point;
-                let ny = gy / 819.2;
-                (nx * nx + ny * ny).sqrt()
+                let x = gx / 819.2;
+                let y = gy / 819.2;
+                let f = focal_point.clamp(-0.999, 0.999);
+                let dx = x - f;
+                let dy = y;
+                let a = dx * dx + dy * dy;
+                if a <= 1e-12 {
+                    0.0
+                } else {
+                    // Exact unit-circle ray intersection from focal point (f, 0) through (x, y):
+                    // solve |(f, 0) + s*(dx, dy)|^2 = 1 => t = 1/s = a / (-f*dx + sqrt((f*dx)^2 - a*(f^2 - 1)))
+                    let b_half = f * dx;
+                    let c = f * f - 1.0;
+                    let disc = (b_half * b_half - a * c).max(0.0).sqrt();
+                    let denom = -b_half + disc;
+                    if denom > 1e-12 { a / denom } else { 1.0 }
+                }
             } else {
                 0.0
             };
@@ -2037,7 +2056,14 @@ fn rasterize_commands(
                                 continue;
                             }
                             let subpaths = flatten_ops(ops, m, *is_closed);
-                            let half_w = (width.max(1.0) * scale.max(0.5)) * 0.5;
+                            // SWF width == 0 is a scale-invariant 1px hairline; positive widths
+                            // scale proportionally in local space without inflating thin strokes.
+                            let screen_w = if *width <= 0.0 {
+                                1.0
+                            } else {
+                                (*width * scale).max(1.0)
+                            };
+                            let half_w = screen_w * 0.5;
                             let (stroke_color, is_premul) = sample_fill_style(
                                 style,
                                 0.0,
@@ -3114,6 +3140,115 @@ impl FsCommandProvider for CaptureFsCommandProvider {
     }
 }
 
+/// Deterministic UI backend backed by an in-VM clipboard string stored strictly
+/// inside Rust/WASM linear memory (never reading host OS clipboard), so `EditText`
+/// `Copy`/`Cut`/`Paste` works deterministically and snapshots cleanly with page deltas.
+pub struct DeterministicUiBackend {
+    inner: NullUiBackend,
+    clipboard: String,
+}
+
+impl DeterministicUiBackend {
+    pub fn new() -> Self {
+        Self {
+            inner: NullUiBackend::new(),
+            clipboard: String::new(),
+        }
+    }
+}
+
+impl Default for DeterministicUiBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiBackend for DeterministicUiBackend {
+    fn mouse_visible(&self) -> bool {
+        self.inner.mouse_visible()
+    }
+
+    fn set_mouse_visible(&mut self, visible: bool) {
+        self.inner.set_mouse_visible(visible);
+    }
+
+    fn set_mouse_cursor(&mut self, cursor: MouseCursor) {
+        self.inner.set_mouse_cursor(cursor);
+    }
+
+    fn clipboard_content(&mut self) -> String {
+        self.clipboard.clone()
+    }
+
+    fn set_clipboard_content(&mut self, content: String) {
+        self.clipboard = content;
+    }
+
+    fn set_fullscreen(&mut self, is_full: bool) -> Result<(), FullscreenError> {
+        self.inner.set_fullscreen(is_full)
+    }
+
+    fn display_root_movie_download_failed_message(&self, invalid_swf: bool, fetch_error: String) {
+        self.inner
+            .display_root_movie_download_failed_message(invalid_swf, fetch_error);
+    }
+
+    fn message(&self, message: &str) {
+        self.inner.message(message);
+    }
+
+    fn display_unsupported_video(&self, url: url::Url) {
+        self.inner.display_unsupported_video(url);
+    }
+
+    fn load_device_font(&self, query: &FontQuery, register: &mut dyn FnMut(FontDefinition)) {
+        self.inner.load_device_font(query, register);
+    }
+
+    fn sort_device_fonts(
+        &self,
+        query: &FontQuery,
+        register: &mut dyn FnMut(FontDefinition),
+    ) -> Vec<FontQuery> {
+        self.inner.sort_device_fonts(query, register)
+    }
+
+    fn open_virtual_keyboard(&self) {
+        self.inner.open_virtual_keyboard();
+    }
+
+    fn close_virtual_keyboard(&self) {
+        self.inner.close_virtual_keyboard();
+    }
+
+    fn language(&self) -> LanguageIdentifier {
+        self.inner.language()
+    }
+
+    fn display_file_open_dialog(&mut self, filters: Vec<FileFilter>) -> Option<DialogResultFuture> {
+        self.inner.display_file_open_dialog(filters)
+    }
+
+    fn display_file_open_dialog_multiple(
+        &mut self,
+        filters: Vec<FileFilter>,
+    ) -> Option<MultiDialogResultFuture> {
+        self.inner.display_file_open_dialog_multiple(filters)
+    }
+
+    fn close_file_dialog(&mut self) {
+        self.inner.close_file_dialog();
+    }
+
+    fn display_file_save_dialog(
+        &mut self,
+        file_name: String,
+        domain: String,
+    ) -> Option<DialogResultFuture> {
+        self.inner.display_file_save_dialog(file_name, domain)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3558,5 +3693,53 @@ mod tests {
         // LinearRGB midpoint at t=0.5 is perceptual ~188 (brighter than sRGB midpoint 128)
         let linear_mid = sample_gradient(&stops, 0.5, 0, 1);
         assert!(linear_mid.r > 180 && linear_mid.r < 195, "linear midpoint r={}", linear_mid.r);
+    }
+
+    #[test]
+    fn soft_canvas_focal_radial_gradient_keeps_fixed_unit_outer_circle() {
+        let style = ProxyFillStyle::RadialGradient {
+            matrix: ProxyMatrix {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
+            stops: vec![
+                ProxyGradientStop {
+                    ratio: 0.0,
+                    color: ProxyColor { r: 0, g: 0, b: 0, a: 255 },
+                },
+                ProxyGradientStop {
+                    ratio: 1.0,
+                    color: ProxyColor { r: 255, g: 255, b: 255, a: 255 },
+                },
+            ],
+            focal_point: 0.5,
+            spread: 0,
+            interpolation: 0,
+        };
+        let ct = ProxyColorTransform::default();
+        let bitmaps = BTreeMap::new();
+        // At focal point (0.5 * 819.2, 0), t == 0 -> black
+        let (at_focal, _) = sample_fill_style(&style, 409.6, 0.0, ct, &bitmaps);
+        assert_eq!(at_focal.r, 0, "focal point must sample t=0");
+        // Both outer circle edges (-819.2, 0) and (+819.2, 0) must sample t=1 -> white
+        let (at_right_edge, _) = sample_fill_style(&style, 819.2, 0.0, ct, &bitmaps);
+        let (at_left_edge, _) = sample_fill_style(&style, -819.2, 0.0, ct, &bitmaps);
+        assert_eq!(at_right_edge.r, 255, "right unit-circle edge must sample t=1");
+        assert_eq!(at_left_edge.r, 255, "left unit-circle edge must sample t=1");
+        // Midpoint between focal (0.5) and right edge (1.0) is 0.75 -> t == 0.5 (~128)
+        let (at_mid_right, _) = sample_fill_style(&style, 0.75 * 819.2, 0.0, ct, &bitmaps);
+        assert!((i16::from(at_mid_right.r) - 128).abs() <= 2, "got r={}", at_mid_right.r);
+    }
+
+    #[test]
+    fn deterministic_ui_backend_clipboard_stays_in_vm() {
+        let mut ui = DeterministicUiBackend::new();
+        assert_eq!(ui.clipboard_content(), "");
+        ui.set_clipboard_content("det-clipboard".to_string());
+        assert_eq!(ui.clipboard_content(), "det-clipboard");
     }
 }

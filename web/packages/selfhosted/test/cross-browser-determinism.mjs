@@ -62,6 +62,13 @@ const BROWSERS = getArg(
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+const CORPUS_DIR_RAW = getArg("--corpus=", "RUFFLE_CORPUS_DIR", "");
+const CORPUS_DIR = CORPUS_DIR_RAW ? path.resolve(CORPUS_DIR_RAW) : "";
+const SOAK_FRAMES = Math.max(
+    10,
+    Number.parseInt(getArg("--soak-frames=", "RUFFLE_SOAK_FRAMES", "180"), 10) ||
+        180,
+);
 
 async function loadPlaywright() {
     const explicit = process.env.PLAYWRIGHT_MODULE;
@@ -214,7 +221,9 @@ const server = http.createServer((req, res) => {
         ? path.join(DIST_DIR, cleanUrl.slice("/ruffle/".length))
         : cleanUrl.startsWith("/swfs/")
           ? path.join(SWF_ROOT, cleanUrl.slice("/swfs/".length))
-          : null;
+          : CORPUS_DIR && cleanUrl.startsWith("/corpus/")
+            ? path.join(CORPUS_DIR, decodeURIComponent(cleanUrl.slice("/corpus/".length)))
+            : null;
     if (!fp || !fs.existsSync(fp) || fs.statSync(fp).isDirectory()) {
         res.writeHead(404);
         res.end("Not Found: " + cleanUrl);
@@ -1135,7 +1144,341 @@ try {
     );
     console.log(`  Cross-browser CPU RGBA bit-identity verified across ${BROWSERS.join(", ")} (fnv=${[...uniqueRgbaHashes][0]})`);
 
-    // 4. Normal non-deterministic <ruffle-player> sanity check in every browser engine
+    // 4. Tier 4 Multi-Browser DOM, EditText TextControl, Live Loop, Audio PCM, State-Machine & Concurrency E2E
+    console.log(`\n=== Tier 4: DOM object-fit, EditText TextControl, Live Loop, Audio PCM & Concurrency E2E ===`);
+    const audioDigestsByBrowser = {};
+    const textEditHashesByBrowser = {};
+    for (const engine of BROWSERS) {
+        const t4 = await runInBrowser(engine, "/", async (page) => {
+            // (a) Off-center DOM pointer mapping under letterboxed object-fit: contain + CSS border/padding
+            const boxInfo = await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.style.width = "760px";
+                p.style.height = "420px";
+                p.style.display = "block";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 4242n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 60,
+                });
+                await p.load({ url: "/swfs/avm1/mouse_events/test.swf" });
+                const canvas = p.shadowRoot?.querySelector("canvas");
+                canvas.style.boxSizing = "border-box";
+                canvas.style.padding = "10px";
+                canvas.style.border = "10px solid transparent";
+                canvas.style.objectFit = "contain";
+                canvas.style.objectPosition = "50% 50%";
+                window.__pObjFit = p;
+                const rect = canvas.getBoundingClientRect();
+                // Inner content box is (rect.width - 40) x (rect.height - 40) = 720 x 380 for 550x400 stage
+                const boxW = rect.width - 40;
+                const boxH = rect.height - 40;
+                const scale = Math.min(boxW / 550, boxH / 400);
+                const fittedW = 550 * scale;
+                const fittedH = 400 * scale;
+                const fittedLeft = rect.left + 20 + (boxW - fittedW) * 0.5;
+                const fittedTop = rect.top + 20 + (boxH - fittedH) * 0.5;
+                // Click off-center target at logical (137.5, 100) = (25%, 25%) of fitted stage
+                return {
+                    clickX: fittedLeft + fittedW * 0.25,
+                    clickY: fittedTop + fittedH * 0.25,
+                };
+            });
+            await page.mouse.move(boxInfo.clickX, boxInfo.clickY);
+            await page.mouse.down();
+            await page.mouse.up();
+            const objFitResult = await page.evaluate(() => {
+                const p = window.__pObjFit;
+                p.stepFrame(undefined, { render: true });
+                const evs = p.getRecordedEvents(0, 0);
+                const md = evs.find((e) => e.event.kind === "mouse_down");
+                p.remove();
+                return {
+                    foundMouseDown: Boolean(md),
+                    x: md ? md.event.x : -999,
+                    y: md ? md.event.y : -999,
+                };
+            });
+
+            // (b) Real DOM EditText + TextControl capture (Backspace, ArrowLeft, Delete, Enter)
+            await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.style.width = "550px";
+                p.style.height = "400px";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 6060n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 60,
+                });
+                await p.load({ url: "/swfs/avm2/textfield_input_events/test.swf" });
+                const canvas = p.shadowRoot?.querySelector("canvas");
+                canvas.focus();
+                window.__pEdit = p;
+            });
+            await page.keyboard.type("ab");
+            await page.keyboard.press("Backspace");
+            await page.keyboard.press("ArrowLeft");
+            await page.keyboard.press("Delete");
+            await page.keyboard.press("Enter");
+            const editResult = await page.evaluate(() => {
+                const p = window.__pEdit;
+                p.stepFrame(undefined, { render: true });
+                const evs = p.getRecordedEvents(0, 0);
+                const tcCodes = evs
+                    .filter((e) => e.event.kind === "text_control")
+                    .map((e) => e.event.code);
+                const tiCount = evs.filter((e) => e.event.kind === "text_input").length;
+                const logicalHash = p.getLogicalStateHash();
+                p.remove();
+                return { tcCodes, tiCount, logicalHash };
+            });
+
+            // (c) Live rAF loop + setPlaybackSpeed bounds + takeOverReplay -> seekReplay -> playReplay
+            const liveAndStateRes = await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.style.width = "550px";
+                p.style.height = "400px";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 7070n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 60,
+                });
+                await p.load({ url: "/swfs/avm2/bitmapdata_draw/test.swf" });
+
+                let badSpeedThrew = 0;
+                for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+                    try {
+                        p.setPlaybackSpeed(bad);
+                    } catch (e) {
+                        if (e instanceof RangeError) badSpeedThrew++;
+                    }
+                }
+                p.setPlaybackSpeed(999);
+                const clampedHigh = p.getPlaybackSpeed();
+                p.setPlaybackSpeed(2);
+                p.play();
+                await new Promise((r) => setTimeout(r, 120));
+                p.pause();
+                const framesAfterLivePlay = p.getFrameIndex();
+                if (framesAfterLivePlay < 4) {
+                    p.stepFrames(4 - framesAfterLivePlay, { renderLastOnly: false });
+                }
+
+                // Export replay, seek, takeOverReplay, then seekReplay again -> takenOver must reset to false!
+                const rp = await p.exportReplay();
+                await p.loadReplay(rp);
+                await p.seekReplay(2);
+                p.takeOverReplay();
+                const takenOverBefore = p.getReplayState().takenOver;
+                await p.seekReplay(1);
+                const takenOverAfterSeek = p.getReplayState().takenOver;
+                p.playReplay();
+                const playingAfterReSeek = p.getReplayState().playing;
+                p.pauseReplay();
+
+                // SoftCanvas renderFrameRgba vs Shadow DOM Canvas2D pixel check
+                const detCanvas = p.shadowRoot?.querySelector("canvas");
+                const probe = document.createElement("canvas");
+                probe.width = detCanvas.width;
+                probe.height = detCanvas.height;
+                const pctx = probe.getContext("2d");
+                pctx.drawImage(detCanvas, 0, 0);
+                const c2dPixels = pctx.getImageData(0, 0, probe.width, probe.height).data;
+                const soft = await p.renderFrameRgba();
+                let c2dNonEmpty = false;
+                let softNonEmpty = false;
+                for (let i = 0; i < soft.rgba.length; i += 4) {
+                    if (c2dPixels[i + 3] > 0) c2dNonEmpty = true;
+                    if (soft.rgba[i + 3] > 0) softNonEmpty = true;
+                    if (c2dNonEmpty && softNonEmpty) break;
+                }
+                p.remove();
+                return {
+                    badSpeedThrew,
+                    clampedHigh,
+                    framesAfterLivePlay,
+                    takenOverBefore,
+                    takenOverAfterSeek,
+                    playingAfterReSeek,
+                    dimsMatch: soft.width === probe.width && soft.height === probe.height,
+                    c2dNonEmpty,
+                    softNonEmpty,
+                };
+            });
+
+            // (d) Audio PCM digest parity on real audio stream SWF
+            const audioRes = await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.style.width = "550px";
+                p.style.height = "400px";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 8080n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 60,
+                });
+                await p.load({ url: "/swfs/audio/stream_incomplete_loop/test.swf" });
+                p.stepFrames(24, { renderLastOnly: false, playAudio: false });
+                const digests = p.getLastFrameDigests();
+                p.remove();
+                return {
+                    audioDigest: digests ? digests.audioDigest : "",
+                    frameIndex: digests ? digests.frameIndex : -1,
+                };
+            });
+
+            // (e) Side-by-side multi-instance concurrency check (zero cross-talk)
+            const concRes = await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p1 = window.RufflePlayer.newest().createPlayer();
+                const p2 = window.RufflePlayer.newest().createPlayer();
+                mount.appendChild(p1);
+                mount.appendChild(p2);
+                const c = {
+                    seed: 9191n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 60,
+                };
+                p1.configureDeterminism(c);
+                p2.configureDeterminism(c);
+                await Promise.all([
+                    p1.load({ url: "/swfs/avm2/bitmapdata_draw/test.swf" }),
+                    p2.load({ url: "/swfs/avm2/bitmapdata_draw/test.swf" }),
+                ]);
+                // Step out of lockstep interleaved
+                p1.stepFrames(3, { renderLastOnly: false });
+                p2.stepFrames(1, { renderLastOnly: false });
+                p2.stepFrames(5, { renderLastOnly: false });
+                p1.stepFrames(3, { renderLastOnly: false });
+                const sameState = p1.getStateHash() === p2.getStateHash();
+                const sameLogical = p1.getLogicalStateHash() === p2.getLogicalStateHash();
+                p1.remove();
+                p2.remove();
+                return { sameState, sameLogical };
+            });
+
+            return { objFitResult, editResult, liveAndStateRes, audioRes, concRes };
+        });
+
+        assert.strictEqual(t4.objFitResult.foundMouseDown, true, `[${engine}] object-fit mouse_down missing`);
+        assert.ok(
+            Math.abs(t4.objFitResult.x - 137.5) <= 2.5 && Math.abs(t4.objFitResult.y - 100) <= 2.5,
+            `[${engine}] object-fit + border/padding off-center pointer mismatch: got (${t4.objFitResult.x}, ${t4.objFitResult.y}), expected (137.5, 100)`,
+        );
+        assert.strictEqual(t4.editResult.tiCount, 2, `[${engine}] EditText text_input count expected 2`);
+        for (const code of [20, 0, 23, 22]) {
+            assert.ok(
+                t4.editResult.tcCodes.includes(code),
+                `[${engine}] EditText missing TextControl code ${code} (got ${JSON.stringify(t4.editResult.tcCodes)})`,
+            );
+        }
+        textEditHashesByBrowser[engine] = t4.editResult.logicalHash;
+
+        assert.strictEqual(t4.liveAndStateRes.badSpeedThrew, 4, `[${engine}] setPlaybackSpeed must throw RangeError on invalid values`);
+        assert.strictEqual(t4.liveAndStateRes.clampedHigh, 16, `[${engine}] setPlaybackSpeed must clamp upper bound to 16`);
+        assert.ok(t4.liveAndStateRes.framesAfterLivePlay >= 1, `[${engine}] live rAF play() did not advance frames`);
+        assert.strictEqual(t4.liveAndStateRes.takenOverBefore, true, `[${engine}] takeOverReplay() did not set takenOver`);
+        assert.strictEqual(t4.liveAndStateRes.takenOverAfterSeek, false, `[${engine}] seekReplay() after takeOverReplay() must clear takenOver`);
+        assert.strictEqual(t4.liveAndStateRes.playingAfterReSeek, true, `[${engine}] playReplay() must work after seekReplay()`);
+        assert.strictEqual(t4.liveAndStateRes.dimsMatch, true, `[${engine}] SoftCanvas vs Canvas2D dimensions mismatch`);
+        assert.strictEqual(t4.liveAndStateRes.c2dNonEmpty && t4.liveAndStateRes.softNonEmpty, true, `[${engine}] painted canvas pixels empty`);
+
+        assert.strictEqual(t4.audioRes.frameIndex, 24, `[${engine}] audio SWF frameIndex mismatch`);
+        assert.ok(
+            t4.audioRes.audioDigest.length === 16 && t4.audioRes.audioDigest !== "0000000000000000",
+            `[${engine}] expected non-zero audioDigest on stream_incomplete_loop, got ${t4.audioRes.audioDigest}`,
+        );
+        audioDigestsByBrowser[engine] = t4.audioRes.audioDigest;
+
+        assert.strictEqual(t4.concRes.sameState, true, `[${engine}] concurrent players raw state hash diverged`);
+        assert.strictEqual(t4.concRes.sameLogical, true, `[${engine}] concurrent players logical hash diverged`);
+        console.log(
+            `  [${engine}] DOM object-fit (${t4.objFitResult.x.toFixed(1)},${t4.objFitResult.y.toFixed(1)}), EditText TextControl, live rAF loop, audioDigest=${t4.audioRes.audioDigest}, concurrency OK`,
+        );
+    }
+    assert.strictEqual(
+        new Set(Object.values(audioDigestsByBrowser)).size,
+        1,
+        `Audio PCM digest must match across browsers: ${JSON.stringify(audioDigestsByBrowser)}`,
+    );
+    assert.strictEqual(
+        new Set(Object.values(textEditHashesByBrowser)).size,
+        1,
+        `EditText TextControl logical hash must match across browsers: ${JSON.stringify(textEditHashesByBrowser)}`,
+    );
+
+    // Optional Tier 3 local real-game corpus soak (`--corpus=/path/to/games --soak-frames=3600`)
+    if (CORPUS_DIR) {
+        const corpusSwfs = [];
+        const walk = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.toLowerCase().endsWith(".swf")) {
+                    corpusSwfs.push(path.relative(CORPUS_DIR, full));
+                }
+            }
+        };
+        walk(CORPUS_DIR);
+        corpusSwfs.sort();
+        console.log(`\n=== Tier 3 External Corpus Browser Soak (${corpusSwfs.length} SWFs, ${SOAK_FRAMES} frames) ===`);
+        for (const rel of corpusSwfs) {
+            const url = "/corpus/" + rel.split(path.sep).map(encodeURIComponent).join("/");
+            const digests = {};
+            for (const engine of BROWSERS) {
+                const r = await runInBrowser(engine, "/", async (page) => {
+                    return await page.evaluate(async ({ url, frames }) => {
+                        const mount = document.getElementById("mount");
+                        mount.innerHTML = "";
+                        const p = window.RufflePlayer.newest().createPlayer();
+                        mount.appendChild(p);
+                        p.configureDeterminism({
+                            seed: 1337n,
+                            startEpochMs: 1_710_000_000_000,
+                            fixedFps: 60,
+                        });
+                        await p.load({ url });
+                        p.stepFrames(frames, { renderLastOnly: true });
+                        const mem = p.getMemoryStats();
+                        const hash = p.getLogicalStateHash();
+                        const stateHash = p.getStateHash();
+                        const save = await p.saveStateDelta({ includeRecipe: false });
+                        p.remove();
+                        return {
+                            hash,
+                            stateHash,
+                            wasmBytes: mem.wasmBytes,
+                            dirtyPages: mem.dirtyPages,
+                            deltaBytes: save.byteLength,
+                        };
+                    }, { url, frames: SOAK_FRAMES });
+                });
+                digests[engine] = r.hash;
+                console.log(
+                    `  [${engine}] ${rel}: logical=${r.hash}, wasm=${(r.wasmBytes / 1048576).toFixed(1)}MB, dirtyPages=${r.dirtyPages}, delta=${r.deltaBytes}B`,
+                );
+            }
+            assert.strictEqual(
+                new Set(Object.values(digests)).size,
+                1,
+                `Corpus SWF ${rel} diverged across browsers: ${JSON.stringify(digests)}`,
+            );
+        }
+    }
+
+    // 5. Normal non-deterministic <ruffle-player> sanity check in every browser engine
     console.log(`\n=== Normal Non-Deterministic <ruffle-player> Check ===`);
     for (const engine of BROWSERS) {
         const res = await runInBrowser(engine, "/", async (page) => {
