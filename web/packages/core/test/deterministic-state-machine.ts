@@ -486,16 +486,26 @@ describe("Autonomous Model-Based State-Machine Fuzzer & Memory-Growth Stress", f
             ctrlA.enableRollbackBuffer(4, 1);
             ctrlB.enableRollbackBuffer(4, 1);
             await Promise.all([ctrlA.loadSwf(swfBytes), ctrlB.loadSwf(swfBytes)]);
-            if (!bindingA || !bindingB) {
-                throw new Error("Expected WASM bindings to be initialized");
-            }
-            const bA: DetVmWasmBinding = bindingA;
-            const bB: DetVmWasmBinding = bindingB;
+            const liveA = (): DetVmWasmBinding => {
+                if (!bindingA) {
+                    throw new Error("Expected WASM binding A to be initialized");
+                }
+                return bindingA;
+            };
+            const liveB = (): DetVmWasmBinding => {
+                if (!bindingB) {
+                    throw new Error("Expected WASM binding B to be initialized");
+                }
+                return bindingB;
+            };
+            // Confirm both bindings are initialized
+            liveA();
+            liveB();
 
             // Step both to frame 5 and save a smaller-memory snapshot on A
             ctrlA.stepFrames(5, { renderLastOnly: true });
             ctrlB.stepFrames(5, { renderLastOnly: true });
-            const smallMemLen = bA.memory.buffer.byteLength;
+            const smallMemLen = liveA().memory.buffer.byteLength;
             const saveSmall = await ctrlA.saveStateDelta({ includeRecipe: true });
             const smallInfo = await inspectSaveState(saveSmall);
             assert.ok(
@@ -504,15 +514,18 @@ describe("Autonomous Model-Based State-Machine Fuzzer & Memory-Growth Stress", f
                 `Expected effective raw_mem_len in (0, ${smallMemLen}], got ${smallInfo.header.raw_mem_len}`,
             );
             const hashAt5 = ctrlA.getLogicalStateHash();
+            // Note: renderFrameRgba() may shrink-reboot the WASM instance into a fresh binding
+            // if SoftCanvas grew linear memory, so always read `liveA()` dynamically afterward!
             const rgbaAt5 = (await ctrlA.renderFrameRgba()).rgba;
 
-            // Force WASM linear memory growth (+8 pages = +512 KB) mid-session on A and touch the
-            // top newly grown page so trailing-zero stripping cannot elide the grown region!
-            const preGrowMemLen = bA.memory.buffer.byteLength;
-            bA.memory.grow(8);
-            const grownMemLen = bA.memory.buffer.byteLength;
+            // Force WASM linear memory growth (+8 pages = +512 KB) mid-session on A's live memory
+            // and touch the top newly grown page so trailing-zero stripping cannot elide it!
+            const activeA = liveA();
+            const preGrowMemLen = activeA.memory.buffer.byteLength;
+            activeA.memory.grow(8);
+            const grownMemLen = activeA.memory.buffer.byteLength;
             assert.strictEqual(grownMemLen, preGrowMemLen + 8 * 65_536);
-            new Uint8Array(bA.memory.buffer)[grownMemLen - 1] = 0xab;
+            new Uint8Array(activeA.memory.buffer)[grownMemLen - 1] = 0xab;
 
             // Step A forward after growth, save grown snapshot, verify rawMemLen reflects grown size
             ctrlA.stepFrames(6, { renderLastOnly: true });
@@ -524,12 +537,12 @@ describe("Autonomous Model-Based State-Machine Fuzzer & Memory-Growth Stress", f
 
             // 1. Load GROWN snapshot onto SMALLER-memory peer B -> B must auto-grow and match bit-for-bit!
             assert.ok(
-                bB.memory.buffer.byteLength < grownMemLen,
-                `Expected Peer B memory (${bB.memory.buffer.byteLength}) < grown snapshot (${grownMemLen})`,
+                liveB().memory.buffer.byteLength < grownMemLen,
+                `Expected Peer B memory (${liveB().memory.buffer.byteLength}) < grown snapshot (${grownMemLen})`,
             );
             await ctrlB.loadStateDelta(saveGrown);
             assert.ok(
-                bB.memory.buffer.byteLength >= grownMemLen,
+                liveB().memory.buffer.byteLength >= grownMemLen,
                 "Peer B must grow WASM memory to apply larger snapshot",
             );
             assert.strictEqual(ctrlB.getFrameIndex(), 11);
