@@ -311,15 +311,14 @@ impl<'gc> UpdateContext<'gc> {
                     return true;
                 }
             }
-            false
         } else {
             #[cfg(not(feature = "deterministic_strict"))]
             if let Some(start) = self.update_start {
                 return start.elapsed() >= limit;
             }
             let _ = limit;
-            false
         }
+        false
     }
 
     pub fn global_sound_transform(&self) -> &SoundTransform {
