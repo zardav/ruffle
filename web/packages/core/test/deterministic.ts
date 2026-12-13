@@ -4637,10 +4637,9 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const stagePkt = new Uint8Array(64);
         const dv = new DataView(stagePkt.buffer);
         stagePkt.set([0x52, 0x46, 0x44, 0x32], 0); // "RFD2"
-        dv.setUint32(4, 2, true); // version
-        dv.setUint32(12, 200, true); // stageWidth
-        dv.setUint32(16, 100, true); // stageHeight
-        stagePkt[23] = 255; // clear alpha
+        dv.setUint32(4, 200, true); // stageWidth
+        dv.setUint32(8, 100, true); // stageHeight
+        stagePkt[15] = 255; // clear alpha
         keyBridge.presentPacket(stagePkt);
 
         const probeClick = (

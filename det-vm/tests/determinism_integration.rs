@@ -1590,8 +1590,10 @@ fn deterministic_op_count_limit_terminates_infinite_loop_cleanly() {
     assert_eq!(replayed.logical_state_hash(), vm_a.logical_state_hash());
 
     let save_bytes = vm_a
-        .export_save_state_bytes(&[], 0, 0)
-        .expect("export capped save state");
+        .export_save_state_envelope(None, 0, None)
+        .expect("export capped save state")
+        .encode()
+        .expect("encode capped save state");
     let save_env = SaveStateEnvelope::decode(&save_bytes).expect("decode capped save state");
     assert_eq!(save_env.max_timeout_checks(), Some(5));
     let rebuilt_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
@@ -1662,7 +1664,8 @@ fn full_config_parity_invariant_across_replay_and_save_state() {
     assert_eq!(replayed.max_timeout_checks(), Some(750));
     assert_eq!(replayed.logical_state_hash(), vm.logical_state_hash());
 
-    let save_env = SaveStateEnvelope::decode(&vm.export_save_state_bytes(&[], 0, 0).unwrap()).unwrap();
+    let save_bytes = vm.export_save_state_envelope(None, 0, None).unwrap().encode().unwrap();
+    let save_env = SaveStateEnvelope::decode(&save_bytes).unwrap();
     assert_eq!(save_env.timezone_offset_secs(), Some(-18_000));
     assert_eq!(save_env.parameters(), params);
     assert_eq!(save_env.swf_url(), Some("https://game.example.test/v3/arena.swf"));
