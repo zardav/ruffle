@@ -27,6 +27,7 @@ import {
     inspectReplay,
     inspectSaveState,
     normalizeFlashParameters,
+    normalizeMaxTimeoutChecks,
     packAssetsBundle,
     parametersEqual,
     parseReplayEnvelope,
@@ -443,12 +444,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
             Number.isFinite(config.timezoneOffsetSecs)
                 ? Math.trunc(config.timezoneOffsetSecs)
                 : 0;
-        const normalizedMaxTimeoutChecks =
-            config.maxTimeoutChecks !== undefined &&
-            Number.isFinite(config.maxTimeoutChecks) &&
-            Math.trunc(config.maxTimeoutChecks) > 0
-                ? Math.trunc(config.maxTimeoutChecks) >>> 0
-                : undefined;
+        const normalizedMaxTimeoutChecks = normalizeMaxTimeoutChecks(
+            config.maxTimeoutChecks,
+        );
         const normalizedParams = normalizeFlashParameters(config.parameters);
         const normalizedInitialSols = normalizeSolsList(config.initialSols);
         this.#configParameters = normalizedParams;
@@ -751,6 +749,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const paramsJson = params.length > 0 ? JSON.stringify(params) : "";
         const bootBinding = this.#binding;
         const swfBytes = this.#swfBytes;
+        const normalizedBootCap = normalizeMaxTimeoutChecks(
+            cfg.maxTimeoutChecks,
+        );
         const createVm = () => {
             if (
                 typeof bootBinding.WasmDeterministicVm.new_with_options ===
@@ -769,6 +770,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     solsJson,
                     assetsBin,
                     paramsJson,
+                    normalizedBootCap,
                 );
             } else if (
                 assetsBin.byteLength > 0 &&
@@ -804,14 +806,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#vm = suppressObservers
             ? this.#withHostObserverCallbacksSuppressed(createVm)
             : this.#withHostObserverCallbacks(createVm);
+        // Keep setter call for older WASM bindings that did not accept the
+        // trailing `maxTimeoutChecks` argument in `new_with_options`.
         if (typeof this.#vm.set_max_timeout_checks === "function") {
-            const cap =
-                cfg.maxTimeoutChecks !== undefined &&
-                Number.isFinite(cfg.maxTimeoutChecks) &&
-                Math.trunc(cfg.maxTimeoutChecks) > 0
-                    ? Math.trunc(cfg.maxTimeoutChecks) >>> 0
-                    : 0;
-            this.#vm.set_max_timeout_checks(cap);
+            this.#vm.set_max_timeout_checks(normalizedBootCap ?? 0);
         }
         this.#lastPresentedFrame = -1;
         this.#memoryGrewDuringSyncPreview = false;
@@ -1432,11 +1430,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 recipeHeader?.max_timeout_checks ??
                 null;
             const desiredMaxTimeoutChecks =
-                rawDesiredCap !== null &&
-                Number.isFinite(rawDesiredCap) &&
-                Math.trunc(rawDesiredCap) > 0
-                    ? Math.trunc(rawDesiredCap) >>> 0
-                    : undefined;
+                normalizeMaxTimeoutChecks(rawDesiredCap);
             const t0ConfigMismatch =
                 !this.#config ||
                 this.#config.seed !== saveSeed ||
@@ -3483,13 +3477,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
         } else {
             delete cfg.swfUrl;
         }
-        if (
-            replay.max_timeout_checks !== undefined &&
-            replay.max_timeout_checks !== null &&
-            Number.isFinite(replay.max_timeout_checks) &&
-            Math.trunc(replay.max_timeout_checks) > 0
-        ) {
-            cfg.maxTimeoutChecks = Math.trunc(replay.max_timeout_checks) >>> 0;
+        const normalizedReplayCap = normalizeMaxTimeoutChecks(
+            replay.max_timeout_checks,
+        );
+        if (normalizedReplayCap !== undefined) {
+            cfg.maxTimeoutChecks = normalizedReplayCap;
         } else {
             delete cfg.maxTimeoutChecks;
         }

@@ -558,6 +558,24 @@ export interface ParsedSaveStateEnvelope {
  * Normalizes FlashVars (`parameters`) from query string, object map, or tuple array
  * into a deterministic `Array<[string, string]>` matching `SwfMovieData::append_parameters`.
  */
+/**
+ * Normalizes a `maxTimeoutChecks` op-count cap to a positive `u32` in
+ * `[1, 0xffff_ffff]` (clamping values `>= 2^32` instead of wrapping modulo
+ * `2^32`), or returns `undefined` when unset / non-finite / `<= 0`.
+ */
+export function normalizeMaxTimeoutChecks(
+    value: number | null | undefined,
+): number | undefined {
+    if (value === undefined || value === null || !Number.isFinite(value)) {
+        return undefined;
+    }
+    const truncated = Math.trunc(value);
+    if (truncated <= 0) {
+        return undefined;
+    }
+    return Math.min(0xffff_ffff, truncated) >>> 0;
+}
+
 export function normalizeFlashParameters(
     params?:
         | Array<[string, string]>
@@ -1414,17 +1432,10 @@ export async function encodeReplayEnvelope(
     if (opts.swfUrl && opts.swfUrl.length > 0) {
         tlvs.push([0x0008, textEncoder.encode(opts.swfUrl)]);
     }
-    if (
-        opts.maxTimeoutChecks !== undefined &&
-        Number.isFinite(opts.maxTimeoutChecks) &&
-        Math.trunc(opts.maxTimeoutChecks) > 0
-    ) {
+    const normalizedCap = normalizeMaxTimeoutChecks(opts.maxTimeoutChecks);
+    if (normalizedCap !== undefined) {
         const capBuf = new Uint8Array(4);
-        new DataView(capBuf.buffer).setUint32(
-            0,
-            Math.trunc(opts.maxTimeoutChecks) >>> 0,
-            true,
-        );
+        new DataView(capBuf.buffer).setUint32(0, normalizedCap, true);
         tlvs.push([0x0009, capBuf]);
     }
     if (tlvs.length > 0) {
@@ -1852,17 +1863,10 @@ export async function encodeSaveStateEnvelope(
     if (opts.swfUrl && opts.swfUrl.length > 0) {
         tlvs.push([0x0008, textEncoder.encode(opts.swfUrl)]);
     }
-    if (
-        opts.maxTimeoutChecks !== undefined &&
-        Number.isFinite(opts.maxTimeoutChecks) &&
-        Math.trunc(opts.maxTimeoutChecks) > 0
-    ) {
+    const normalizedCap = normalizeMaxTimeoutChecks(opts.maxTimeoutChecks);
+    if (normalizedCap !== undefined) {
         const capBuf = new Uint8Array(4);
-        new DataView(capBuf.buffer).setUint32(
-            0,
-            Math.trunc(opts.maxTimeoutChecks) >>> 0,
-            true,
-        );
+        new DataView(capBuf.buffer).setUint32(0, normalizedCap, true);
         tlvs.push([0x0009, capBuf]);
     }
     if (tlvs.length > 0) {

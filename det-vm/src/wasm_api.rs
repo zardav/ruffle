@@ -177,11 +177,14 @@ impl WasmDeterministicVm {
             initial_sols_json,
             assets_bin,
             "",
+            None,
         )
     }
 
     /// Boots a deterministic VM with virtual assets, explicit `timezone_offset_secs`,
-    /// and JSON-encoded FlashVars (`parameters_json` as `Array<[string, string]>`).
+    /// JSON-encoded FlashVars (`parameters_json` as `Array<[string, string]>`),
+    /// and an optional per-frame `max_timeout_checks` op-count cap active from
+    /// frame-0 preload onward (pass `None` or `Some(0)` for uncapped).
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_options(
         swf_bytes: &[u8],
@@ -196,6 +199,7 @@ impl WasmDeterministicVm {
         initial_sols_json: &str,
         assets_bin: &[u8],
         parameters_json: &str,
+        max_timeout_checks: Option<u32>,
     ) -> Result<WasmDeterministicVm, JsValue> {
         console_error_panic_hook::set_once();
 
@@ -205,6 +209,9 @@ impl WasmDeterministicVm {
             .with_timezone_offset_secs(timezone_offset_secs);
         if fixed_fps.is_finite() && fixed_fps > 0.0 {
             cfg = cfg.with_fixed_fps(Some(fixed_fps));
+        }
+        if let Some(cap) = max_timeout_checks.filter(|&c| c > 0) {
+            cfg = cfg.with_max_timeout_checks(Some(cap));
         }
 
         let initial_sols: Vec<(String, Vec<u8>)> = if initial_sols_json.trim().is_empty() {

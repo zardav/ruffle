@@ -437,6 +437,7 @@ export interface WasmDetVmConstructor {
         initialSolsJson: string,
         assetsBin: Uint8Array,
         parametersJson: string,
+        maxTimeoutChecks?: number | undefined,
     ): WasmDetVmInstance;
 }
 
@@ -523,4 +524,5 @@ export interface DeterministicPlayerAPI {
     getRecordedEvents(fromFrame?: number, toFrame?: number): StampedReplayEvent[];
     getMemoryStats(): DeterministicMemoryStats;
     getVirtualTimeMs(): VirtualTimeSnapshot;
+    didLastFrameHitOpLimit(): boolean;
 }

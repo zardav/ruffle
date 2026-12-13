@@ -4743,6 +4743,70 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             assert.strictEqual(ctrlDst.getLogicalStateHash(), ctrlSrc.getLogicalStateHash());
             const reReplay = await inspectReplay(await ctrlDst.exportReplay());
             assert.strictEqual(reReplay.header.max_timeout_checks, 1500);
+
+            // Clamping invariant: values >= 2^32 (like 4_294_967_296) must clamp
+            // to 0xffff_ffff instead of wrapping modulo 2^32 to 0, and must be
+            // forwarded directly into WasmDeterministicVm.new_with_options (so
+            // frame-0 preload scripts are capped in WASM identically to native).
+            let observedBootCap: number | undefined;
+            const spyLoader = async () => {
+                const b = await wasmLoader();
+                const origNewOpts = b.WasmDeterministicVm.new_with_options;
+                if (!origNewOpts) {
+                    return b;
+                }
+                const SpyCtor = Object.assign(
+                    function (
+                        ...args: ConstructorParameters<typeof b.WasmDeterministicVm>
+                    ) {
+                        return new b.WasmDeterministicVm(...args);
+                    } as unknown as typeof b.WasmDeterministicVm,
+                    b.WasmDeterministicVm,
+                    {
+                        new_with_options: (
+                            ...args: Parameters<NonNullable<typeof origNewOpts>>
+                        ) => {
+                            observedBootCap = args[12];
+                            return origNewOpts(...args);
+                        },
+                    },
+                );
+                return { ...b, WasmDeterministicVm: SpyCtor };
+            };
+            const ctrlClamp = new DeterministicController();
+            try {
+                ctrlClamp.configureDeterminism({
+                    seed: 77n,
+                    startEpochMs: 1_700_000_000_000,
+                    fixedFps: 30,
+                    maxTimeoutChecks: 4_294_967_296, // 2^32 -> must clamp to 0xffff_ffff
+                    wasmLoader: spyLoader,
+                });
+                await ctrlClamp.loadSwf(swfBytes);
+                assert.strictEqual(observedBootCap, 0xffff_ffff);
+                ctrlClamp.stepFrames(2, { renderLastOnly: true });
+                const clampSave = await ctrlClamp.saveStateDelta({
+                    includeRecipe: true,
+                });
+                const clampSaveInfo = await inspectSaveState(clampSave);
+                assert.strictEqual(
+                    clampSaveInfo.header.max_timeout_checks,
+                    0xffff_ffff,
+                );
+                const clampReplayInfo = await inspectReplay(
+                    await ctrlClamp.exportReplay(),
+                );
+                assert.strictEqual(
+                    clampReplayInfo.header.max_timeout_checks,
+                    0xffff_ffff,
+                );
+                // Re-loading the save onto the same controller must NOT see a
+                // spurious 0 !== undefined t0ConfigMismatch.
+                const loadRes = await ctrlClamp.loadStateDelta(clampSave);
+                assert.strictEqual(loadRes.mode, "delta");
+            } finally {
+                ctrlClamp.destroy();
+            }
         } finally {
             ctrlSrc.destroy();
             ctrlDst.destroy();

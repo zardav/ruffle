@@ -5,53 +5,20 @@ import type {
     URLLoadOptions,
 } from "../../public/config/index.js";
 import type { MovieMetadata } from "../../public/player/index.js";
-import type {
-    DeterminismConfig,
-    DeterministicEventListener,
-    DeterministicEventName,
-    DeterministicMemoryStats,
-    DeterministicPlayerAPI,
-    FrameDigests,
-    FrameRgbaResult,
-    HeldInputsSnapshot,
-    ImportSolsOptions,
-    LoadStateResult,
-    ReplayHeader,
-    ReplayInputEvent,
-    ReplayPlaybackState,
-    RollbackOptions,
-    SaveStateOptions,
-    StampedReplayEvent,
-    StepFrameOptions,
-    StepFramesOptions,
-    StepUntilOptions,
-    StepUntilPredicate,
-    VirtualTimeSnapshot,
-} from "../../deterministic/types.js";
+import {
+    DeterministicApiForwarder,
+    type DeterministicHostElement,
+} from "../../deterministic/player-host.js";
 
-type DetHostElement = DeterministicPlayerAPI & {
-    load(
-        options: string | URLLoadOptions | DataLoadOptions,
-        isPolyfillElement?: boolean,
-    ): Promise<void>;
-    reload(): Promise<void>;
-    play(): void;
-    pause(): void;
-    readonly isPlaying: boolean;
-    volume: number;
-    readonly readyState: ReadyState;
-    readonly metadata: MovieMetadata | null;
-    readonly loadedConfig: URLLoadOptions | DataLoadOptions | null;
-    traceObserver: ((message: string) => void) | null;
-    addFSCommandHandler(handler: (command: string, args: string) => void): void;
-    downloadSwf(): Promise<void>;
-};
-
-export class PlayerV1Impl implements PlayerV1 {
+export class PlayerV1Impl
+    extends DeterministicApiForwarder
+    implements PlayerV1
+{
     #inner: InnerPlayer;
-    #detHost: DetHostElement;
+    #detHost: DeterministicHostElement;
 
-    constructor(inner: InnerPlayer, detHost: DetHostElement) {
+    constructor(inner: InnerPlayer, detHost: DeterministicHostElement) {
+        super(detHost);
         this.#inner = inner;
         this.#detHost = detHost;
     }
@@ -149,195 +116,5 @@ export class PlayerV1Impl implements PlayerV1 {
 
     callExternalInterface(name: string, ...args: unknown[]): unknown {
         return this.#inner.callExternalInterface(name, args);
-    }
-
-    configureDeterminism(config: DeterminismConfig): void {
-        this.#detHost.configureDeterminism(config);
-    }
-
-    captureBaseline(): void {
-        this.#detHost.captureBaseline();
-    }
-
-    stepFrame(
-        inputs?: ReplayInputEvent[],
-        options?: StepFrameOptions,
-    ): Uint8Array | null {
-        return this.#detHost.stepFrame(inputs, options);
-    }
-
-    async saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array> {
-        return await this.#detHost.saveStateDelta(options);
-    }
-
-    async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
-        return await this.#detHost.loadStateDelta(blob);
-    }
-
-    getStateHash(): string {
-        return this.#detHost.getStateHash();
-    }
-
-    getLogicalStateHash(): string {
-        return this.#detHost.getLogicalStateHash();
-    }
-
-    getFrameIndex(): number {
-        return this.#detHost.getFrameIndex();
-    }
-
-    async exportReplay(): Promise<Uint8Array> {
-        return await this.#detHost.exportReplay();
-    }
-
-    async loadReplay(blob: Uint8Array): Promise<ReplayHeader> {
-        return await this.#detHost.loadReplay(blob);
-    }
-
-    playReplay(): void {
-        this.#detHost.playReplay();
-    }
-
-    pauseReplay(): void {
-        this.#detHost.pauseReplay();
-    }
-
-    setReplaySpeed(speed: number): void {
-        this.#detHost.setReplaySpeed(speed);
-    }
-
-    setPlaybackSpeed(speed: number): void {
-        this.#detHost.setPlaybackSpeed(speed);
-    }
-
-    getPlaybackSpeed(): number {
-        return this.#detHost.getPlaybackSpeed();
-    }
-
-    async seekReplay(targetFrame: number): Promise<void> {
-        await this.#detHost.seekReplay(targetFrame);
-    }
-
-    takeOverReplay(): void {
-        this.#detHost.takeOverReplay();
-    }
-
-    getReplayState(): ReplayPlaybackState {
-        return this.#detHost.getReplayState();
-    }
-
-    captureReplayCheckpoint(): void {
-        this.#detHost.captureReplayCheckpoint();
-    }
-
-    startLiveLoop(): void {
-        this.#detHost.startLiveLoop();
-    }
-
-    stopLiveLoop(): void {
-        this.#detHost.stopLiveLoop();
-    }
-
-    enableRollbackBuffer(
-        capacityFrames?: number,
-        snapshotInterval?: number,
-    ): void {
-        this.#detHost.enableRollbackBuffer(capacityFrames, snapshotInterval);
-    }
-
-    async rollbackAndResimulate(
-        targetFrame: number,
-        correctedInputs:
-            | Map<number, ReplayInputEvent[]>
-            | Record<number, ReplayInputEvent[]>,
-        options?: RollbackOptions,
-    ): Promise<void> {
-        await this.#detHost.rollbackAndResimulate(
-            targetFrame,
-            correctedInputs,
-            options,
-        );
-    }
-
-    async exportSols(): Promise<Array<[string, Uint8Array]>> {
-        return await this.#detHost.exportSols();
-    }
-
-    async importSols(
-        sols: Array<[string, Uint8Array | number[]]>,
-        options?: ImportSolsOptions,
-    ): Promise<void> {
-        await this.#detHost.importSols(sols, options);
-    }
-
-    async renderFrameRgba(): Promise<FrameRgbaResult> {
-        return await this.#detHost.renderFrameRgba();
-    }
-
-    releaseAllInputs(): void {
-        this.#detHost.releaseAllInputs();
-    }
-
-    getHeldInputs(): HeldInputsSnapshot {
-        return this.#detHost.getHeldInputs();
-    }
-
-    async rewindFrames(frames: number): Promise<number> {
-        return await this.#detHost.rewindFrames(frames);
-    }
-
-    async seekLiveFrame(targetFrame: number): Promise<number> {
-        return await this.#detHost.seekLiveFrame(targetFrame);
-    }
-
-    on<K extends DeterministicEventName>(
-        event: K,
-        listener: DeterministicEventListener<K>,
-    ): () => void {
-        return this.#detHost.on(event, listener);
-    }
-
-    off<K extends DeterministicEventName>(
-        event: K,
-        listener: DeterministicEventListener<K>,
-    ): void {
-        this.#detHost.off(event, listener);
-    }
-
-    stepFrames(count: number, options?: StepFramesOptions): number {
-        return this.#detHost.stepFrames(count, options);
-    }
-
-    stepUntil(
-        targetOrPredicate: number | StepUntilPredicate,
-        options?: StepUntilOptions,
-    ): number {
-        return this.#detHost.stepUntil(targetOrPredicate, options);
-    }
-
-    stepUntilAsync(
-        targetOrPredicate: number | StepUntilPredicate,
-        options?: StepUntilOptions,
-    ): Promise<number> {
-        return this.#detHost.stepUntilAsync(targetOrPredicate, options);
-    }
-
-    getLastFrameDigests(): FrameDigests | null {
-        return this.#detHost.getLastFrameDigests();
-    }
-
-    getRecordedEvents(
-        fromFrame?: number,
-        toFrame?: number,
-    ): StampedReplayEvent[] {
-        return this.#detHost.getRecordedEvents(fromFrame, toFrame);
-    }
-
-    getMemoryStats(): DeterministicMemoryStats {
-        return this.#detHost.getMemoryStats();
-    }
-
-    getVirtualTimeMs(): VirtualTimeSnapshot {
-        return this.#detHost.getVirtualTimeMs();
     }
 }
