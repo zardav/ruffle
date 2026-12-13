@@ -3250,11 +3250,6 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const sols0 = await ctrl.exportSols();
         assert.strictEqual(ctrl.getStateHash(), hashBeforeHelpers);
         assert.ok(Array.isArray(sols0));
-        await ctrl.importSols([["custom/slot", new Uint8Array([1, 2, 3, 4])]]);
-        const sols1 = await ctrl.exportSols();
-        const found = sols1.find(([k]) => k === "custom/slot");
-        assert.ok(found !== undefined);
-        assert.deepStrictEqual(Array.from(found?.[1] ?? []), [1, 2, 3, 4]);
 
         const rewound = await ctrl.rewindFrames(3);
         assert.strictEqual(rewound, 5);
@@ -3262,6 +3257,13 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const rewound0 = await ctrl.seekLiveFrame(0);
         assert.strictEqual(rewound0, 0);
         assert.strictEqual(ctrl.getFrameIndex(), 0);
+
+        // Now test importSols + exportSols round-trip cleanly after live seeking.
+        await ctrl.importSols([["custom/slot", new Uint8Array([1, 2, 3, 4])]]);
+        const sols1 = await ctrl.exportSols();
+        const found = sols1.find(([k]) => k === "custom/slot");
+        assert.ok(found !== undefined);
+        assert.deepStrictEqual(Array.from(found?.[1] ?? []), [1, 2, 3, 4]);
 
         ctrl.destroy();
     });
