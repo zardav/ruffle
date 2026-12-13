@@ -92,6 +92,7 @@ pub struct DeterministicVm {
     last_shape_count: usize,
     last_bitmap_count: usize,
     last_sol_count: usize,
+    last_frame_hit_op_limit: bool,
 }
 
 impl DeterministicVm {
@@ -285,7 +286,9 @@ impl DeterministicVm {
             last_shape_count: 0,
             last_bitmap_count: 0,
             last_sol_count: 0,
+            last_frame_hit_op_limit: false,
         };
+        vm.last_frame_hit_op_limit = vm.player.lock().unwrap().deterministic_execution_timed_out();
         vm.refresh_logical_state_hash();
         Ok(vm)
     }
@@ -339,6 +342,7 @@ impl DeterministicVm {
             if !render {
                 self.render_handle.set_suppress_frame_submit(false);
             }
+            self.last_frame_hit_op_limit = lock.deterministic_execution_timed_out();
         }
 
         // Poll any virtual Loader/URLLoader futures synchronously in deterministic FIFO order
@@ -453,11 +457,10 @@ impl DeterministicVm {
     }
 
     /// Returns `true` if the most recently executed frame hit the deterministic op-count cap.
+    /// Reads a cached field on `DeterministicVm` (never locks `Mutex<Player>`) so observing it
+    /// is strictly observation-pure and never perturbs raw WASM memory hashes.
     pub fn did_last_frame_hit_op_limit(&self) -> bool {
-        self.player
-            .lock()
-            .unwrap()
-            .deterministic_execution_timed_out()
+        self.last_frame_hit_op_limit
     }
 
     /// Returns the cached deterministic 64-bit logical state digest over frame index,

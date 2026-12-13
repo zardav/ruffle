@@ -88,13 +88,88 @@ if (process.env["SKIP_WASM_OPT"] !== "1" && hasCommand("wasm-opt")) {
 }
 
 const wasmBytes = readFileSync(outWasm);
+
+// 1. Strict WASM Import Allowlist & JS Glue Clock/Entropy Audit:
+//    Turns any upstream host wall-clock, timezone, performance.now, Math.random, or
+//    crypto.getRandomValues leak (direct or transitive) into a hard build error.
+const wasmMod = new WebAssembly.Module(wasmBytes);
+const wasmImports = WebAssembly.Module.imports(wasmMod);
+const ALLOWED_IMPORT_MODULES = [
+    /^\.\/ruffle_det_vm_bg\.js$/,
+    /^\.\/snippets\/ruffle_det_vm-[0-9a-f]+\/inline0\.js$/,
+];
+const BANNED_IMPORT_NAME =
+    /(?:performance|(?<![a-z])now(?![a-z])|getTime|getTimezoneOffset|Date|random|crypto|getRandomValues|Math)/i;
+const ALLOWED_IMPORT_NAME =
+    /^(?:det_has_trace_observer_js|det_has_fscommand_handler_js|__wbg_det_emit_trace_js_[0-9a-f]+|__wbg_det_emit_fscommand_js_[0-9a-f]+|__wbg_new_[0-9a-f]+|__wbg_stack_[0-9a-f]+|__wbg_error_[0-9a-f]+|__wbg_resolve_[0-9a-f]+|__wbg_then_[0-9a-f]+|__wbg_queueMicrotask_[0-9a-f]+|__wbg_static_accessor_(?:GLOBAL|GLOBAL_THIS|SELF|WINDOW)_[0-9a-f]+|__wbg___wbindgen_[a-zA-Z0-9_]+|__wbg__wbg_cb_unref_[0-9a-f]+|__wbindgen_[a-zA-Z0-9_]+)$/;
+
+const forbiddenImports: string[] = [];
+for (const imp of wasmImports) {
+    const modOk = ALLOWED_IMPORT_MODULES.some((re) => re.test(imp.module));
+    const nameOk =
+        !BANNED_IMPORT_NAME.test(imp.name) && ALLOWED_IMPORT_NAME.test(imp.name);
+    if (!modOk || !nameOk) {
+        forbiddenImports.push(`${imp.module} :: ${imp.name} (${imp.kind})`);
+    }
+}
+if (forbiddenImports.length > 0) {
+    throw new Error(
+        `Deterministic WASM import allowlist violation (${forbiddenImports.length} forbidden import(s))!\n` +
+            forbiddenImports.map((x) => `  - ${x}`).join("\n") +
+            `\nFull import table (${wasmImports.length}): ` +
+            wasmImports.map((i) => `${i.module}:${i.name}`).join(", "),
+    );
+}
+// Also audit the wasm-bindgen generated `__wbg_get_imports()` body so generic wrapper names
+// like `__wbg_new_0_*` cannot smuggle `new Date()`, `performance.now()`, or `crypto.getRandomValues()`.
+const importsFnMatch = jsSource.match(
+    /function __wbg_get_imports\([^)]*\)\s*\{[\s\S]*?^\}/m,
+);
+if (importsFnMatch) {
+    const glueBody = importsFnMatch[0];
+    const BANNED_GLUE_PATTERNS: Array<[string, RegExp]> = [
+        ["Date", /\bDate\b/],
+        ["performance", /\bperformance\b/],
+        ["getTimezoneOffset", /\bgetTimezoneOffset\b/],
+        ["getTime", /\bgetTime\b/],
+        ["Math.random", /\bMath\.random\b/],
+        ["crypto.getRandomValues", /\bgetRandomValues\b/],
+    ];
+    const glueHits = BANNED_GLUE_PATTERNS.filter(([, re]) => re.test(glueBody)).map(
+        ([label]) => label,
+    );
+    if (glueHits.length > 0) {
+        throw new Error(
+            `Deterministic WASM JS glue (__wbg_get_imports) contains forbidden host clock/entropy API(s): ${glueHits.join(", ")}`,
+        );
+    }
+}
+console.log(
+    `Verified deterministic WASM import allowlist: ${wasmImports.length} clean imports, 0 clock/entropy shims.`,
+);
+
 const wasmSha256 = createHash("sha256").update(wasmBytes).digest("hex");
 const computedWasmBuildId = `ruffle-det-vm-${wasmSha256.slice(0, 16)}`;
 
+// 2. Validate wasm-bindgen generated module globals before injecting reset hook so
+//    upstream wasm-bindgen codegen changes fail loudly instead of leaking state.
+const hasWasmGlobal = /\blet\s+[^;]*\bwasm\b/.test(jsSource);
+const hasWasmInstanceGlobal = /\blet\s+[^;]*\bwasmInstance\b/.test(jsSource);
+const hasCachedDv = /\blet\s+cachedDataViewMemory0\b/.test(jsSource);
+const hasCachedU8 = /\blet\s+cachedUint8ArrayMemory0\b/.test(jsSource);
+if (!hasWasmGlobal) {
+    throw new Error(
+        "wasm-bindgen codegen changed: expected module-level `let ... wasm` declaration in ruffle_det_vm.js",
+    );
+}
+const resetStmts = ["    wasm = undefined;"];
+if (hasWasmInstanceGlobal) resetStmts.push("    wasmInstance = undefined;");
+if (hasCachedDv) resetStmts.push("    cachedDataViewMemory0 = null;");
+if (hasCachedU8) resetStmts.push("    cachedUint8ArrayMemory0 = null;");
+
 let patchedJs = jsSource;
 if (!patchedJs.includes("__ruffle_det_reset_instance")) {
-    patchedJs +=
-        "\nexport function __ruffle_det_reset_instance() {\n    wasm = undefined;\n}\n";
+    patchedJs += `\nexport function __ruffle_det_reset_instance() {\n${resetStmts.join("\n")}\n}\n`;
 }
 if (!patchedJs.includes("__ruffle_det_wasm_build_id")) {
     patchedJs += `\nexport const __ruffle_det_wasm_build_id = ${JSON.stringify(computedWasmBuildId)};\n`;

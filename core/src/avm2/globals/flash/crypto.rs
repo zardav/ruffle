@@ -4,6 +4,7 @@ use crate::avm2::error::{Error2004Type, make_error_2004};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::{Activation, Error, Value};
+#[cfg(not(feature = "deterministic_strict"))]
 use rand::{TryRng, rngs::SysRng};
 
 /// Implements `flash.crypto.generateRandomBytes`
@@ -31,8 +32,15 @@ pub fn generate_random_bytes<'gc>(
     if activation.context.deterministic {
         activation.context.rng.fill_bytes(ba_write.bytes_mut());
     } else {
-        let mut rng = SysRng {};
-        rng.try_fill_bytes(ba_write.bytes_mut()).unwrap();
+        #[cfg(feature = "deterministic_strict")]
+        {
+            unreachable!("SysRng is disabled in deterministic_strict builds");
+        }
+        #[cfg(not(feature = "deterministic_strict"))]
+        {
+            let mut rng = SysRng {};
+            rng.try_fill_bytes(ba_write.bytes_mut()).unwrap();
+        }
     }
 
     Ok(ba.into())

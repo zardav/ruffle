@@ -592,11 +592,18 @@ impl Player {
             if self.deterministic {
                 self.run_frame();
             } else {
-                let timer = Instant::now();
-                self.run_frame();
-                let elapsed = timer.elapsed().as_millis() as f64;
+                #[cfg(feature = "deterministic_strict")]
+                {
+                    self.run_frame();
+                }
+                #[cfg(not(feature = "deterministic_strict"))]
+                {
+                    let timer = Instant::now(); // det-allow: non-deterministic host frame timing
+                    self.run_frame();
+                    let elapsed = timer.elapsed().as_millis() as f64;
 
-                self.add_frame_timing(elapsed);
+                    self.add_frame_timing(elapsed);
+                }
             }
 
             self.frame_accumulator -= frame_duration;
@@ -640,6 +647,12 @@ impl Player {
         });
         self.frame_accumulator += FloatDuration::from_secs(audio_skew);
 
+        self.tick_post_frame_subsystems(dt);
+    }
+
+    /// Runs the per-tick post-frame subsystems shared by both `tick()` and
+    /// deterministic `step_frame()` so upstream subsystem additions stay in sync.
+    fn tick_post_frame_subsystems(&mut self, dt: FloatDuration) {
         self.update_sockets();
         self.update_net_connections();
         self.update_workers();
@@ -2028,8 +2041,10 @@ impl Player {
 
     #[instrument(level = "debug", skip_all)]
     pub fn run_frame(&mut self) {
-        if self.deterministic {
+        if self.deterministic && !self.deterministic_frame_began {
             self.deterministic_timeout_checks_used.set(0);
+            self.deterministic_timed_out.set(false);
+            self.actions_since_timeout_check = 0;
         }
         let frame_time = self.frame_time(750_000_000.0);
         let frame_time = Duration::from_nanos(frame_time as u64);
@@ -2101,8 +2116,8 @@ impl Player {
             self.deterministic_timeout_checks_used.set(0);
             self.deterministic_timed_out.set(false);
             self.actions_since_timeout_check = 0;
+            self.deterministic_frame_began = true;
         }
-        self.deterministic_frame_began = false;
         let dt_ms = if dt_ms.is_finite() && dt_ms > 0.0 {
             dt_ms
         } else {
@@ -2120,16 +2135,10 @@ impl Player {
             .map(DeterministicScopeGuard::enter);
 
         self.run_frame();
+        self.deterministic_frame_began = false;
         self.time_offset = 0;
 
-        self.update_sockets();
-        self.update_net_connections();
-        self.update_workers();
-        self.update_timers(dt);
-        self.update(|context| {
-            StreamManager::tick(context, dt);
-        });
-        self.audio.tick();
+        self.tick_post_frame_subsystems(dt);
 
         if render {
             self.render();
@@ -2476,7 +2485,14 @@ impl Player {
                 update_start: if this.deterministic {
                     None
                 } else {
-                    Some(Instant::now())
+                    #[cfg(feature = "deterministic_strict")]
+                    {
+                        None
+                    }
+                    #[cfg(not(feature = "deterministic_strict"))]
+                    {
+                        Some(Instant::now()) // det-allow: non-deterministic host timeout
+                    }
                 },
                 max_execution_duration: this.max_execution_duration,
                 focus_tracker: stage.focus_tracker(),
@@ -3303,7 +3319,18 @@ impl PlayerBuilder {
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 deterministic,
                 virtual_clock: virtual_clock.clone(),
-                start_time: if deterministic { None } else { Some(Instant::now()) },
+                start_time: if deterministic {
+                    None
+                } else {
+                    #[cfg(feature = "deterministic_strict")]
+                    {
+                        None
+                    }
+                    #[cfg(not(feature = "deterministic_strict"))]
+                    {
+                        Some(Instant::now()) // det-allow: non-deterministic host start_time
+                    }
+                },
                 time_offset: 0,
                 time_til_next_timer: None,
                 max_execution_duration: self.max_execution_duration,
@@ -3595,5 +3622,43 @@ mod frame_pacing_tests {
                 .chunks(2)
                 .all(|pair| pair == [0, 1])
         );
+    }
+
+    #[test]
+    fn begin_deterministic_frame_preserves_op_budget_across_run_frame() {
+        let cfg = crate::determinism::DeterministicConfig::new(0x1234, 1_700_000_000_000)
+            .with_fixed_fps(Some(60.0))
+            .with_max_timeout_checks(Some(4));
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_determinism(cfg)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+
+        // Simulate handle_event() consuming 3 of 4 timeout checks before step_frame() runs run_frame().
+        player.begin_deterministic_frame();
+        player.deterministic_timeout_checks_used.set(3);
+        player.step_frame(16.666, false);
+        assert!(
+            player.deterministic_timeout_checks_used.get() >= 3,
+            "run_frame() must NOT reset the op-budget counter already started by begin_deterministic_frame()"
+        );
+        assert!(!player.deterministic_frame_began);
+        assert!(!player.did_last_frame_hit_op_limit());
+
+        // Simulate handle_event() exhausting the op-budget; step_frame() must preserve timed-out flag.
+        player.begin_deterministic_frame();
+        player.deterministic_timeout_checks_used.set(4);
+        player.deterministic_timed_out.set(true);
+        player.step_frame(16.666, false);
+        assert!(
+            player.did_last_frame_hit_op_limit(),
+            "step_frame()/run_frame() must preserve deterministic_timed_out raised during handle_event()"
+        );
+
+        // Next clean frame without timeout resets the flag back to false.
+        player.step_frame(16.666, false);
+        assert!(!player.did_last_frame_hit_op_limit());
     }
 }

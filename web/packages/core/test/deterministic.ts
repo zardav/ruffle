@@ -5162,6 +5162,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             seed: 0x5a7e57a7en,
             startEpochMs: 1_716_000_000_000,
             fixedFps: 60,
+            rollbackMaxFrames: 16,
             wasmLoader,
         };
 
@@ -5244,14 +5245,47 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             assert.strictEqual(live.getLogicalStateHash(), control.getLogicalStateHash());
             assert.strictEqual(live.getStateHash(), control.getStateHash());
 
-            // 2. SOL rollback isolation: mutate SOL at frame 15, then reload frame-10 save —
-            //    frame-15 SOL mutation MUST vanish completely and restored VM must match control!
+            // 2. Mid-session importSols() invalidates pre-mutation recipe/replay/rollback history
+            //    (cannot fabricate an unrecorded SOL mutation from t=0), while delta-only saves and
+            //    reloading an earlier save-state still work cleanly!
             await live.importSols([["ephemeral_future_slot", new Uint8Array([0, 0xbf, 9, 9, 9])]]);
             const mutatedSols = await live.exportSols();
             assert.ok(
                 mutatedSols.some(([k]) => k === "ephemeral_future_slot"),
                 "expected temporary future SOL to be present before reload",
             );
+            await assert.rejects(
+                async () => {
+                    await live.exportReplay();
+                },
+                /importSols|delta-only|full history|canonical/i,
+                "exportReplay must reject after mid-session importSols()",
+            );
+            await assert.rejects(
+                async () => {
+                    await live.saveStateDelta({ includeRecipe: true });
+                },
+                /importSols|delta-only|full history|canonical/i,
+                "saveStateDelta({ includeRecipe: true }) must reject after mid-session importSols()",
+            );
+            const deltaOnlyAfterSol = await live.saveStateDelta({ includeRecipe: false });
+            assert.ok(deltaOnlyAfterSol.byteLength > 0);
+            await assert.rejects(
+                async () => {
+                    await live.seekLiveFrame(10);
+                },
+                /history|rollback|buffer|importSols|delta-only/i,
+                "seekLiveFrame before mid-session importSols() must reject",
+            );
+            await assert.rejects(
+                async () => {
+                    await live.rollbackAndResimulate(10, {});
+                },
+                /history|rollback|buffer|importSols|delta-only/i,
+                "rollbackAndResimulate before mid-session importSols() must reject",
+            );
+            // Reloading frame-10 save MUST still succeed, discard the frame-15 SOL mutation,
+            // and match control bit-for-bit!
             const reloadRes = await live.loadStateDelta(saveFrame10);
             assert.strictEqual(reloadRes.mode, "fast-delta");
             assert.strictEqual(live.getFrameIndex(), 10);
@@ -5275,5 +5309,115 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             live.destroy();
             control.destroy();
         }
+    });
+
+    it("Codec rejects malformed UTF-8 in TLV 0x0007, oversized text_input codepoint, and trailing bytes", async function () {
+
+        // Helper: build a minimal valid RFSS v1 envelope with optional raw TLV trailer bytes
+        const buildMinimalRfss = (trailer: number[]): Uint8Array => {
+            const out: number[] = [
+                0x52, 0x46, 0x53, 0x53, // "RFSS"
+                1, 0, // format_version = 1 (u16 LE)
+                1, 0x62, // wasm_build_id = "b"
+                1, 0x63, // ruffle_commit = "c"
+                ...new Array(32).fill(1), // swf_sha256
+                0, 0, 0, 0, // frame_index = 0
+                1, 0, 0, 0, 0, 0, 0, 0, // seed = 1
+                0, 0, 0, 0, 0, 0, 0, 0, // start_epoch_ms = 0
+                0, 0, 0, 0, 0, 0, 0x4e, 0x40, // fixed_fps = 60.0 (f64 LE)
+                0, 0, 0, 0, // raw_mem_len = 0
+                0, 0, 0, 0, 0, 0, 0, 0, // state_hash = 0
+                0, // flags = 0 (no recipe, no delta, no sols)
+                ...trailer,
+            ];
+            return new Uint8Array(out);
+        };
+
+        // Sanity: valid empty RFSS parses cleanly
+        assert.strictEqual(parseSaveStateEnvelope(buildMinimalRfss([])).header.frame_index, 0);
+
+        // 1. Invalid UTF-8 inside RFSS TLV 0x0007 must throw (not be swallowed by JSON.parse catch)
+        assert.throws(
+            () =>
+                parseSaveStateEnvelope(
+                    buildMinimalRfss([
+                        1, // tlvCount = 1
+                        0x07, 0x00, // tag = 0x0007
+                        2, // len = 2
+                        0xff, 0xfe, // invalid UTF-8
+                    ]),
+                ),
+            "parseSaveStateEnvelope must reject invalid UTF-8 in TLV 0x0007",
+        );
+
+        // 2. Trailing garbage after RFSS TLV trailer must throw
+        assert.throws(
+            () =>
+                parseSaveStateEnvelope(
+                    buildMinimalRfss([
+                        0, // tlvCount = 0
+                        0xde, // trailing garbage byte
+                    ]),
+                ),
+            /Trailing bytes/i,
+        );
+
+        // Helper: build a minimal RFRP v1 envelope from raw uncompressed payload bytes
+        const buildMinimalRfrp = async (eventsSection: number[], trailer: number[]): Promise<Uint8Array> => {
+            const payload = new Uint8Array([
+                1, 0x62, // wasm_build_id = "b"
+                1, 0x63, // ruffle_commit = "c"
+                ...new Array(32).fill(2), // swf_sha256
+                1, 0, 0, 0, 0, 0, 0, 0, // seed = 1
+                0, 0, 0, 0, 0, 0, 0, 0, // start_epoch_ms = 0
+                0, 0, 0, 0, 0, 0, 0x4e, 0x40, // fixed_fps = 60.0
+                1, 0, 0, 0, // total_frames = 1
+                0, // solCount = 0
+                0, // cpCount = 0
+                ...eventsSection,
+                ...trailer,
+            ]);
+            const gz = await gzipCompress(payload);
+            const out = new Uint8Array(6 + gz.byteLength);
+            out.set([0x52, 0x46, 0x52, 0x50, 1, 0], 0);
+            out.set(gz, 6);
+            return out;
+        };
+
+        // Sanity: valid empty RFRP parses cleanly
+        const okRfrp = await buildMinimalRfrp([0], []);
+        assert.strictEqual((await parseReplayEnvelope(okRfrp)).header.total_frames, 1);
+
+        // 3. Invalid UTF-8 inside RFRP TLV 0x0007 must reject
+        const badUtf8Rfrp = await buildMinimalRfrp([0], [1, 0x07, 0x00, 2, 0xff, 0xfe]);
+        await assert.rejects(async () => {
+            await parseReplayEnvelope(badUtf8Rfrp);
+        }, "parseReplayEnvelope must reject invalid UTF-8 in TLV 0x0007");
+
+        // 4. text_input codepoint > u32::MAX (0x1_0000_0000) must reject
+        const hugeCodepointRfrp = await buildMinimalRfrp(
+            [
+                1, // evCount = 1
+                0, // frameDelta = 0
+                7, // kind = text_input
+                0x80, 0x80, 0x80, 0x80, 0x10, // varuint 2^32 = 4294967296
+            ],
+            [],
+        );
+        await assert.rejects(
+            async () => {
+                await parseReplayEnvelope(hugeCodepointRfrp);
+            },
+            /codepoint exceeds u32/i,
+        );
+
+        // 5. Trailing garbage after RFRP TLV trailer must reject
+        const trailingRfrp = await buildMinimalRfrp([0], [0, 0xab]);
+        await assert.rejects(
+            async () => {
+                await parseReplayEnvelope(trailingRfrp);
+            },
+            /Trailing bytes/i,
+        );
     });
 });

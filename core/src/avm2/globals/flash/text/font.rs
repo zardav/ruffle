@@ -135,6 +135,7 @@ pub fn enumerate_fonts<'gc>(
             .then_with(|| da.bold().cmp(&db.bold()))
             .then_with(|| da.italic().cmp(&db.italic()))
             .then_with(|| da.name().cmp(db.name()))
+            .then_with(|| (a.font_type() as u8).cmp(&(b.font_type() as u8)))
     });
 
     let font_class = activation.avm2().classes().font;

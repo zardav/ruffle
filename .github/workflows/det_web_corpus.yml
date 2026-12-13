@@ -73,8 +73,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "det-web-wasm"
-      - name: Install wasm-bindgen-cli 0.2.127
-        run: cargo install --locked wasm-bindgen-cli --version 0.2.127
+      - name: Install wasm-bindgen-cli (synced from Cargo.lock)
+        run: |
+          WBG_VER=$(python3 -c 'import re, pathlib; m = re.search(r"name = \"wasm-bindgen\"\nversion = \"([^\"]+)\"", pathlib.Path("Cargo.lock").read_text()); assert m, "wasm-bindgen not found in Cargo.lock"; print(m.group(1))')
+          echo "Installing wasm-bindgen-cli $WBG_VER"
+          cargo install --locked wasm-bindgen-cli --version "$WBG_VER"
       - name: Install wasm-opt
         uses: sigoden/install-binary@v1
         with:

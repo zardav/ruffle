@@ -42,6 +42,7 @@ const TIER1_SWFS: &[SwfCase] = &[
     SwfCase { rel_path: "from_shumway/bitmapbuttons/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: false , expect_nonzero_traces: false },
     // Audio (Stream, Multi-Sound, Mixing)
     SwfCase { rel_path: "audio/stream_incomplete_loop/test.swf", frames: 30, expect_nonzero_audio: true, load_siblings: false , expect_nonzero_traces: false },
+    SwfCase { rel_path: "avm2/audio_computespectrum/test.swf", frames: 60, expect_nonzero_audio: true, load_siblings: false , expect_nonzero_traces: true },
     SwfCase { rel_path: "avm2/sound_load_multiple/test.swf", frames: 30, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
     SwfCase { rel_path: "from_gnash/actionscript.all/Sound-v8/test.swf", frames: 24, expect_nonzero_audio: false, load_siblings: true , expect_nonzero_traces: false },
     // BitmapData, SoftCanvas & Filters

@@ -52,6 +52,7 @@ enumset = "1.1.13"
 bytemuck = { workspace = true, features = ["derive"] }
 clap = { workspace = true, optional=true }
 realfft = "3.5.0"
+libm = "0.2.16"
 hashbrown = { workspace = true }
 scopeguard = "1.2.0"
 fluent-templates = { workspace = true }
@@ -95,6 +96,8 @@ egui = ["dep:egui", "dep:egui_extras", "png"]
 jpegxr = ["dep:jpegxr", "ruffle_render/jpegxr", "lzma"]
 default_font = []
 serde = ["serde/derive"]
+# Disables host wall-clock / OS-RNG fallback paths so deterministic builds fail loudly instead of leaking entropy.
+deterministic_strict = []
 
 [build-dependencies]
 build_playerglobal = { path = "build_playerglobal" }

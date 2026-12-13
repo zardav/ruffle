@@ -17,14 +17,15 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ruffle_core = { path = "../core", features = ["audio", "mp3", "aac", "nellymoser", "default_compatibility_rules", "default_font", "lzma"] }
+ruffle_core = { path = "../core", features = ["audio", "mp3", "aac", "nellymoser", "default_compatibility_rules", "default_font", "lzma", "deterministic_strict"] }
 ruffle_render = { path = "../render" }
 swf = { path = "../swf" }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-chrono = { workspace = true, features = ["clock"] }
+chrono = { workspace = true }
+libm = "0.2.16"
 url = { workspace = true }
 async-channel = { workspace = true }
 encoding_rs = { workspace = true }
@@ -32,7 +33,6 @@ indexmap = { workspace = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen = { workspace = true }
-chrono = { workspace = true, features = ["wasmbind", "clock"] }
 getrandom = "0.4"
 console_error_panic_hook = "0.1.7"
 

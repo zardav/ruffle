@@ -279,10 +279,18 @@ impl<'gc> UpdateContext<'gc> {
     pub fn elapsed_millis(&self) -> u32 {
         if let Some(ms) = self.virtual_elapsed_ms {
             ms
-        } else if let Some(start) = self.start_time {
-            Instant::now().duration_since(start).as_millis() as u32
         } else {
-            0
+            #[cfg(feature = "deterministic_strict")]
+            {
+                let _ = self.start_time;
+                0
+            }
+            #[cfg(not(feature = "deterministic_strict"))]
+            if let Some(start) = self.start_time {
+                Instant::now().duration_since(start).as_millis() as u32 // det-allow: non-deterministic host timer
+            } else {
+                0
+            }
         }
     }
 

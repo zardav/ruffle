@@ -107,46 +107,82 @@ pub fn compute_spectrum<'gc>(
     let stretch = args.get_i32(2);
 
     if fft {
-        // Flash Player appears to do a 2048-long FFT with only the first 512 samples filled in...
-        static FFT: LazyLock<Arc<dyn realfft::RealToComplex<f32>>> =
-            LazyLock::new(|| realfft::RealFftPlanner::new().plan_fft_forward(2048));
+        if activation.context.deterministic {
+            // Deterministic pure-scalar 2048-point radix-2 Cooley-Tukey FFT using `libm`
+            // so x86_64/ARM64/wasm32 produce bit-identical spectrums without CPU-dispatched
+            // SIMD/FMA or platform libm drift.
+            let mut in_left = [0.0f32; 2048];
+            let mut in_right = [0.0f32; 2048];
+            for ((il, ir), h) in in_left
+                .iter_mut()
+                .zip(in_right.iter_mut())
+                .zip(hist.iter())
+                .take(512)
+            {
+                *il = h[0];
+                *ir = h[1];
+            }
+            let out_left = deterministic_fft_2048_real_re(&in_left);
+            let out_right = deterministic_fft_2048_real_re(&in_right);
+            #[inline]
+            fn postproc_det(x: f32) -> f32 {
+                let a = x.abs();
+                if a <= 1.0 {
+                    0.0
+                } else {
+                    libm::logf(a) / 4.0
+                }
+            }
+            for (h, (ol, or)) in hist
+                .iter_mut()
+                .zip(out_left.iter().zip(out_right.iter()))
+                .take(512)
+            {
+                *h = [postproc_det(*ol), postproc_det(*or)];
+            }
+        } else {
+            // Flash Player appears to do a 2048-long FFT with only the first 512 samples filled in...
+            // det-allow: non-deterministic host FFT path only
+            static FFT: LazyLock<Arc<dyn realfft::RealToComplex<f32>>> =
+                LazyLock::new(|| realfft::RealFftPlanner::new().plan_fft_forward(2048)); // det-allow: non-deterministic host FFT path only
 
-        let fft = FFT.deref();
+            let fft = FFT.deref();
 
-        let mut in_left = fft.make_input_vec();
-        let mut in_right = fft.make_input_vec();
+            let mut in_left = fft.make_input_vec();
+            let mut in_right = fft.make_input_vec();
 
-        for ((il, ir), h) in in_left
-            .iter_mut()
-            .zip(in_right.iter_mut())
-            .zip(hist)
-            .take(512)
-        {
-            *il = h[0];
-            *ir = h[1];
-        }
+            for ((il, ir), h) in in_left
+                .iter_mut()
+                .zip(in_right.iter_mut())
+                .zip(hist)
+                .take(512)
+            {
+                *il = h[0];
+                *ir = h[1];
+            }
 
-        let mut out_left = fft.make_output_vec();
-        let mut out_right = fft.make_output_vec();
+            let mut out_left = fft.make_output_vec();
+            let mut out_right = fft.make_output_vec();
 
-        // An error is only returned if any of the slices are the wrong size,
-        // but they can't be, because the fft made them itself.
-        let mut scratch = fft.make_scratch_vec();
-        let _ = fft.process_with_scratch(&mut in_left, &mut out_left, &mut scratch);
-        let _ = fft.process_with_scratch(&mut in_right, &mut out_right, &mut scratch);
+            // An error is only returned if any of the slices are the wrong size,
+            // but they can't be, because the fft made them itself.
+            let mut scratch = fft.make_scratch_vec();
+            let _ = fft.process_with_scratch(&mut in_left, &mut out_left, &mut scratch);
+            let _ = fft.process_with_scratch(&mut in_right, &mut out_right, &mut scratch);
 
-        // This function was reverse-engineered with blood and tears.
-        #[inline]
-        fn postproc(x: f32) -> f32 {
-            x.abs().ln().max(0.0) / 4.0
-        }
+            // This function was reverse-engineered with blood and tears.
+            #[inline]
+            fn postproc(x: f32) -> f32 {
+                x.abs().ln().max(0.0) / 4.0
+            }
 
-        for (h, (ol, or)) in hist
-            .iter_mut()
-            .zip((out_left.iter()).zip(out_right.iter()))
-            .take(512)
-        {
-            *h = [postproc(ol.re), postproc(or.re)];
+            for (h, (ol, or)) in hist
+                .iter_mut()
+                .zip((out_left.iter()).zip(out_right.iter()))
+                .take(512)
+            {
+                *h = [postproc(ol.re), postproc(or.re)];
+            }
         }
     }
 
@@ -191,4 +227,75 @@ pub fn compute_spectrum<'gc>(
     // The read head has to be rewound for AS.
     bytearray.set_position(0);
     Ok(Value::Undefined)
+}
+
+/// Pure-scalar 2048-point radix-2 Cooley-Tukey forward FFT returning the real parts of
+/// bins `0..512`, using `libm` trig so native and WASM targets match bit-for-bit.
+fn deterministic_fft_2048_real_re(input: &[f32; 2048]) -> [f32; 512] {
+    const N: usize = 2048;
+    const LOG2_N: u32 = 11;
+    let mut re = [0.0f32; N];
+    let mut im = [0.0f32; N];
+    for (i, &val) in input.iter().enumerate() {
+        let rev = (i.reverse_bits()) >> (usize::BITS - LOG2_N);
+        re[rev] = val;
+    }
+    let mut len = 2usize;
+    while len <= N {
+        let half = len >> 1;
+        let angle_step = -core::f32::consts::TAU / (len as f32);
+        for start in (0..N).step_by(len) {
+            for k in 0..half {
+                let angle = angle_step * (k as f32);
+                let wr = libm::cosf(angle);
+                let wi = libm::sinf(angle);
+                let u_idx = start + k;
+                let v_idx = u_idx + half;
+                let vr = re[v_idx];
+                let vi = im[v_idx];
+                let tr = wr * vr - wi * vi;
+                let ti = wr * vi + wi * vr;
+                let ur = re[u_idx];
+                let ui = im[u_idx];
+                re[u_idx] = ur + tr;
+                im[u_idx] = ui + ti;
+                re[v_idx] = ur - tr;
+                im[v_idx] = ui - ti;
+            }
+        }
+        len <<= 1;
+    }
+    let mut out = [0.0f32; 512];
+    out.copy_from_slice(&re[..512]);
+    out
+}
+
+#[cfg(test)]
+mod deterministic_fft_tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_fft_matches_realfft_within_float_tolerance() {
+        let mut input = [0.0f32; 2048];
+        for (i, slot) in input.iter_mut().take(512).enumerate() {
+            let t = i as f32;
+            *slot = libm::sinf(t * 0.13) * 0.6 + libm::cosf(t * 0.37) * 0.4;
+        }
+        let det = deterministic_fft_2048_real_re(&input);
+
+        let mut planner = realfft::RealFftPlanner::<f32>::new();
+        let r2c = planner.plan_fft_forward(2048);
+        let mut in_vec = input.to_vec();
+        let mut out_vec = r2c.make_output_vec();
+        r2c.process(&mut in_vec, &mut out_vec).unwrap();
+
+        for (i, (&d, c)) in det.iter().zip(out_vec.iter()).enumerate() {
+            let diff = (d - c.re).abs();
+            assert!(
+                diff < 1e-2,
+                "bin {i}: det={d} vs realfft={} (diff={diff})",
+                c.re
+            );
+        }
+    }
 }

@@ -2900,6 +2900,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     JSON.stringify(mergeSolsLists(existing, normalized)),
                 );
             }
+            // Mid-session SOL mutation breaks frame-0 canonical recipe reproducibility,
+            // so advance #historyStartFrame and clear pre-mutation rollback/seek history
+            // consistently with delta-only loadStateDelta().
+            this.#recordedInputsByFrame.clear();
+            this.#historyStartFrame = vm.frame_index();
+            this.#recordedCheckpoints = [];
+            this.#rollbackRing = [];
+            this.#clearReplayState();
         });
     }
 
@@ -3341,11 +3349,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             ) {
                                 this.#replayPlaying = false;
                                 this.#accumulatorMs = 0;
+                                this.#rafId = null;
                                 this.#emit("replayEnd", {
                                     totalFrames:
                                         this.#loadedReplay.total_frames,
                                 });
-                                break;
+                                return;
                             }
                             const replayInputs =
                                 this.#replayEventsMap.get(this.frameIndex) ??

@@ -1107,8 +1107,8 @@ fn convert_command_list(list: &CommandList) -> Vec<ProxyCommand> {
                 bitmap,
                 transform,
                 smoothing,
+                pixel_snapping: _,
                 region,
-                ..
             } => {
                 if let Some(bitmap_id) = extract_bitmap_id(bitmap) {
                     out.push(ProxyCommand::RenderBitmap {
@@ -1425,14 +1425,76 @@ impl<'a> SoftCanvas<'a> {
     }
 }
 
+const SRGB_U8_TO_LINEAR_LUT: [f32; 256] = [
+    0.000000000e+00_f32, 3.035269835e-04_f32, 6.070539671e-04_f32, 9.105809506e-04_f32,
+    1.214107934e-03_f32, 1.517634918e-03_f32, 1.821161901e-03_f32, 2.124688885e-03_f32,
+    2.428215868e-03_f32, 2.731742852e-03_f32, 3.035269835e-03_f32, 3.346535764e-03_f32,
+    3.676507324e-03_f32, 4.024717018e-03_f32, 4.391442037e-03_f32, 4.776953481e-03_f32,
+    5.181516702e-03_f32, 5.605391624e-03_f32, 6.048833023e-03_f32, 6.512090793e-03_f32,
+    6.995410187e-03_f32, 7.499032043e-03_f32, 8.023192985e-03_f32, 8.568125618e-03_f32,
+    9.134058702e-03_f32, 9.721217320e-03_f32, 1.032982303e-02_f32, 1.096009401e-02_f32,
+    1.161224518e-02_f32, 1.228648836e-02_f32, 1.298303234e-02_f32, 1.370208305e-02_f32,
+    1.444384360e-02_f32, 1.520851442e-02_f32, 1.599629337e-02_f32, 1.680737575e-02_f32,
+    1.764195449e-02_f32, 1.850022013e-02_f32, 1.938236096e-02_f32, 2.028856306e-02_f32,
+    2.121901038e-02_f32, 2.217388479e-02_f32, 2.315336618e-02_f32, 2.415763245e-02_f32,
+    2.518685963e-02_f32, 2.624122189e-02_f32, 2.732089164e-02_f32, 2.842603950e-02_f32,
+    2.955683444e-02_f32, 3.071344373e-02_f32, 3.189603307e-02_f32, 3.310476657e-02_f32,
+    3.433980681e-02_f32, 3.560131488e-02_f32, 3.688945040e-02_f32, 3.820437160e-02_f32,
+    3.954623528e-02_f32, 4.091519691e-02_f32, 4.231141062e-02_f32, 4.373502926e-02_f32,
+    4.518620439e-02_f32, 4.666508634e-02_f32, 4.817182423e-02_f32, 4.970656598e-02_f32,
+    5.126945837e-02_f32, 5.286064702e-02_f32, 5.448027644e-02_f32, 5.612849005e-02_f32,
+    5.780543019e-02_f32, 5.951123816e-02_f32, 6.124605423e-02_f32, 6.301001765e-02_f32,
+    6.480326669e-02_f32, 6.662593864e-02_f32, 6.847816984e-02_f32, 7.036009570e-02_f32,
+    7.227185068e-02_f32, 7.421356838e-02_f32, 7.618538148e-02_f32, 7.818742181e-02_f32,
+    8.021982031e-02_f32, 8.228270713e-02_f32, 8.437621154e-02_f32, 8.650046204e-02_f32,
+    8.865558629e-02_f32, 9.084171118e-02_f32, 9.305896285e-02_f32, 9.530746663e-02_f32,
+    9.758734714e-02_f32, 9.989872825e-02_f32, 1.022417331e-01_f32, 1.046164841e-01_f32,
+    1.070231030e-01_f32, 1.094617108e-01_f32, 1.119324278e-01_f32, 1.144353738e-01_f32,
+    1.169706678e-01_f32, 1.195384280e-01_f32, 1.221387722e-01_f32, 1.247718176e-01_f32,
+    1.274376804e-01_f32, 1.301364767e-01_f32, 1.328683216e-01_f32, 1.356333297e-01_f32,
+    1.384316150e-01_f32, 1.412632911e-01_f32, 1.441284709e-01_f32, 1.470272665e-01_f32,
+    1.499597898e-01_f32, 1.529261520e-01_f32, 1.559264637e-01_f32, 1.589608351e-01_f32,
+    1.620293756e-01_f32, 1.651321945e-01_f32, 1.682694002e-01_f32, 1.714411007e-01_f32,
+    1.746474037e-01_f32, 1.778884160e-01_f32, 1.811642442e-01_f32, 1.844749945e-01_f32,
+    1.878207723e-01_f32, 1.912016827e-01_f32, 1.946178304e-01_f32, 1.980693196e-01_f32,
+    2.015562538e-01_f32, 2.050787364e-01_f32, 2.086368701e-01_f32, 2.122307574e-01_f32,
+    2.158605001e-01_f32, 2.195261997e-01_f32, 2.232279573e-01_f32, 2.269658735e-01_f32,
+    2.307400485e-01_f32, 2.345505822e-01_f32, 2.383975738e-01_f32, 2.422811225e-01_f32,
+    2.462013267e-01_f32, 2.501582847e-01_f32, 2.541520943e-01_f32, 2.581828529e-01_f32,
+    2.622506575e-01_f32, 2.663556048e-01_f32, 2.704977910e-01_f32, 2.746773121e-01_f32,
+    2.788942635e-01_f32, 2.831487404e-01_f32, 2.874408377e-01_f32, 2.917706498e-01_f32,
+    2.961382708e-01_f32, 3.005437944e-01_f32, 3.049873141e-01_f32, 3.094689228e-01_f32,
+    3.139887134e-01_f32, 3.185467781e-01_f32, 3.231432091e-01_f32, 3.277780981e-01_f32,
+    3.324515363e-01_f32, 3.371636150e-01_f32, 3.419144249e-01_f32, 3.467040564e-01_f32,
+    3.515325995e-01_f32, 3.564001441e-01_f32, 3.613067798e-01_f32, 3.662525956e-01_f32,
+    3.712376805e-01_f32, 3.762621230e-01_f32, 3.813260114e-01_f32, 3.864294338e-01_f32,
+    3.915724777e-01_f32, 3.967552307e-01_f32, 4.019777798e-01_f32, 4.072402119e-01_f32,
+    4.125426135e-01_f32, 4.178850708e-01_f32, 4.232676700e-01_f32, 4.286904966e-01_f32,
+    4.341536362e-01_f32, 4.396571738e-01_f32, 4.452011945e-01_f32, 4.507857828e-01_f32,
+    4.564110232e-01_f32, 4.620769997e-01_f32, 4.677837961e-01_f32, 4.735314961e-01_f32,
+    4.793201831e-01_f32, 4.851499401e-01_f32, 4.910208498e-01_f32, 4.969329951e-01_f32,
+    5.028864580e-01_f32, 5.088813209e-01_f32, 5.149176654e-01_f32, 5.209955732e-01_f32,
+    5.271151257e-01_f32, 5.332764040e-01_f32, 5.394794890e-01_f32, 5.457244614e-01_f32,
+    5.520114015e-01_f32, 5.583403896e-01_f32, 5.647115057e-01_f32, 5.711248295e-01_f32,
+    5.775804404e-01_f32, 5.840784179e-01_f32, 5.906188409e-01_f32, 5.972017884e-01_f32,
+    6.038273389e-01_f32, 6.104955708e-01_f32, 6.172065624e-01_f32, 6.239603917e-01_f32,
+    6.307571363e-01_f32, 6.375968740e-01_f32, 6.444796820e-01_f32, 6.514056374e-01_f32,
+    6.583748173e-01_f32, 6.653872983e-01_f32, 6.724431570e-01_f32, 6.795424696e-01_f32,
+    6.866853124e-01_f32, 6.938717613e-01_f32, 7.011018919e-01_f32, 7.083757799e-01_f32,
+    7.156935005e-01_f32, 7.230551289e-01_f32, 7.304607401e-01_f32, 7.379104088e-01_f32,
+    7.454042095e-01_f32, 7.529422168e-01_f32, 7.605245047e-01_f32, 7.681511472e-01_f32,
+    7.758222183e-01_f32, 7.835377915e-01_f32, 7.912979403e-01_f32, 7.991027380e-01_f32,
+    8.069522577e-01_f32, 8.148465722e-01_f32, 8.227857544e-01_f32, 8.307698768e-01_f32,
+    8.387990117e-01_f32, 8.468732315e-01_f32, 8.549926081e-01_f32, 8.631572135e-01_f32,
+    8.713671192e-01_f32, 8.796223969e-01_f32, 8.879231179e-01_f32, 8.962693534e-01_f32,
+    9.046611744e-01_f32, 9.130986518e-01_f32, 9.215818563e-01_f32, 9.301108584e-01_f32,
+    9.386857285e-01_f32, 9.473065367e-01_f32, 9.559733532e-01_f32, 9.646862479e-01_f32,
+    9.734452904e-01_f32, 9.822505503e-01_f32, 9.911020971e-01_f32, 1.000000000e+00_f32,
+];
+
 #[inline]
 fn srgb_u8_to_linear(v: u8) -> f32 {
-    let c = f32::from(v) / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    SRGB_U8_TO_LINEAR_LUT[v as usize]
 }
 
 #[inline]
@@ -1441,7 +1503,7 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
     let s = if clamped <= 0.003_130_8 {
         clamped * 12.92
     } else {
-        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+        1.055 * libm::powf(clamped, 1.0 / 2.4) - 0.055
     };
     (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
@@ -1814,6 +1876,9 @@ enum SoftMaskFrame {
     NestedSuppressed,
 }
 
+const MAX_OFFSCREEN_DEPTH: usize = 8;
+const MAX_OFFSCREEN_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+
 fn rasterize_commands(
     canvas: &mut SoftCanvas<'_>,
     commands: &[ProxyCommand],
@@ -1821,6 +1886,30 @@ fn rasterize_commands(
     bitmaps: &BTreeMap<u32, StoredBitmap>,
     parent_matrix: ProxyMatrix,
     blend_mode: u8,
+) {
+    let mut scratch_used = 0usize;
+    rasterize_commands_inner(
+        canvas,
+        commands,
+        shapes,
+        bitmaps,
+        parent_matrix,
+        blend_mode,
+        0,
+        &mut scratch_used,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_commands_inner(
+    canvas: &mut SoftCanvas<'_>,
+    commands: &[ProxyCommand],
+    shapes: &BTreeMap<u32, StoredShape>,
+    bitmaps: &BTreeMap<u32, StoredBitmap>,
+    parent_matrix: ProxyMatrix,
+    blend_mode: u8,
+    depth: usize,
+    scratch_used: &mut usize,
 ) {
     let mut mask_stack: Vec<SoftMaskFrame> = Vec::new();
 
@@ -2122,7 +2211,15 @@ fn rasterize_commands(
             }
             ProxyCommand::Blend { mode, commands } => {
                 if *mode == BlendMode::Layer as u8 {
-                    let len = (canvas.width * canvas.height * 4) as usize;
+                    let len = (canvas.width as usize)
+                        .saturating_mul(canvas.height as usize)
+                        .saturating_mul(4);
+                    if depth >= MAX_OFFSCREEN_DEPTH
+                        || scratch_used.saturating_add(len) > MAX_OFFSCREEN_SCRATCH_BYTES
+                    {
+                        continue;
+                    }
+                    *scratch_used += len;
                     let bounds =
                         PixelRegion::for_whole_size(canvas.width as u32, canvas.height as u32);
                     let mut layer_buf = vec![0u8; len];
@@ -2133,13 +2230,15 @@ fn rasterize_commands(
                             bounds,
                             &mut layer_buf,
                         );
-                        rasterize_commands(
+                        rasterize_commands_inner(
                             &mut layer_canvas,
                             commands,
                             shapes,
                             bitmaps,
                             parent_matrix,
                             BlendMode::Normal as u8,
+                            depth + 1,
+                            scratch_used,
                         );
                     }
                     for y in canvas.clip_y0..canvas.clip_y1 {
@@ -2159,24 +2258,61 @@ fn rasterize_commands(
                             }
                         }
                     }
-                } else {
-                    rasterize_commands(canvas, commands, shapes, bitmaps, parent_matrix, *mode);
+                    *scratch_used = scratch_used.saturating_sub(len);
+                } else if depth < MAX_OFFSCREEN_DEPTH {
+                    rasterize_commands_inner(
+                        canvas,
+                        commands,
+                        shapes,
+                        bitmaps,
+                        parent_matrix,
+                        *mode,
+                        depth + 1,
+                        scratch_used,
+                    );
                 }
             }
             ProxyCommand::RenderAlphaMask { maskee, mask } => {
-                let len = (canvas.width * canvas.height * 4) as usize;
+                let len = (canvas.width as usize)
+                    .saturating_mul(canvas.height as usize)
+                    .saturating_mul(4);
+                let needed = len.saturating_mul(2);
+                if depth >= MAX_OFFSCREEN_DEPTH
+                    || scratch_used.saturating_add(needed) > MAX_OFFSCREEN_SCRATCH_BYTES
+                {
+                    continue;
+                }
+                *scratch_used += needed;
                 let bounds = PixelRegion::for_whole_size(canvas.width as u32, canvas.height as u32);
                 let mut maskee_buf = vec![0u8; len];
                 let mut mask_buf = vec![0u8; len];
                 {
                     let mut c1 =
                         SoftCanvas::new(canvas.width as u32, canvas.height as u32, bounds, &mut maskee_buf);
-                    rasterize_commands(&mut c1, maskee, shapes, bitmaps, parent_matrix, BlendMode::Normal as u8);
+                    rasterize_commands_inner(
+                        &mut c1,
+                        maskee,
+                        shapes,
+                        bitmaps,
+                        parent_matrix,
+                        BlendMode::Normal as u8,
+                        depth + 1,
+                        scratch_used,
+                    );
                 }
                 {
                     let mut c2 =
                         SoftCanvas::new(canvas.width as u32, canvas.height as u32, bounds, &mut mask_buf);
-                    rasterize_commands(&mut c2, mask, shapes, bitmaps, parent_matrix, BlendMode::Normal as u8);
+                    rasterize_commands_inner(
+                        &mut c2,
+                        mask,
+                        shapes,
+                        bitmaps,
+                        parent_matrix,
+                        BlendMode::Normal as u8,
+                        depth + 1,
+                        scratch_used,
+                    );
                 }
                 for y in canvas.clip_y0..canvas.clip_y1 {
                     for x in canvas.clip_x0..canvas.clip_x1 {
@@ -2191,6 +2327,7 @@ fn rasterize_commands(
                         }
                     }
                 }
+                *scratch_used = scratch_used.saturating_sub(needed);
             }
         }
     }
@@ -3874,5 +4011,57 @@ mod tests {
             PixelBenderOutput::Bytes(b) => assert_eq!(b.len(), 8 * 8 * 4 * 4),
             _ => panic!("expected PixelBenderOutput::Bytes"),
         }
+    }
+
+    #[test]
+    fn softcanvas_srgb_lut_and_offscreen_depth_cap() {
+        // Every 8-bit sRGB channel value must round-trip cleanly through LUT -> libm::powf.
+        for v in 0u8..=255u8 {
+            let lin = srgb_u8_to_linear(v);
+            assert!(lin.is_finite() && (0.0..=1.0).contains(&lin));
+            assert_eq!(
+                linear_to_srgb_u8(lin),
+                v,
+                "sRGB LUT round-trip mismatch at channel value {v}"
+            );
+        }
+
+        // Deeply nested offscreen Blend::Layer commands (> MAX_OFFSCREEN_DEPTH) must terminate
+        // cleanly without panicking or blowing the scratch-byte cap.
+        let mut nested = vec![ProxyCommand::DrawRect {
+            color: ProxyColor {
+                r: 200,
+                g: 100,
+                b: 50,
+                a: 255,
+            },
+            matrix: ProxyMatrix::identity(),
+        }];
+        for _ in 0..(MAX_OFFSCREEN_DEPTH + 4) {
+            nested = vec![ProxyCommand::Blend {
+                mode: 2, // BlendMode::Layer
+                commands: nested,
+            }];
+        }
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        let mut canvas = SoftCanvas::new(
+            32,
+            32,
+            PixelRegion {
+                x_min: 0,
+                y_min: 0,
+                x_max: 32,
+                y_max: 32,
+            },
+            &mut rgba,
+        );
+        rasterize_commands(
+            &mut canvas,
+            &nested,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            ProxyMatrix::identity(),
+            0,
+        );
     }
 }

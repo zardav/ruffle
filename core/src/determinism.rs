@@ -9,7 +9,7 @@ use crate::backend::locale::LocaleBackend;
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 /// Configuration for deterministic player execution.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +72,7 @@ pub struct VirtualClock {
     elapsed_ns: u128,
     shared_utc_ms: Arc<AtomicI64>,
     next_object_id: Arc<AtomicU64>,
+    next_property_id: Arc<AtomicU32>,
     timezone_offset_secs: i32,
 }
 
@@ -82,6 +83,7 @@ impl VirtualClock {
             elapsed_ns: 0,
             shared_utc_ms: Arc::new(AtomicI64::new(start_epoch_ms)),
             next_object_id: Arc::new(AtomicU64::new(1)),
+            next_property_id: Arc::new(AtomicU32::new(1)),
             timezone_offset_secs,
         }
     }
@@ -154,18 +156,20 @@ fn utc_from_epoch_ms(epoch_ms: i64) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
-thread_local! {
+thread_local! { // det-allow: per-Player RAII-scoped virtual clock and ID counters
     static ACTIVE_VIRTUAL_UTC_MS: Cell<Option<i64>> = const { Cell::new(None) };
     static ACTIVE_OBJECT_ID_COUNTER: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
+    static ACTIVE_PROPERTY_ID_COUNTER: RefCell<Option<Arc<AtomicU32>>> = const { RefCell::new(None) }; // det-allow: per-Player RAII-scoped AVM1 property ID counter
 }
 
 /// RAII scope guard that activates a specific `Player`'s deterministic virtual
-/// clock and isolated per-player object ID counter on the current thread while
+/// clock and isolated per-player object & property ID counters on the current thread while
 /// that `Player` executes. Multiple deterministic `Player` instances can safely
 /// interleave on the same OS thread without interfering with each other's IDs.
 pub struct DeterministicScopeGuard {
     prev_utc_ms: Option<i64>,
     prev_object_id_counter: Option<Arc<AtomicU64>>,
+    prev_property_id_counter: Option<Arc<AtomicU32>>,
 }
 
 impl DeterministicScopeGuard {
@@ -173,9 +177,12 @@ impl DeterministicScopeGuard {
         let prev_utc_ms = ACTIVE_VIRTUAL_UTC_MS.with(|c| c.replace(Some(clock.current_epoch_ms())));
         let prev_object_id_counter = ACTIVE_OBJECT_ID_COUNTER
             .with(|c| c.borrow_mut().replace(Arc::clone(&clock.next_object_id)));
+        let prev_property_id_counter = ACTIVE_PROPERTY_ID_COUNTER
+            .with(|c| c.borrow_mut().replace(Arc::clone(&clock.next_property_id)));
         Self {
             prev_utc_ms,
             prev_object_id_counter,
+            prev_property_id_counter,
         }
     }
 }
@@ -185,6 +192,9 @@ impl Drop for DeterministicScopeGuard {
         ACTIVE_VIRTUAL_UTC_MS.with(|c| c.set(self.prev_utc_ms));
         ACTIVE_OBJECT_ID_COUNTER.with(|c| {
             *c.borrow_mut() = self.prev_object_id_counter.take();
+        });
+        ACTIVE_PROPERTY_ID_COUNTER.with(|c| {
+            *c.borrow_mut() = self.prev_property_id_counter.take();
         });
     }
 }
@@ -202,7 +212,14 @@ pub(crate) fn utc_now() -> DateTime<Utc> {
     if let Some(ms) = ACTIVE_VIRTUAL_UTC_MS.with(Cell::get) {
         utc_from_epoch_ms(ms)
     } else {
-        Utc::now()
+        #[cfg(feature = "deterministic_strict")]
+        {
+            panic!("determinism::utc_now() called outside an active DeterministicScopeGuard");
+        }
+        #[cfg(not(feature = "deterministic_strict"))]
+        {
+            Utc::now() // det-allow: non-deterministic host fallback only
+        }
     }
 }
 
@@ -223,6 +240,22 @@ pub(crate) fn next_object_id() -> u64 {
         } else {
             0
         }
+    })
+}
+
+/// Allocates a deterministic AVM1 `Property::id` from the active `Player`'s isolated
+/// counter when executing inside a deterministic player, or `None` in normal mode.
+#[inline]
+pub(crate) fn next_avm1_property_id() -> Option<u32> {
+    ACTIVE_PROPERTY_ID_COUNTER.with(|c| {
+        c.borrow().as_ref().map(|counter| {
+            let id = counter.fetch_add(1, Ordering::Relaxed);
+            if id == 0 {
+                counter.fetch_add(1, Ordering::Relaxed)
+            } else {
+                id
+            }
+        })
     })
 }
 

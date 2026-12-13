@@ -926,6 +926,11 @@ impl Hash for Object<'_> {
         if det_id != 0 {
             det_id.hash(state);
         } else {
+            #[cfg(feature = "deterministic_strict")]
+            assert!(
+                !crate::determinism::is_deterministic_active(),
+                "AVM2 Object hashed with det_hash_id == 0 inside deterministic scope"
+            );
             self.as_ptr().hash(state);
         }
     }

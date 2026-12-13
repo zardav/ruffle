@@ -4032,7 +4032,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
                 let character = importer_library.character_by_id(*id).unwrap();
                 (name, (*id, character))
             })
-            .collect::<HashMap<AvmString<'gc>, (CharacterId, Character<'gc>)>>();
+            .collect::<indexmap::IndexMap<AvmString<'gc>, (CharacterId, Character<'gc>)>>();
 
         let self_library = self.library_mut(context);
         for (name, (id, character)) in exported_from_importer {

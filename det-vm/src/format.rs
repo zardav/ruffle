@@ -761,6 +761,12 @@ impl SaveStateEnvelope {
                 let data = scur.read_bytes()?;
                 entries.push((name, data));
             }
+            if scur.remaining() != 0 {
+                return Err(format!(
+                    "Trailing {} garbage byte(s) in SaveStateEnvelope sols_gz payload",
+                    scur.remaining()
+                ));
+            }
             entries
         } else {
             Vec::new()
@@ -993,6 +999,12 @@ impl PageDeltaCodec {
             let page_bytes = cur.read_slice(page_len)?;
             out[start..end].copy_from_slice(page_bytes);
         }
+        if cur.remaining() != 0 {
+            return Err(format!(
+                "Trailing {} garbage byte(s) in PageDelta payload",
+                cur.remaining()
+            ));
+        }
         Ok(out)
     }
 
@@ -1139,7 +1151,13 @@ pub fn parse_checkpoints_bin(bytes: &[u8]) -> Result<Vec<ReplayCheckpoint>, Stri
 }
 
 fn write_f32_quantized(out: &mut Vec<u8>, v: f64) {
-    out.extend_from_slice(&(v as f32).to_le_bytes());
+    let q = v as f32;
+    let canonical = if q.is_finite() {
+        if q == 0.0 { 0.0 } else { q }
+    } else {
+        0.0
+    };
+    out.extend_from_slice(&canonical.to_le_bytes());
 }
 
 fn read_f32_quantized(cur: &mut Cursor<'_>) -> Result<f64, String> {
@@ -1192,6 +1210,12 @@ fn read_tlv_trailer(cur: &mut Cursor<'_>) -> Result<Vec<(u16, Vec<u8>)>, String>
         let tag = cur.read_u16()?;
         let val = cur.read_bytes()?;
         out.push((tag, val));
+    }
+    if cur.remaining() != 0 {
+        return Err(format!(
+            "Trailing {} garbage byte(s) after TLV trailer",
+            cur.remaining()
+        ));
     }
     Ok(out)
 }
@@ -1510,6 +1534,283 @@ fn map_logical_key(key: &str) -> LogicalKey {
             "F12" => LogicalKey::Named(NamedKey::F12),
             _ => LogicalKey::Unknown,
         },
+    }
+}
+
+/// Compile-time exhaustiveness guards: if upstream `ruffle_core::events` adds any new
+/// `TextControlCode`, `MouseButton`, `KeyLocation`, `PhysicalKey`, or `NamedKey` variant,
+/// compilation of `ruffle_det_vm` will fail loudly until `det-vm/src/format.rs` wires it.
+#[allow(dead_code)]
+const fn _assert_exhaustive_text_control_code(c: TextControlCode) -> u8 {
+    match c {
+        TextControlCode::MoveLeft => 0,
+        TextControlCode::MoveLeftWord => 1,
+        TextControlCode::MoveLeftLine => 2,
+        TextControlCode::MoveLeftDocument => 3,
+        TextControlCode::MoveRight => 4,
+        TextControlCode::MoveRightWord => 5,
+        TextControlCode::MoveRightLine => 6,
+        TextControlCode::MoveRightDocument => 7,
+        TextControlCode::SelectLeft => 8,
+        TextControlCode::SelectLeftWord => 9,
+        TextControlCode::SelectLeftLine => 10,
+        TextControlCode::SelectLeftDocument => 11,
+        TextControlCode::SelectRight => 12,
+        TextControlCode::SelectRightWord => 13,
+        TextControlCode::SelectRightLine => 14,
+        TextControlCode::SelectRightDocument => 15,
+        TextControlCode::SelectAll => 16,
+        TextControlCode::Copy => 17,
+        TextControlCode::Paste => 18,
+        TextControlCode::Cut => 19,
+        TextControlCode::Backspace => 20,
+        TextControlCode::BackspaceWord => 21,
+        TextControlCode::Enter => 22,
+        TextControlCode::Delete => 23,
+        TextControlCode::DeleteWord => 24,
+    }
+}
+
+#[allow(dead_code)]
+const fn _assert_exhaustive_mouse_button(b: MouseButton) -> u8 {
+    match b {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::Unknown => 255,
+    }
+}
+
+#[allow(dead_code)]
+const fn _assert_exhaustive_key_location(l: KeyLocation) -> u8 {
+    match l {
+        KeyLocation::Standard => 0,
+        KeyLocation::Left => 1,
+        KeyLocation::Right => 2,
+        KeyLocation::Numpad => 3,
+    }
+}
+
+#[allow(dead_code)]
+const fn _assert_exhaustive_physical_key(k: PhysicalKey) -> &'static str {
+    match k {
+        PhysicalKey::Unknown => "",
+        PhysicalKey::Backquote => "Backquote",
+        PhysicalKey::Digit0 => "Digit0",
+        PhysicalKey::Digit1 => "Digit1",
+        PhysicalKey::Digit2 => "Digit2",
+        PhysicalKey::Digit3 => "Digit3",
+        PhysicalKey::Digit4 => "Digit4",
+        PhysicalKey::Digit5 => "Digit5",
+        PhysicalKey::Digit6 => "Digit6",
+        PhysicalKey::Digit7 => "Digit7",
+        PhysicalKey::Digit8 => "Digit8",
+        PhysicalKey::Digit9 => "Digit9",
+        PhysicalKey::Minus => "Minus",
+        PhysicalKey::Equal => "Equal",
+        PhysicalKey::IntlYen => "IntlYen",
+        PhysicalKey::KeyA => "KeyA",
+        PhysicalKey::KeyB => "KeyB",
+        PhysicalKey::KeyC => "KeyC",
+        PhysicalKey::KeyD => "KeyD",
+        PhysicalKey::KeyE => "KeyE",
+        PhysicalKey::KeyF => "KeyF",
+        PhysicalKey::KeyG => "KeyG",
+        PhysicalKey::KeyH => "KeyH",
+        PhysicalKey::KeyI => "KeyI",
+        PhysicalKey::KeyJ => "KeyJ",
+        PhysicalKey::KeyK => "KeyK",
+        PhysicalKey::KeyL => "KeyL",
+        PhysicalKey::KeyM => "KeyM",
+        PhysicalKey::KeyN => "KeyN",
+        PhysicalKey::KeyO => "KeyO",
+        PhysicalKey::KeyP => "KeyP",
+        PhysicalKey::KeyQ => "KeyQ",
+        PhysicalKey::KeyR => "KeyR",
+        PhysicalKey::KeyS => "KeyS",
+        PhysicalKey::KeyT => "KeyT",
+        PhysicalKey::KeyU => "KeyU",
+        PhysicalKey::KeyV => "KeyV",
+        PhysicalKey::KeyW => "KeyW",
+        PhysicalKey::KeyX => "KeyX",
+        PhysicalKey::KeyY => "KeyY",
+        PhysicalKey::KeyZ => "KeyZ",
+        PhysicalKey::BracketLeft => "BracketLeft",
+        PhysicalKey::BracketRight => "BracketRight",
+        PhysicalKey::Backslash => "Backslash",
+        PhysicalKey::Semicolon => "Semicolon",
+        PhysicalKey::Quote => "Quote",
+        PhysicalKey::IntlBackslash => "IntlBackslash",
+        PhysicalKey::Comma => "Comma",
+        PhysicalKey::Period => "Period",
+        PhysicalKey::Slash => "Slash",
+        PhysicalKey::IntlRo => "IntlRo",
+        PhysicalKey::Backspace => "Backspace",
+        PhysicalKey::Tab => "Tab",
+        PhysicalKey::CapsLock => "CapsLock",
+        PhysicalKey::Enter => "Enter",
+        PhysicalKey::ShiftLeft => "ShiftLeft",
+        PhysicalKey::ShiftRight => "ShiftRight",
+        PhysicalKey::ControlLeft => "ControlLeft",
+        PhysicalKey::SuperLeft => "SuperLeft",
+        PhysicalKey::AltLeft => "AltLeft",
+        PhysicalKey::Space => "Space",
+        PhysicalKey::AltRight => "AltRight",
+        PhysicalKey::SuperRight => "SuperRight",
+        PhysicalKey::ContextMenu => "ContextMenu",
+        PhysicalKey::ControlRight => "ControlRight",
+        PhysicalKey::Insert => "Insert",
+        PhysicalKey::Delete => "Delete",
+        PhysicalKey::Home => "Home",
+        PhysicalKey::End => "End",
+        PhysicalKey::PageUp => "PageUp",
+        PhysicalKey::PageDown => "PageDown",
+        PhysicalKey::ArrowUp => "ArrowUp",
+        PhysicalKey::ArrowLeft => "ArrowLeft",
+        PhysicalKey::ArrowDown => "ArrowDown",
+        PhysicalKey::ArrowRight => "ArrowRight",
+        PhysicalKey::NumLock => "NumLock",
+        PhysicalKey::NumpadDivide => "NumpadDivide",
+        PhysicalKey::NumpadMultiply => "NumpadMultiply",
+        PhysicalKey::NumpadSubtract => "NumpadSubtract",
+        PhysicalKey::Numpad7 => "Numpad7",
+        PhysicalKey::Numpad8 => "Numpad8",
+        PhysicalKey::Numpad9 => "Numpad9",
+        PhysicalKey::Numpad4 => "Numpad4",
+        PhysicalKey::Numpad5 => "Numpad5",
+        PhysicalKey::Numpad6 => "Numpad6",
+        PhysicalKey::Numpad1 => "Numpad1",
+        PhysicalKey::Numpad2 => "Numpad2",
+        PhysicalKey::Numpad3 => "Numpad3",
+        PhysicalKey::Numpad0 => "Numpad0",
+        PhysicalKey::NumpadAdd => "NumpadAdd",
+        PhysicalKey::NumpadComma => "NumpadComma",
+        PhysicalKey::NumpadEnter => "NumpadEnter",
+        PhysicalKey::NumpadDecimal => "NumpadDecimal",
+        PhysicalKey::Escape => "Escape",
+        PhysicalKey::F1 => "F1",
+        PhysicalKey::F2 => "F2",
+        PhysicalKey::F3 => "F3",
+        PhysicalKey::F4 => "F4",
+        PhysicalKey::F5 => "F5",
+        PhysicalKey::F6 => "F6",
+        PhysicalKey::F7 => "F7",
+        PhysicalKey::F8 => "F8",
+        PhysicalKey::F9 => "F9",
+        PhysicalKey::F10 => "F10",
+        PhysicalKey::F11 => "F11",
+        PhysicalKey::F12 => "F12",
+        PhysicalKey::F13 => "F13",
+        PhysicalKey::F14 => "F14",
+        PhysicalKey::F15 => "F15",
+        PhysicalKey::F16 => "F16",
+        PhysicalKey::F17 => "F17",
+        PhysicalKey::F18 => "F18",
+        PhysicalKey::F19 => "F19",
+        PhysicalKey::F20 => "F20",
+        PhysicalKey::F21 => "F21",
+        PhysicalKey::F22 => "F22",
+        PhysicalKey::F23 => "F23",
+        PhysicalKey::F24 => "F24",
+        PhysicalKey::F25 => "F25",
+        PhysicalKey::F26 => "F26",
+        PhysicalKey::F27 => "F27",
+        PhysicalKey::F28 => "F28",
+        PhysicalKey::F29 => "F29",
+        PhysicalKey::F30 => "F30",
+        PhysicalKey::F31 => "F31",
+        PhysicalKey::F32 => "F32",
+        PhysicalKey::F33 => "F33",
+        PhysicalKey::F34 => "F34",
+        PhysicalKey::F35 => "F35",
+        PhysicalKey::Fn => "Fn",
+        PhysicalKey::FnLock => "FnLock",
+        PhysicalKey::PrintScreen => "PrintScreen",
+        PhysicalKey::ScrollLock => "ScrollLock",
+        PhysicalKey::Pause => "Pause",
+    }
+}
+
+#[allow(dead_code)]
+const fn _assert_exhaustive_named_key(k: NamedKey) -> &'static str {
+    match k {
+        NamedKey::Alt => "Alt",
+        NamedKey::AltGraph => "AltGraph",
+        NamedKey::CapsLock => "CapsLock",
+        NamedKey::Control => "Control",
+        NamedKey::Fn => "Fn",
+        NamedKey::FnLock => "FnLock",
+        NamedKey::Super => "Meta",
+        NamedKey::NumLock => "NumLock",
+        NamedKey::ScrollLock => "ScrollLock",
+        NamedKey::Shift => "Shift",
+        NamedKey::Symbol => "Symbol",
+        NamedKey::SymbolLock => "SymbolLock",
+        NamedKey::Enter => "Enter",
+        NamedKey::Tab => "Tab",
+        NamedKey::ArrowDown => "ArrowDown",
+        NamedKey::ArrowLeft => "ArrowLeft",
+        NamedKey::ArrowRight => "ArrowRight",
+        NamedKey::ArrowUp => "ArrowUp",
+        NamedKey::End => "End",
+        NamedKey::Home => "Home",
+        NamedKey::PageDown => "PageDown",
+        NamedKey::PageUp => "PageUp",
+        NamedKey::Backspace => "Backspace",
+        NamedKey::Clear => "Clear",
+        NamedKey::Copy => "Copy",
+        NamedKey::CrSel => "CrSel",
+        NamedKey::Cut => "Cut",
+        NamedKey::Delete => "Delete",
+        NamedKey::EraseEof => "EraseEof",
+        NamedKey::ExSel => "ExSel",
+        NamedKey::Insert => "Insert",
+        NamedKey::Paste => "Paste",
+        NamedKey::Redo => "Redo",
+        NamedKey::Undo => "Undo",
+        NamedKey::ContextMenu => "ContextMenu",
+        NamedKey::Escape => "Escape",
+        NamedKey::Pause => "Pause",
+        NamedKey::Play => "Play",
+        NamedKey::Select => "Select",
+        NamedKey::ZoomIn => "ZoomIn",
+        NamedKey::ZoomOut => "ZoomOut",
+        NamedKey::PrintScreen => "PrintScreen",
+        NamedKey::F1 => "F1",
+        NamedKey::F2 => "F2",
+        NamedKey::F3 => "F3",
+        NamedKey::F4 => "F4",
+        NamedKey::F5 => "F5",
+        NamedKey::F6 => "F6",
+        NamedKey::F7 => "F7",
+        NamedKey::F8 => "F8",
+        NamedKey::F9 => "F9",
+        NamedKey::F10 => "F10",
+        NamedKey::F11 => "F11",
+        NamedKey::F12 => "F12",
+        NamedKey::F13 => "F13",
+        NamedKey::F14 => "F14",
+        NamedKey::F15 => "F15",
+        NamedKey::F16 => "F16",
+        NamedKey::F17 => "F17",
+        NamedKey::F18 => "F18",
+        NamedKey::F19 => "F19",
+        NamedKey::F20 => "F20",
+        NamedKey::F21 => "F21",
+        NamedKey::F22 => "F22",
+        NamedKey::F23 => "F23",
+        NamedKey::F24 => "F24",
+        NamedKey::F25 => "F25",
+        NamedKey::F26 => "F26",
+        NamedKey::F27 => "F27",
+        NamedKey::F28 => "F28",
+        NamedKey::F29 => "F29",
+        NamedKey::F30 => "F30",
+        NamedKey::F31 => "F31",
+        NamedKey::F32 => "F32",
+        NamedKey::F33 => "F33",
+        NamedKey::F34 => "F34",
+        NamedKey::F35 => "F35",
     }
 }
 
@@ -2161,5 +2462,91 @@ mod tests {
             let _ = parse_checkpoints_bin(&buf);
             let _ = PageDeltaCodec::decode_raw(&baseline, &buf);
         }
+    }
+
+    #[test]
+    fn f32_quantization_canonicalizes_non_finite_and_neg_zero() {
+        let mut pos_zero = Vec::new();
+        let mut neg_zero = Vec::new();
+        let mut nan_val = Vec::new();
+        let mut pos_inf = Vec::new();
+        let mut neg_inf = Vec::new();
+        write_f32_quantized(&mut pos_zero, 0.0);
+        write_f32_quantized(&mut neg_zero, -0.0);
+        write_f32_quantized(&mut nan_val, f64::NAN);
+        write_f32_quantized(&mut pos_inf, f64::INFINITY);
+        write_f32_quantized(&mut neg_inf, f64::NEG_INFINITY);
+        assert_eq!(pos_zero, 0.0f32.to_le_bytes());
+        assert_eq!(neg_zero, pos_zero);
+        assert_eq!(nan_val, pos_zero);
+        assert_eq!(pos_inf, pos_zero);
+        assert_eq!(neg_inf, pos_zero);
+    }
+
+    #[test]
+    fn decoders_reject_trailing_garbage_bytes() {
+        // 1. PageDeltaCodec::decode_raw rejects trailing byte.
+        let baseline = vec![0u8; 8192];
+        let mut mutated = baseline.clone();
+        mutated[4096] = 0xAB;
+        let (mut delta_raw, _) = PageDeltaCodec::encode_raw(&baseline, &mutated);
+        assert!(PageDeltaCodec::decode_raw(&baseline, &delta_raw).is_ok());
+        delta_raw.push(0xDE);
+        assert!(
+            PageDeltaCodec::decode_raw(&baseline, &delta_raw).is_err(),
+            "PageDeltaCodec::decode_raw must reject trailing bytes"
+        );
+
+        // 2. ReplayEnvelope::decode rejects trailing byte after TLV trailer (inside gzip).
+        let replay = ReplayEnvelope {
+            format_version: REPLAY_FORMAT_VERSION,
+            wasm_build_id: "b".into(),
+            ruffle_commit: "c".into(),
+            swf_sha256: [1u8; 32],
+            seed: 42,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            total_frames: 1,
+            initial_sols: Vec::new(),
+            checkpoints: Vec::new(),
+            events: Vec::new(),
+            extensions: vec![(TLV_TIMEZONE_OFFSET_SECS, (-18_000i32).to_le_bytes().to_vec())],
+        };
+        let encoded_replay = replay.encode().expect("encode replay");
+        assert!(ReplayEnvelope::decode(&encoded_replay).is_ok());
+        // Decompress replay gzip body (after 6-byte header), append 1 trailing byte, recompress.
+        let mut raw_replay_body = gzip_decompress(&encoded_replay[6..]).expect("gunzip replay");
+        raw_replay_body.push(0x99);
+        let mut tampered_replay = encoded_replay[..6].to_vec();
+        tampered_replay.extend_from_slice(&gzip_compress(&raw_replay_body).expect("gzip replay"));
+        assert!(
+            ReplayEnvelope::decode(&tampered_replay).is_err(),
+            "ReplayEnvelope::decode must reject trailing bytes after TLV trailer"
+        );
+
+        // 3. SaveStateEnvelope::decode rejects trailing byte after TLV trailer and inside sols_gz.
+        let save = SaveStateEnvelope {
+            format_version: SAVESTATE_FORMAT_VERSION,
+            wasm_build_id: "b".into(),
+            ruffle_commit: "c".into(),
+            swf_sha256: [2u8; 32],
+            frame_index: 1,
+            seed: 42,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            raw_mem_len: 0,
+            state_hash: 0x1234,
+            canonical_recipe: Vec::new(),
+            page_delta_gz: None,
+            sols: vec![("slot".into(), vec![1, 2, 3])],
+            extensions: vec![(TLV_TIMEZONE_OFFSET_SECS, 0i32.to_le_bytes().to_vec())],
+        };
+        let mut encoded_save = save.encode().expect("encode save");
+        assert!(SaveStateEnvelope::decode(&encoded_save).is_ok());
+        encoded_save.push(0xFE);
+        assert!(
+            SaveStateEnvelope::decode(&encoded_save).is_err(),
+            "SaveStateEnvelope::decode must reject trailing bytes after TLV trailer"
+        );
     }
 }

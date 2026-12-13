@@ -1,4 +1,6 @@
-use chrono::{DateTime, FixedOffset, Local, Offset, TimeZone, Utc};
+#[cfg(not(feature = "deterministic_strict"))]
+use chrono::{Local, Offset};
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
 /// Provides locale-specific environment data.
 pub trait LocaleBackend {
@@ -18,11 +20,25 @@ impl DefaultLocaleBackend {
 
 impl LocaleBackend for DefaultLocaleBackend {
     fn get_current_date_time(&self) -> DateTime<Utc> {
-        Utc::now()
+        #[cfg(feature = "deterministic_strict")]
+        {
+            crate::determinism::utc_now()
+        }
+        #[cfg(not(feature = "deterministic_strict"))]
+        {
+            Utc::now() // det-allow: non-deterministic host locale backend
+        }
     }
 
     fn get_timezone(&self) -> FixedOffset {
-        Local::now().offset().fix()
+        #[cfg(feature = "deterministic_strict")]
+        {
+            FixedOffset::east_opt(0).unwrap()
+        }
+        #[cfg(not(feature = "deterministic_strict"))]
+        {
+            Local::now().offset().fix() // det-allow: non-deterministic host locale backend
+        }
     }
 }
 

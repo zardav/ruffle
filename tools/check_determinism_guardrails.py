@@ -35,11 +35,49 @@ RUST_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("std::env", re.compile(r"\bstd::env::(?:var|vars|var_os)\b"), "Host environment variables must not leak into deterministic VM"),
 ]
 
+DIFF_CRATE_PREFIXES: tuple[str, ...] = (
+    "core/src/",
+    "core/common/",
+    "render/",
+    "swf/",
+    "wstr/",
+    "flv/",
+    "video/",
+)
+
 CORE_DIFF_EXTRA_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "platform_cfg",
-        re.compile(r"\btarget_(?:family|os|arch|pointer_width|endian)\b"),
-        "Platform-specific target cfg in core/src/ risks Native-vs-WASM divergence (audit & annotate with `// det-allow:` if safe)",
+        re.compile(
+            r"\btarget_(?:family|os|arch|pointer_width|endian|vendor)\b"
+            r"|\bcfg!?\s*\([^)]*\b(?:windows|unix|macos|ios|android|linux)\b"
+            r"|^\s*(?:windows|unix|macos|ios|android|linux)\s*(?:,|\))"
+        ),
+        "Platform-specific cfg in linked crate risks Native-vs-WASM divergence (audit & annotate with `// det-allow:` if safe)",
+    ),
+    (
+        "cpu_feature_detect",
+        re.compile(r"\bis_(?:x86|aarch64|arm|riscv|powerpc|mips)_feature_detected!\s*\("),
+        "Runtime CPU feature detection risks cross-CPU divergence (use scalar deterministic path or annotate with `// det-allow:`)",
+    ),
+    (
+        "raw_ptr_hash",
+        re.compile(r"\b(?:Gc|Rc|Arc)::as_ptr\s*\("),
+        "Raw pointer access (`as_ptr`) must not leak into hashing or ordering (audit & annotate with `// det-allow:` if identity-only)",
+    ),
+    (
+        "global_mutable_state",
+        re.compile(
+            r"\bstatic\s+[A-Z0-9_]+\s*:[^=]*\bAtomic(?:Bool|I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|Ptr)\b"
+            r"|\bthread_local!\s*\{"
+            r"|\b(?:LazyLock|OnceLock)\s*::"
+        ),
+        "Process-global/thread-local mutable state can leak across VM instances (route via VirtualClock or annotate with `// det-allow:`)",
+    ),
+    (
+        "hashbrown_map",
+        re.compile(r"\bhashbrown::(?:HashMap|HashSet|HashTable|raw::RawTable)\b"),
+        "hashbrown HashMap/HashSet uses randomized hashing by default (use BTreeMap/IndexMap or annotate with `// det-allow:`)",
     ),
 ]
 
@@ -316,7 +354,7 @@ def scan_core_diff_text(
     for raw in diff_text.splitlines():
         if raw.startswith("+++ b/"):
             rel = raw[6:].strip()
-            if rel.startswith("core/src/") and rel.endswith(".rs") and "/tests/" not in rel and not rel.endswith("_test.rs"):
+            if rel.startswith(DIFF_CRATE_PREFIXES) and rel.endswith(".rs") and "/tests/" not in rel and not rel.endswith("_test.rs"):
                 current_file = rel
                 fallback_lexers[rel] = RustLexerState()
             else:
@@ -357,17 +395,18 @@ def scan_core_diff_text(
 
 
 def run_diff_core(base_ref: str) -> int:
-    cmd = ["git", "-C", str(ROOT), "diff", "--unified=0", f"{base_ref}...HEAD", "--", "core/src/"]
+    paths = list(DIFF_CRATE_PREFIXES)
+    cmd = ["git", "-C", str(ROOT), "diff", "--unified=0", f"{base_ref}...HEAD", "--", *paths]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         # Fallback to two-dot diff when shallow clones lack a merge-base
-        cmd2 = ["git", "-C", str(ROOT), "diff", "--unified=0", base_ref, "HEAD", "--", "core/src/"]
+        cmd2 = ["git", "-C", str(ROOT), "diff", "--unified=0", base_ref, "HEAD", "--", *paths]
         proc = subprocess.run(cmd2, capture_output=True, text=True)
         if proc.returncode != 0:
             print(f"git diff failed for base ref {base_ref!r}: {proc.stderr}", file=sys.stderr)
             return 2
     violations = scan_core_diff_text(proc.stdout)
-    print(f"Upstream core/src/ diff guardrail ({base_ref}..HEAD): {len(violations)} violation(s).")
+    print(f"Upstream linked-crates diff guardrail ({base_ref}..HEAD): {len(violations)} violation(s).")
     if violations:
         print("\n".join(violations), file=sys.stderr)
         return 1
@@ -429,13 +468,21 @@ fn test_only_helper() {
 pub fn wasm_only() {}
 #[cfg(target_pointer_width = "32")]
 pub fn ptr32() {}
+#[cfg(windows)]
+pub fn win_only() {}
+#[cfg(target_vendor = "apple")]
+pub fn apple_only() {}
+static GLOBAL_COUNTER: AtomicU32 = AtomicU32::new(1);
 pub fn ok_prod() {
     let _t = Instant::now();
+    let _avx = is_x86_feature_detected!("avx2");
+    let _ptr = Gc::as_ptr(x);
+    let _hb = hashbrown::HashTable::<u32>::new();
     let _allowed = Instant::now(); // det-allow: non-deterministic host path only
 }
 """
-    sample_diff = """+++ b/core/src/avm2/globals/example.rs
-@@ -1,0 +1,21 @@
+    sample_diff = """+++ b/render/src/example.rs
+@@ -1,0 +1,29 @@
 +/*
 + * Leading block comment:
 + * HashMap::new()
@@ -453,18 +500,26 @@ pub fn ok_prod() {
 +pub fn wasm_only() {}
 +#[cfg(target_pointer_width = "32")]
 +pub fn ptr32() {}
++#[cfg(windows)]
++pub fn win_only() {}
++#[cfg(target_vendor = "apple")]
++pub fn apple_only() {}
++static GLOBAL_COUNTER: AtomicU32 = AtomicU32::new(1);
 +pub fn ok_prod() {
 +    let _t = Instant::now();
++    let _avx = is_x86_feature_detected!("avx2");
++    let _ptr = Gc::as_ptr(x);
++    let _hb = hashbrown::HashTable::<u32>::new();
 +    let _allowed = Instant::now(); // det-allow: non-deterministic host path only
 +}
 -let _old = HashMap::new();
 """
     diff_hits = scan_core_diff_text(
         sample_diff,
-        file_texts={"core/src/avm2/globals/example.rs": sample_file},
+        file_texts={"render/src/example.rs": sample_file},
     )
-    assert len(diff_hits) == 3, f"Expected 3 diff-core violations (multiline target_family, target_pointer_width, Instant::now), got {len(diff_hits)}: {diff_hits}"
-    print("Guardrail self-test passed (7/7 full-scan + 3/3 core-diff detections, 0 false positives).")
+    assert len(diff_hits) == 9, f"Expected 9 diff-core violations, got {len(diff_hits)}: {diff_hits}"
+    print("Guardrail self-test passed (7/7 full-scan + 9/9 linked-crate diff detections, 0 false positives).")
 
 
 def main() -> int:

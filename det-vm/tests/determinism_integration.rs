@@ -1706,3 +1706,97 @@ fn logical_state_hash_is_invariant_between_render_true_and_false() {
         );
     }
 }
+
+#[test]
+fn input_event_op_limit_persists_across_step_frame() {
+    // Build a 1-frame AVM1 SWF defining `_root.onMouseDown = function() { while(true) {} }`.
+    let header = Header {
+        compression: Compression::None,
+        version: 8,
+        stage_size: Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(200.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(200.0),
+        },
+        frame_rate: Fixed8::from_f32(30.0),
+        num_frames: 1,
+    };
+    let infinite_loop_body: [u8; 5] = [0x99, 0x02, 0x00, 0xFB, 0xFF];
+    let mut actions = Vec::new();
+    {
+        let mut writer = swf::avm1::write::Writer::new(&mut actions);
+        writer
+            .write_action(&swf::avm1::types::Action::DefineFunction(
+                swf::avm1::types::DefineFunction {
+                    name: "onMouseDown".into(),
+                    params: vec![],
+                    actions: &infinite_loop_body,
+                },
+            ))
+            .expect("write DefineFunction");
+    }
+    actions.push(0x00); // ActionEnd
+    let tags = vec![
+        Tag::SetBackgroundColor(Color::WHITE),
+        Tag::DoAction(&actions),
+        Tag::ShowFrame,
+    ];
+    let mut swf_bytes = Vec::new();
+    write_swf(&header, &tags, &mut swf_bytes).expect("write mouse-loop SWF");
+
+    let cfg = DeterministicConfig::new(0xBEEF_1234, 1_700_000_000_000)
+        .with_fixed_fps(Some(30.0))
+        .with_max_timeout_checks(Some(4));
+    let mut vm = DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into())
+        .expect("boot mouse-loop vm");
+
+    // Frame 1 (no click): registers onMouseDown cleanly without hitting op limit.
+    vm.step_frame(&[], false);
+    assert!(!vm.did_last_frame_hit_op_limit());
+
+    // Frame 2 (click): onMouseDown spins infinitely during handle_event(); step_frame() MUST
+    // preserve the timed-out flag instead of clearing it in run_frame().
+    vm.step_frame(
+        &[ReplayInputEvent::MouseDown {
+            x: 50.0,
+            y: 50.0,
+            button: 0,
+        }],
+        false,
+    );
+    assert!(
+        vm.did_last_frame_hit_op_limit(),
+        "timeout hit during handle_event() must persist through step_frame()"
+    );
+
+    // Frame 3 (no click): fresh budget, no timeout.
+    vm.step_frame(&[], false);
+    assert!(!vm.did_last_frame_hit_op_limit());
+}
+
+#[test]
+fn interleaved_avm1_vms_have_isolated_property_ids() {
+    let swf_bytes = repo_swf("avm1/date/test.swf");
+    let cfg = DeterministicConfig::new(0xA1A1_B2B2, 1_700_000_000_000).with_fixed_fps(Some(30.0));
+
+    let mut vm_solo =
+        DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into()).unwrap();
+    for _ in 0..8 {
+        vm_solo.step_frame(&[], true);
+    }
+
+    let mut vm_a =
+        DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into()).unwrap();
+    let mut vm_b =
+        DeterministicVm::new(&swf_bytes, "", cfg, Vec::new(), "b".into(), "c".into()).unwrap();
+    for _ in 0..8 {
+        vm_a.step_frame(&[], true);
+        vm_b.step_frame(&[], true);
+    }
+
+    assert_eq!(vm_a.logical_state_hash(), vm_solo.logical_state_hash());
+    assert_eq!(vm_b.logical_state_hash(), vm_solo.logical_state_hash());
+    assert_eq!(vm_a.render_digest(), vm_solo.render_digest());
+    assert_eq!(vm_b.render_digest(), vm_solo.render_digest());
+}

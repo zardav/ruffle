@@ -410,6 +410,11 @@ export function applyPageDeltaToWasmMemory(
         }
         validateOffset += pageLen;
     }
+    if (validateOffset !== deltaRaw.length) {
+        throw new Error(
+            `Trailing bytes in page delta (${deltaRaw.length - validateOffset} extra bytes)`,
+        );
+    }
 
     const currentByteLen = targetMemory.buffer.byteLength;
     if (targetLen > currentByteLen) {
@@ -754,8 +759,10 @@ export function parseSaveStateEnvelope(
                 const dv = new DataView(val.buffer, val.byteOffset, 4);
                 timezoneOffsetSecs = dv.getInt32(0, true);
             } else if (tag === 0x0007) {
+                // Validate UTF-8 outside JSON.parse catch so invalid UTF-8 rejects just like Rust `validate_utf8_tlv`.
+                const text = decoder.decode(val);
                 try {
-                    const parsed = JSON.parse(decoder.decode(val)) as unknown;
+                    const parsed = JSON.parse(text) as unknown;
                     if (Array.isArray(parsed)) {
                         parameters = parsed
                             .filter(
@@ -765,7 +772,7 @@ export function parseSaveStateEnvelope(
                             .map(([k, v]) => [String(k), String(v)]);
                     }
                 } catch {
-                    // Ignore malformed optional TLV
+                    // Ignore non-JSON optional TLV content (UTF-8 already validated above)
                 }
             } else if (tag === 0x0008) {
                 swfUrl = decoder.decode(val);
@@ -774,6 +781,11 @@ export function parseSaveStateEnvelope(
                 const v = dv.getUint32(0, true);
                 maxTimeoutChecks = v > 0 ? v : null;
             }
+        }
+        if (pos !== bytes.length) {
+            throw new Error(
+                `Trailing bytes after RFSS TLV trailer (${bytes.length - pos} extra bytes)`,
+            );
         }
     }
 
@@ -853,6 +865,11 @@ export async function decodeSaveStateSols(
         const name = decoder.decode(readBytes());
         const data = readBytes();
         sols.push([name, Array.from(data)]);
+    }
+    if (pos !== raw.byteLength) {
+        throw new Error(
+            `Trailing bytes in RFSS sols payload (${raw.byteLength - pos} extra bytes)`,
+        );
     }
     return sols;
 }
@@ -1001,8 +1018,13 @@ const f32Scratch = new ArrayBuffer(4);
 const f32View = new DataView(f32Scratch);
 const f32Bytes = new Uint8Array(f32Scratch);
 
+function canonicalizeF32(v: number): number {
+    const q = Math.fround(v);
+    return !Number.isFinite(q) || q === 0 ? 0 : q;
+}
+
 function pushF32Quantized(out: number[], v: number): void {
-    f32View.setFloat32(0, v, true);
+    f32View.setFloat32(0, canonicalizeF32(v), true);
     out.push(f32Bytes[0]!, f32Bytes[1]!, f32Bytes[2]!, f32Bytes[3]!);
 }
 
@@ -1216,7 +1238,7 @@ class ByteWriter {
 
     writeF32LE(v: number): void {
         this.#ensure(4);
-        this.#view.setFloat32(this.#pos, v, true);
+        this.#view.setFloat32(this.#pos, canonicalizeF32(v), true);
         this.#pos += 4;
     }
 
@@ -1653,9 +1675,14 @@ export async function parseReplayEnvelope(
             case 6:
                 ev = { kind: "key_up", code: readStr(), key: readStr(), location: readU8() };
                 break;
-            case 7:
-                ev = { kind: "text_input", codepoint: readVarUint() };
+            case 7: {
+                const cp = readVarUint();
+                if (cp > 0xffff_ffff) {
+                    throw new Error(`text_input codepoint exceeds u32 range: ${cp}`);
+                }
+                ev = { kind: "text_input", codepoint: cp };
                 break;
+            }
             case 8:
                 ev = { kind: "focus_gained" };
                 break;
@@ -1697,8 +1724,10 @@ export async function parseReplayEnvelope(
                 const dv = new DataView(val.buffer, val.byteOffset, 4);
                 timezoneOffsetSecs = dv.getInt32(0, true);
             } else if (tag === 0x0007) {
+                // Validate UTF-8 outside JSON.parse catch so invalid UTF-8 rejects just like Rust `validate_utf8_tlv`.
+                const text = decoder.decode(val);
                 try {
-                    const parsed = JSON.parse(decoder.decode(val)) as unknown;
+                    const parsed = JSON.parse(text) as unknown;
                     if (Array.isArray(parsed)) {
                         parameters = parsed
                             .filter(
@@ -1708,7 +1737,7 @@ export async function parseReplayEnvelope(
                             .map(([k, v]) => [String(k), String(v)]);
                     }
                 } catch {
-                    // Ignore malformed optional TLV
+                    // Ignore non-JSON optional TLV content (UTF-8 already validated above)
                 }
             } else if (tag === 0x0008) {
                 swfUrl = decoder.decode(val);
@@ -1717,6 +1746,11 @@ export async function parseReplayEnvelope(
                 const v = dv.getUint32(0, true);
                 maxTimeoutChecks = v > 0 ? v : null;
             }
+        }
+        if (pos !== payload.byteLength) {
+            throw new Error(
+                `Trailing bytes after RFRP TLV trailer (${payload.byteLength - pos} extra bytes)`,
+            );
         }
     }
 

@@ -56,10 +56,16 @@ pub struct Property<'gc> {
     attributes: Attribute,
 }
 
+#[inline]
+fn next_property_id() -> u32 {
+    crate::determinism::next_avm1_property_id()
+        .unwrap_or_else(|| NEXT_PROPERTY_ID.fetch_add(1, Ordering::Relaxed))
+}
+
 impl<'gc> Property<'gc> {
     pub fn new_stored(data: Value<'gc>, attributes: Attribute) -> Self {
         Self {
-            id: NEXT_PROPERTY_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_property_id(),
             data,
             getter: None,
             setter: None,
@@ -73,7 +79,7 @@ impl<'gc> Property<'gc> {
         attributes: Attribute,
     ) -> Self {
         Self {
-            id: NEXT_PROPERTY_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_property_id(),
             data: Value::Undefined,
             getter: Some(getter),
             setter,

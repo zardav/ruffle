@@ -114,8 +114,30 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "det-web-wasm"
-      - name: Install wasm-bindgen-cli 0.2.127
-        run: cargo install --locked wasm-bindgen-cli --version 0.2.127
+      - name: Install wasm-bindgen-cli (synced from Cargo.lock)
+        run: |
+          WBG_VER=$(python3 -c 'import re, pathlib; m = re.search(r"name = \"wasm-bindgen\"\nversion = \"([^\"]+)\"", pathlib.Path("Cargo.lock").read_text()); assert m, "wasm-bindgen not found in Cargo.lock"; print(m.group(1))')
+          echo "Installing wasm-bindgen-cli $WBG_VER"
+          cargo install --locked wasm-bindgen-cli --version "$WBG_VER"
+      - name: Verify wasm32 dependency graph (no getrandom 0.2 / no chrono wasmbind)
+        run: |
+          TREE=$(cargo tree -p ruffle_det_vm --target wasm32-unknown-unknown --edges normal)
+          if echo "$TREE" | grep -q "getrandom v0\.2\."; then
+            echo "ERROR: getrandom 0.2 detected in ruffle_det_vm wasm32 dependency graph (bypasses __getrandom_v03_custom)!" >&2
+            echo "$TREE" | grep -n "getrandom" >&2
+            exit 1
+          fi
+          if ! echo "$TREE" | grep -qE "getrandom v0\.(3|4)\."; then
+            echo "ERROR: expected getrandom 0.3/0.4 matching __getrandom_v03_custom in ruffle_det_vm wasm32 graph!" >&2
+            echo "$TREE" | grep -n "getrandom" >&2
+            exit 1
+          fi
+          CHRONO_TREE=$(cargo tree -p ruffle_det_vm --target wasm32-unknown-unknown --edges normal -f "{p} [{f}]" -i chrono)
+          echo "$CHRONO_TREE"
+          if echo "$CHRONO_TREE" | grep -q "wasmbind"; then
+            echo "ERROR: chrono wasmbind feature leaked into ruffle_det_vm wasm32 dependency graph!" >&2
+            exit 1
+          fi
       - name: Install wasm-opt
         uses: sigoden/install-binary@v1
         with:
