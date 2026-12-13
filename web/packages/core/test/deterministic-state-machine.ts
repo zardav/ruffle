@@ -166,6 +166,7 @@ interface SavedSlot {
     rgba: Uint8Array;
     includeRecipe: boolean;
     timelinePure: boolean;
+    hasRecipeHistory: boolean;
 }
 
 async function assertObservationPurity(
@@ -226,6 +227,7 @@ async function runFuzzSequence(
     const slots: SavedSlot[] = [];
     const opLog: string[] = [];
     let timelinePure = true;
+    let hasRecipeHistory = true;
 
     try {
         for (let op = 0; op < maxOps; op++) {
@@ -255,7 +257,16 @@ async function runFuzzSequence(
                 opLog.push("assertObservationPurity");
                 await assertObservationPurity(ctrl, ctx);
             } else if (roll < 76) {
-                const includeRecipe = rng.bool();
+                let includeRecipe = rng.bool();
+                if (!hasRecipeHistory && includeRecipe) {
+                    // Verify controller enforces the delta-only history safety guard
+                    opLog.push("saveStateDelta(recipe=true->expectReject)");
+                    await assert.rejects(
+                        () => ctrl.saveStateDelta({ includeRecipe: true }),
+                        /delta-only|Layer-1/i,
+                    );
+                    includeRecipe = false;
+                }
                 opLog.push(`saveStateDelta(recipe=${includeRecipe})`);
                 const blob = await ctrl.saveStateDelta({ includeRecipe });
                 const info = await inspectSaveState(blob);
@@ -273,6 +284,7 @@ async function runFuzzSequence(
                     rgba,
                     includeRecipe,
                     timelinePure,
+                    hasRecipeHistory,
                 });
             } else if (roll < 84 && slots.length > 0) {
                 const idx = rng.int(slots.length);
@@ -299,8 +311,10 @@ async function runFuzzSequence(
                         `${ctx}: delta-only load left stale phantom inputs`,
                     );
                     timelinePure = false;
+                    hasRecipeHistory = false;
                 } else {
                     timelinePure = slot.timelinePure;
+                    hasRecipeHistory = slot.hasRecipeHistory;
                 }
             } else if (roll < 90 && ctrl.getFrameIndex() >= 2 && timelinePure) {
                 const cur = ctrl.getFrameIndex();
@@ -390,6 +404,7 @@ async function runFuzzSequence(
                 assert.strictEqual(ctrl.getFrameIndex(), 0, `${ctx}: reload did not reset frame 0`);
                 assert.strictEqual(ctrl.getRecordedEvents().length, 0, `${ctx}: reload kept events`);
                 timelinePure = true;
+                hasRecipeHistory = true;
             }
         }
         return opLog;
@@ -483,14 +498,20 @@ describe("Autonomous Model-Based State-Machine Fuzzer & Memory-Growth Stress", f
             const smallMemLen = bA.memory.buffer.byteLength;
             const saveSmall = await ctrlA.saveStateDelta({ includeRecipe: true });
             const smallInfo = await inspectSaveState(saveSmall);
-            assert.strictEqual(smallInfo.header.raw_mem_len, smallMemLen);
+            assert.ok(
+                smallInfo.header.raw_mem_len > 0 &&
+                    smallInfo.header.raw_mem_len <= smallMemLen,
+                `Expected effective raw_mem_len in (0, ${smallMemLen}], got ${smallInfo.header.raw_mem_len}`,
+            );
             const hashAt5 = ctrlA.getLogicalStateHash();
             const rgbaAt5 = (await ctrlA.renderFrameRgba()).rgba;
 
-            // Force WASM linear memory growth (+8 pages = +512 KB) mid-session on A!
+            // Force WASM linear memory growth (+8 pages = +512 KB) mid-session on A and touch the
+            // top newly grown page so trailing-zero stripping cannot elide the grown region!
             bA.memory.grow(8);
             const grownMemLen = bA.memory.buffer.byteLength;
             assert.strictEqual(grownMemLen, smallMemLen + 8 * 65_536);
+            new Uint8Array(bA.memory.buffer)[grownMemLen - 1] = 0xab;
 
             // Step A forward after growth, save grown snapshot, verify rawMemLen reflects grown size
             ctrlA.stepFrames(6, { renderLastOnly: true });

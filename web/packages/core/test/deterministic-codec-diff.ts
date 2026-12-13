@@ -238,7 +238,8 @@ describe("Cross-Language Differential Codec Fuzzer (Rust WASM <-> JS)", function
             assert.strictEqual(rustHeader.fixed_fps, jsHeader.fixed_fps, `case ${i} fixed_fps`);
             assert.strictEqual(rustHeader.total_frames, jsHeader.total_frames, `case ${i} total_frames`);
             assert.strictEqual(rustHeader.event_count, jsHeader.event_count, `case ${i} event_count`);
-            assert.deepStrictEqual(rustHeader.events_by_frame, jsHeader.events_by_frame, `case ${i} events_by_frame`);
+            assert.deepStrictEqual(rustHeader.stamped_events, jsHeader.stamped_events, `case ${i} stamped_events`);
+            assert.strictEqual(rustHeader.events_by_frame.length, jsHeader.events_by_frame.length, `case ${i} events_by_frame.length`);
             assert.strictEqual(rustHeader.checkpoint_count, jsHeader.checkpoint_count, `case ${i} checkpoint_count`);
             assert.deepStrictEqual(rustHeader.initial_sols, jsHeader.initial_sols, `case ${i} initial_sols`);
             assert.strictEqual(rustHeader.asset_manifest_sha256 ?? null, jsHeader.asset_manifest_sha256 ?? null, `case ${i} manifest`);
@@ -314,7 +315,7 @@ describe("Cross-Language Differential Codec Fuzzer (Rust WASM <-> JS)", function
             assert.deepStrictEqual(rustHeader.parameters, jsParsed.header.parameters, `rfss ${i} params`);
             assert.strictEqual(rustHeader.swf_url, jsParsed.header.swf_url, `rfss ${i} swf_url`);
             assert.deepStrictEqual(rustDelta, jsParsed.pageDeltaGz ?? new Uint8Array(0), `rfss ${i} delta bytes`);
-            assert.deepStrictEqual(rustRecipe, jsParsed.canonicalRecipe, `rfss ${i} recipe bytes`);
+            assert.deepStrictEqual(rustRecipe, jsParsed.canonicalRecipe ?? new Uint8Array(0), `rfss ${i} recipe bytes`);
         }
     });
 

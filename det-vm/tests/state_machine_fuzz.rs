@@ -52,21 +52,21 @@ fn random_inputs(rng: &mut SplitMix64) -> Vec<ReplayInputEvent> {
     for _ in 0..count {
         match rng.range_u32(8) {
             0 => out.push(ReplayInputEvent::MouseMove {
-                x: f32::from(rng.range_u32(550) as u16),
-                y: f32::from(rng.range_u32(400) as u16),
+                x: f64::from(rng.range_u32(550) as u16),
+                y: f64::from(rng.range_u32(400) as u16),
             }),
             1 => out.push(ReplayInputEvent::MouseDown {
-                x: f32::from(rng.range_u32(550) as u16),
-                y: f32::from(rng.range_u32(400) as u16),
+                x: f64::from(rng.range_u32(550) as u16),
+                y: f64::from(rng.range_u32(400) as u16),
                 button: (rng.range_u32(3)) as u8,
             }),
             2 => out.push(ReplayInputEvent::MouseUp {
-                x: f32::from(rng.range_u32(550) as u16),
-                y: f32::from(rng.range_u32(400) as u16),
+                x: f64::from(rng.range_u32(550) as u16),
+                y: f64::from(rng.range_u32(400) as u16),
                 button: (rng.range_u32(3)) as u8,
             }),
             3 => out.push(ReplayInputEvent::MouseWheel {
-                delta_lines: (rng.range_u32(7) as f32) - 3.0,
+                delta_lines: f64::from(rng.range_u32(7)) - 3.0,
             }),
             4 => {
                 let (code, key) = [
