@@ -4803,7 +4803,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                 // Re-loading the save onto the same controller must NOT see a
                 // spurious 0 !== undefined t0ConfigMismatch.
                 const loadRes = await ctrlClamp.loadStateDelta(clampSave);
-                assert.strictEqual(loadRes.mode, "delta");
+                assert.strictEqual(loadRes.mode, "fast-delta");
             } finally {
                 ctrlClamp.destroy();
             }
