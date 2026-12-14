@@ -22,6 +22,9 @@ function run(cmd: string, args: string[], cwd: string): void {
                     process.env["RUSTFLAGS"] ??
                     "",
                 '--cfg getrandom_backend="custom"',
+                // Match upstream ruffle_web fast WASM codegen (all deterministic,
+                // IEEE-754 bit-exact features — no relaxed-simd).
+                "-C target-feature=+bulk-memory,+simd128,+nontrapping-fptoint,+sign-ext",
             ]
                 .filter((x) => x.length > 0)
                 .join(" "),
@@ -84,7 +87,22 @@ const outJs = path.join(outDir, "ruffle_det_vm.js");
 const jsSource = readFileSync(outJs, "utf8");
 const outWasm = path.join(outDir, "ruffle_det_vm_bg.wasm");
 if (process.env["SKIP_WASM_OPT"] !== "1" && hasCommand("wasm-opt")) {
-    run("wasm-opt", ["-Oz", "-o", outWasm, outWasm], repoRoot);
+    // Use speed-oriented `-O` (matching upstream build_wasm.ts) rather than `-Oz`
+    // so hot AVM1/AVM2 interpreter loops match upstream Ruffle throughput.
+    run(
+        "wasm-opt",
+        [
+            "-O",
+            "--enable-bulk-memory",
+            "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext",
+            "--enable-simd",
+            "-o",
+            outWasm,
+            outWasm,
+        ],
+        repoRoot,
+    );
 }
 
 const wasmBytes = readFileSync(outWasm);

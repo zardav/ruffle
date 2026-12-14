@@ -155,7 +155,15 @@ const JOIN_NAMES: readonly string[] = ["miter", "round", "bevel"];
  * Decodes a compact binary `RFD2` frame packet emitted by `ProxyRenderHandle::encode_frame_packet`
  * with zero JSON parsing.
  */
-export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
+export interface DecodeFramePacketOptions {
+    /** Skip decoding draw command objects when only resources/PCM are needed (e.g. catch-up ticks). */
+    skipCommands?: boolean | undefined;
+}
+
+export function decodeFramePacket(
+    packet: Uint8Array,
+    options?: DecodeFramePacketOptions,
+): DecodedFramePacket {
     if (packet.byteLength < 36) {
         throw new Error("Frame packet too short");
     }
@@ -490,14 +498,27 @@ export function decodeFramePacket(packet: Uint8Array): DecodedFramePacket {
     const cmdBytesLen = readU32();
     ensure(cmdBytesLen);
     const cmdEnd = pos + cmdBytesLen;
-    const commands = cmdBytesLen >= 4 ? readCommands(0) : [];
+    const commands =
+        !options?.skipCommands && cmdBytesLen >= 4 ? readCommands(0) : [];
     pos = cmdEnd;
 
     const pcmCount = readU32();
-    ensure(pcmCount * 4);
-    const pcmInterleaved = new Float32Array(pcmCount);
-    for (let i = 0; i < pcmCount; i++) {
-        pcmInterleaved[i] = readF32();
+    const pcmByteLen = pcmCount * 4;
+    ensure(pcmByteLen);
+    let pcmInterleaved: Float32Array;
+    if (pcmCount === 0) {
+        pcmInterleaved = EMPTY_PCM;
+    } else if (((packet.byteOffset + pos) & 3) === 0) {
+        pcmInterleaved = new Float32Array(
+            packet.buffer,
+            packet.byteOffset + pos,
+            pcmCount,
+        ).slice();
+    } else {
+        pcmInterleaved = new Float32Array(pcmCount);
+        for (let i = 0; i < pcmCount; i++) {
+            pcmInterleaved[i] = readF32();
+        }
     }
 
     return {
@@ -560,6 +581,122 @@ function rgbaCss(c: ProxyColor, ct?: ProxyColorTransform): string {
     return `rgba(${r},${g},${b},${a})`;
 }
 
+const EMPTY_PCM = new Float32Array(0);
+const PATH2D_CACHE = new WeakMap<ProxyDrawPath, Path2D>();
+const IDENTITY_COLOR_CSS_CACHE = new WeakMap<ProxyFillStyle, string>();
+const IDENTITY_GRAD_CACHE = new WeakMap<
+    CanvasRenderingContext2D,
+    WeakMap<ProxyFillStyle, CanvasGradient>
+>();
+const MAX_TINT_CACHE_ENTRIES = 64;
+
+function isIdentityColorTransform(ct: ProxyColorTransform): boolean {
+    return (
+        ct.r_mul === 1 &&
+        ct.g_mul === 1 &&
+        ct.b_mul === 1 &&
+        ct.a_mul === 1 &&
+        ct.r_add === 0 &&
+        ct.g_add === 0 &&
+        ct.b_add === 0 &&
+        ct.a_add === 0
+    );
+}
+
+function getOrBuildPath2D(path: ProxyDrawPath): Path2D | null {
+    if (typeof Path2D === "undefined") {
+        return null;
+    }
+    let cached = PATH2D_CACHE.get(path);
+    if (cached) {
+        return cached;
+    }
+    cached = new Path2D();
+    for (const op of path.ops) {
+        switch (op.op) {
+            case "m":
+                cached.moveTo(op.x, op.y);
+                break;
+            case "l":
+                cached.lineTo(op.x, op.y);
+                break;
+            case "q":
+                cached.quadraticCurveTo(op.cx, op.cy, op.x, op.y);
+                break;
+            case "c":
+                cached.bezierCurveTo(
+                    op.c1x,
+                    op.c1y,
+                    op.c2x,
+                    op.c2y,
+                    op.x,
+                    op.y,
+                );
+                break;
+        }
+    }
+    if (path.kind === "stroke" && path.is_closed) {
+        cached.closePath();
+    }
+    PATH2D_CACHE.set(path, cached);
+    return cached;
+}
+
+function getCachedIdentityGradient(
+    ctx: CanvasRenderingContext2D,
+    style: Extract<ProxyFillStyle, { type: "linear_gradient" | "radial_gradient" }>,
+    localSpace: boolean,
+): CanvasGradient {
+    let ctxMap = IDENTITY_GRAD_CACHE.get(ctx);
+    if (!ctxMap) {
+        ctxMap = new WeakMap();
+        IDENTITY_GRAD_CACHE.set(ctx, ctxMap);
+    }
+    // Only cache local-space gradients (used by fill paths) in ctxMap; stroke gradients
+    // are rare and use transformed endpoints.
+    if (localSpace) {
+        const existing = ctxMap.get(style);
+        if (existing) {
+            return existing;
+        }
+    }
+    let grad: CanvasGradient;
+    if (localSpace) {
+        if (style.type === "radial_gradient") {
+            const f = Math.max(-0.999, Math.min(0.999, style.focal_point));
+            grad = ctx.createRadialGradient(f * 819.2, 0, 0, 0, 0, 819.2);
+        } else {
+            grad = ctx.createLinearGradient(-819.2, 0, 819.2, 0);
+        }
+    } else if (style.type === "linear_gradient") {
+        const m = style.matrix;
+        grad = ctx.createLinearGradient(
+            -819.2 * m.a + m.tx,
+            -819.2 * m.b + m.ty,
+            819.2 * m.a + m.tx,
+            819.2 * m.b + m.ty,
+        );
+    } else {
+        const m = style.matrix;
+        const r = Math.max(1, Math.hypot(819.2 * m.a, 819.2 * m.b));
+        grad = ctx.createRadialGradient(
+            m.tx + style.focal_point * 819.2 * m.a,
+            m.ty + style.focal_point * 819.2 * m.b,
+            0,
+            m.tx,
+            m.ty,
+            r,
+        );
+    }
+    for (const s of style.stops) {
+        grad.addColorStop(Math.max(0, Math.min(1, s.ratio)), rgbaCss(s.color));
+    }
+    if (localSpace) {
+        ctxMap.set(style, grad);
+    }
+    return grad;
+}
+
 function hasRgbOrAdditiveTransform(ct: ProxyColorTransform): boolean {
     return (
         Math.abs(ct.r_mul - 1) > 1e-4 ||
@@ -611,6 +748,10 @@ export class CanvasAudioBridge {
     #ctx: CanvasRenderingContext2D | null = null;
     #shapes: Map<number, StoredShape> = new Map();
     #bitmaps: Map<number, HTMLCanvasElement> = new Map();
+    #shapesSnapshotCache: Map<number, StoredShape> | null = null;
+    #bitmapsSnapshotCache: Map<number, HTMLCanvasElement> | null = null;
+    #tintCache: Map<string, HTMLCanvasElement> = new Map();
+    #tintCacheIds: Map<string, number> = new Map();
     #lastPacket: Uint8Array | null = null;
     #lastFrameDigests: FrameDigests | null = null;
     #audioCtx: AudioContext | null = null;
@@ -619,12 +760,17 @@ export class CanvasAudioBridge {
     #stageWidth = 550;
     #stageHeight = 400;
     #cleanupListeners: Array<() => void> = [];
-    #tintScratch: HTMLCanvasElement | null = null;
+
     #alphaMaskScratchPairs: Array<{
         maskee: HTMLCanvasElement;
         mask: HTMLCanvasElement;
+        mctx: CanvasRenderingContext2D | null;
+        kctx: CanvasRenderingContext2D | null;
     }> = [];
-    #layerScratchStack: HTMLCanvasElement[] = [];
+    #layerScratchStack: Array<{
+        canvas: HTMLCanvasElement;
+        ctx: CanvasRenderingContext2D | null;
+    }> = [];
     #onInput: ((ev: ReplayInputEvent) => void) | null = null;
     #heldKeys: Map<string, { code: string; key: string; location: number }> =
         new Map();
@@ -1054,9 +1200,25 @@ export class CanvasAudioBridge {
         this.#volume = Math.max(0, Math.min(1, volume));
     }
 
+    #invalidateTintCacheForBitmap(bitmapId: number): void {
+        if (this.#tintCache.size === 0) {
+            return;
+        }
+        for (const [key, id] of this.#tintCacheIds.entries()) {
+            if (id === bitmapId) {
+                this.#tintCache.delete(key);
+                this.#tintCacheIds.delete(key);
+            }
+        }
+    }
+
     clearResources(): void {
         this.#shapes.clear();
         this.#bitmaps.clear();
+        this.#shapesSnapshotCache = null;
+        this.#bitmapsSnapshotCache = null;
+        this.#tintCache.clear();
+        this.#tintCacheIds.clear();
         this.#lastPacket = null;
         this.#lastFrameDigests = null;
         this.#nextAudioTime = 0;
@@ -1067,9 +1229,15 @@ export class CanvasAudioBridge {
     }
 
     snapshotResources(): BridgeResourceSnapshot {
+        if (!this.#shapesSnapshotCache) {
+            this.#shapesSnapshotCache = new Map(this.#shapes);
+        }
+        if (!this.#bitmapsSnapshotCache) {
+            this.#bitmapsSnapshotCache = new Map(this.#bitmaps);
+        }
         return {
-            shapes: new Map(this.#shapes),
-            bitmaps: new Map(this.#bitmaps),
+            shapes: this.#shapesSnapshotCache,
+            bitmaps: this.#bitmapsSnapshotCache,
             lastPacket: this.#lastPacket,
             lastFrameDigests: this.#lastFrameDigests
                 ? { ...this.#lastFrameDigests }
@@ -1080,6 +1248,10 @@ export class CanvasAudioBridge {
     restoreResources(snapshot: BridgeResourceSnapshot): void {
         this.#shapes = new Map(snapshot.shapes);
         this.#bitmaps = new Map(snapshot.bitmaps);
+        this.#shapesSnapshotCache = snapshot.shapes;
+        this.#bitmapsSnapshotCache = snapshot.bitmaps;
+        this.#tintCache.clear();
+        this.#tintCacheIds.clear();
         this.#lastPacket = snapshot.lastPacket;
         this.#lastFrameDigests = snapshot.lastFrameDigests
             ? { ...snapshot.lastFrameDigests }
@@ -1105,7 +1277,10 @@ export class CanvasAudioBridge {
         if (drawCanvas) {
             this.#lastPacket = packetBytes;
         }
-        const packet = decodeFramePacket(packetBytes);
+        const shouldRenderCanvas = drawCanvas && this.#canvas !== null && this.#ctx !== null;
+        const packet = decodeFramePacket(packetBytes, {
+            skipCommands: !shouldRenderCanvas,
+        });
         this.#stageWidth = packet.width;
         this.#stageHeight = packet.height;
         this.#lastFrameDigests = {
@@ -1114,32 +1289,39 @@ export class CanvasAudioBridge {
             audioDigest: formatHex64(packet.audioDigest),
         };
 
-        for (const id of packet.freedShapeIds) {
-            this.#shapes.delete(id);
+        if (packet.freedShapeIds.length > 0 || packet.dirtyShapes.length > 0) {
+            this.#shapesSnapshotCache = null;
+            for (const id of packet.freedShapeIds) {
+                this.#shapes.delete(id);
+            }
+            for (const shape of packet.dirtyShapes) {
+                this.#shapes.set(shape.id, shape);
+            }
         }
-        for (const id of packet.freedBitmapIds) {
-            this.#bitmaps.delete(id);
-        }
-
-        for (const shape of packet.dirtyShapes) {
-            this.#shapes.set(shape.id, shape);
-        }
-        if (typeof document !== "undefined") {
-            for (const bmp of packet.dirtyBitmaps) {
-                if (bmp.width > 0 && bmp.height > 0) {
-                    const off = document.createElement("canvas");
-                    off.width = bmp.width;
-                    off.height = bmp.height;
-                    const octx = off.getContext("2d");
-                    if (octx && typeof ImageData !== "undefined") {
-                        const straight = unpremultiplyRgba(bmp.rgba);
-                        octx.putImageData(
-                            new ImageData(straight, bmp.width, bmp.height),
-                            0,
-                            0,
-                        );
+        if (packet.freedBitmapIds.length > 0 || packet.dirtyBitmaps.length > 0) {
+            this.#bitmapsSnapshotCache = null;
+            for (const id of packet.freedBitmapIds) {
+                this.#bitmaps.delete(id);
+                this.#invalidateTintCacheForBitmap(id);
+            }
+            if (typeof document !== "undefined") {
+                for (const bmp of packet.dirtyBitmaps) {
+                    this.#invalidateTintCacheForBitmap(bmp.id);
+                    if (bmp.width > 0 && bmp.height > 0) {
+                        const off = document.createElement("canvas");
+                        off.width = bmp.width;
+                        off.height = bmp.height;
+                        const octx = off.getContext("2d");
+                        if (octx && typeof ImageData !== "undefined") {
+                            const straight = unpremultiplyRgba(bmp.rgba);
+                            octx.putImageData(
+                                new ImageData(straight, bmp.width, bmp.height),
+                                0,
+                                0,
+                            );
+                        }
+                        this.#bitmaps.set(bmp.id, off);
                     }
-                    this.#bitmaps.set(bmp.id, off);
                 }
             }
         }
@@ -1168,8 +1350,56 @@ export class CanvasAudioBridge {
         return packet;
     }
 
+    #getOrCreateTintedCanvas(
+        bitmapId: number,
+        bmp: HTMLCanvasElement,
+        sx: number,
+        sy: number,
+        rw: number,
+        rh: number,
+        ct: ProxyColorTransform,
+    ): HTMLCanvasElement | null {
+        const key = `${bitmapId}:${sx},${sy},${rw},${rh}:${Math.round(ct.r_mul * 256)},${Math.round(ct.g_mul * 256)},${Math.round(ct.b_mul * 256)},${Math.round(ct.a_mul * 256)},${ct.r_add},${ct.g_add},${ct.b_add},${ct.a_add}`;
+        const cached = this.#tintCache.get(key);
+        if (cached) {
+            // Refresh LRU recency
+            this.#tintCache.delete(key);
+            this.#tintCache.set(key, cached);
+            return cached;
+        }
+        const off = document.createElement("canvas");
+        off.width = rw;
+        off.height = rh;
+        const sctx = off.getContext("2d", { willReadFrequently: true });
+        if (!sctx) {
+            return null;
+        }
+        sctx.drawImage(bmp, sx, sy, rw, rh, 0, 0, rw, rh);
+        const img = sctx.getImageData(0, 0, rw, rh);
+        const d = img.data;
+        const { r_mul, g_mul, b_mul, a_mul, r_add, g_add, b_add, a_add } = ct;
+        for (let i = 0; i < d.length; i += 4) {
+            d[i] = clampByte(d[i]! * r_mul + r_add);
+            d[i + 1] = clampByte(d[i + 1]! * g_mul + g_add);
+            d[i + 2] = clampByte(d[i + 2]! * b_mul + b_add);
+            d[i + 3] = clampByte(d[i + 3]! * a_mul + a_add);
+        }
+        sctx.putImageData(img, 0, 0);
+        if (this.#tintCache.size >= MAX_TINT_CACHE_ENTRIES) {
+            const oldest = this.#tintCache.keys().next().value;
+            if (oldest !== undefined) {
+                this.#tintCache.delete(oldest);
+                this.#tintCacheIds.delete(oldest);
+            }
+        }
+        this.#tintCache.set(key, off);
+        this.#tintCacheIds.set(key, bitmapId);
+        return off;
+    }
+
     #drawTintedBitmap(
         ctx: CanvasRenderingContext2D,
+        bitmapId: number,
         bmp: HTMLCanvasElement,
         sx: number,
         sy: number,
@@ -1183,37 +1413,27 @@ export class CanvasAudioBridge {
             rh <= 0 ||
             !hasRgbOrAdditiveTransform(ct)
         ) {
+            if (ct.a_mul !== 1) {
+                ctx.globalAlpha *= Math.max(0, Math.min(1, ct.a_mul));
+            }
+            ctx.drawImage(bmp, sx, sy, rw, rh, 0, 0, rw, rh);
+            return;
+        }
+        const tinted = this.#getOrCreateTintedCanvas(
+            bitmapId,
+            bmp,
+            sx,
+            sy,
+            rw,
+            rh,
+            ct,
+        );
+        if (!tinted) {
             ctx.globalAlpha *= Math.max(0, Math.min(1, ct.a_mul));
             ctx.drawImage(bmp, sx, sy, rw, rh, 0, 0, rw, rh);
             return;
         }
-        if (!this.#tintScratch) {
-            this.#tintScratch = document.createElement("canvas");
-        }
-        const scratch = this.#tintScratch;
-        if (scratch.width !== rw || scratch.height !== rh) {
-            scratch.width = rw;
-            scratch.height = rh;
-        }
-        const sctx = scratch.getContext("2d");
-        if (!sctx) {
-            ctx.globalAlpha *= Math.max(0, Math.min(1, ct.a_mul));
-            ctx.drawImage(bmp, sx, sy, rw, rh, 0, 0, rw, rh);
-            return;
-        }
-        sctx.clearRect(0, 0, rw, rh);
-        sctx.drawImage(bmp, sx, sy, rw, rh, 0, 0, rw, rh);
-        const img = sctx.getImageData(0, 0, rw, rh);
-        const d = img.data;
-        const { r_mul, g_mul, b_mul, a_mul, r_add, g_add, b_add, a_add } = ct;
-        for (let i = 0; i < d.length; i += 4) {
-            d[i] = clampByte(d[i]! * r_mul + r_add);
-            d[i + 1] = clampByte(d[i + 1]! * g_mul + g_add);
-            d[i + 2] = clampByte(d[i + 2]! * b_mul + b_add);
-            d[i + 3] = clampByte(d[i + 3]! * a_mul + a_add);
-        }
-        sctx.putImageData(img, 0, 0);
-        ctx.drawImage(scratch, 0, 0);
+        ctx.drawImage(tinted, 0, 0);
     }
 
     #execCommands(ctx: CanvasRenderingContext2D, commands: ProxyCommand[], alphaMaskDepth = 0): void {
@@ -1314,6 +1534,7 @@ export class CanvasAudioBridge {
                         ctx.imageSmoothingEnabled = cmd.smoothing;
                         this.#drawTintedBitmap(
                             ctx,
+                            cmd.bitmap_id,
                             bmp,
                             xMin,
                             yMin,
@@ -1336,44 +1557,75 @@ export class CanvasAudioBridge {
                     ctx.save();
                     const m = cmd.matrix;
                     ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
+                    const identityCt = isIdentityColorTransform(cmd.color_transform);
+                    let cachedStrokeScale = -1;
                     for (const path of shape.paths) {
                         if (capturingMask && path.kind !== "fill") {
                             continue;
                         }
-                        if (!capturingMask) {
-                            ctx.beginPath();
-                        }
-                        for (const op of path.ops) {
-                            switch (op.op) {
-                                case "m":
-                                    ctx.moveTo(op.x, op.y);
-                                    break;
-                                case "l":
-                                    ctx.lineTo(op.x, op.y);
-                                    break;
-                                case "q":
-                                    ctx.quadraticCurveTo(
-                                        op.cx,
-                                        op.cy,
-                                        op.x,
-                                        op.y,
-                                    );
-                                    break;
-                                case "c":
-                                    ctx.bezierCurveTo(
-                                        op.c1x,
-                                        op.c1y,
-                                        op.c2x,
-                                        op.c2y,
-                                        op.x,
-                                        op.y,
-                                    );
-                                    break;
-                            }
-                        }
                         if (capturingMask) {
+                            for (const op of path.ops) {
+                                switch (op.op) {
+                                    case "m":
+                                        ctx.moveTo(op.x, op.y);
+                                        break;
+                                    case "l":
+                                        ctx.lineTo(op.x, op.y);
+                                        break;
+                                    case "q":
+                                        ctx.quadraticCurveTo(
+                                            op.cx,
+                                            op.cy,
+                                            op.x,
+                                            op.y,
+                                        );
+                                        break;
+                                    case "c":
+                                        ctx.bezierCurveTo(
+                                            op.c1x,
+                                            op.c1y,
+                                            op.c2x,
+                                            op.c2y,
+                                            op.x,
+                                            op.y,
+                                        );
+                                        break;
+                                }
+                            }
                             continue;
                         }
+                        const p2d = getOrBuildPath2D(path);
+                        const traceDirect = (): void => {
+                            ctx.beginPath();
+                            for (const op of path.ops) {
+                                switch (op.op) {
+                                    case "m":
+                                        ctx.moveTo(op.x, op.y);
+                                        break;
+                                    case "l":
+                                        ctx.lineTo(op.x, op.y);
+                                        break;
+                                    case "q":
+                                        ctx.quadraticCurveTo(
+                                            op.cx,
+                                            op.cy,
+                                            op.x,
+                                            op.y,
+                                        );
+                                        break;
+                                    case "c":
+                                        ctx.bezierCurveTo(
+                                            op.c1x,
+                                            op.c1y,
+                                            op.c2x,
+                                            op.c2y,
+                                            op.x,
+                                            op.y,
+                                        );
+                                        break;
+                                }
+                            }
+                        };
                         if (path.kind === "fill") {
                             const rule = path.even_odd ? "evenodd" : "nonzero";
                             if (
@@ -1388,36 +1640,50 @@ export class CanvasAudioBridge {
                                 // while transforming gradient fillStyle coordinates by the CTM at fill()
                                 // time — applying the gradient matrix here faithfully renders elliptical,
                                 // skewed, rotated, and focal-point Flash gradients.
+                                // Note: Path2D transforms at fill(p2d) time using the active CTM, so
+                                // for non-uniform gradient matrices we trace directly before applying gm.
+                                traceDirect();
                                 const gm = path.style.matrix;
                                 ctx.save();
                                 ctx.transform(gm.a, gm.b, gm.c, gm.d, gm.tx, gm.ty);
                                 let grad: CanvasGradient;
-                                if (path.style.type === "radial_gradient") {
-                                    const f = Math.max(
-                                        -0.999,
-                                        Math.min(0.999, path.style.focal_point),
-                                    );
-                                    grad = ctx.createRadialGradient(
-                                        f * 819.2,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        819.2,
+                                if (identityCt) {
+                                    grad = getCachedIdentityGradient(
+                                        ctx,
+                                        path.style,
+                                        true,
                                     );
                                 } else {
-                                    grad = ctx.createLinearGradient(
-                                        -819.2,
-                                        0,
-                                        819.2,
-                                        0,
-                                    );
-                                }
-                                for (const s of path.style.stops) {
-                                    grad.addColorStop(
-                                        Math.max(0, Math.min(1, s.ratio)),
-                                        rgbaCss(s.color, cmd.color_transform),
-                                    );
+                                    if (path.style.type === "radial_gradient") {
+                                        const f = Math.max(
+                                            -0.999,
+                                            Math.min(
+                                                0.999,
+                                                path.style.focal_point,
+                                            ),
+                                        );
+                                        grad = ctx.createRadialGradient(
+                                            f * 819.2,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            819.2,
+                                        );
+                                    } else {
+                                        grad = ctx.createLinearGradient(
+                                            -819.2,
+                                            0,
+                                            819.2,
+                                            0,
+                                        );
+                                    }
+                                    for (const s of path.style.stops) {
+                                        grad.addColorStop(
+                                            Math.max(0, Math.min(1, s.ratio)),
+                                            rgbaCss(s.color, cmd.color_transform),
+                                        );
+                                    }
                                 }
                                 ctx.fillStyle = grad;
                                 ctx.fill(rule);
@@ -1427,16 +1693,19 @@ export class CanvasAudioBridge {
                                     ctx,
                                     path.style,
                                     cmd.color_transform,
+                                    identityCt,
                                 );
                                 if (style !== null) {
                                     ctx.fillStyle = style;
-                                    ctx.fill(rule);
+                                    if (p2d) {
+                                        ctx.fill(p2d, rule);
+                                    } else {
+                                        traceDirect();
+                                        ctx.fill(rule);
+                                    }
                                 }
                             }
                         } else {
-                            if (path.is_closed) {
-                                ctx.closePath();
-                            }
                             // Note: unlike fill(), ctx.stroke() scales lineWidth by the active CTM,
                             // so gradient strokes intentionally use #resolveStyle() (uniform-scale
                             // radial radius approximation; pad-only spread). SoftCanvas via
@@ -1445,36 +1714,55 @@ export class CanvasAudioBridge {
                                 ctx,
                                 path.style,
                                 cmd.color_transform,
+                                identityCt,
                             );
                             if (style !== null) {
-                                const ctm =
-                                    typeof ctx.getTransform === "function"
-                                        ? ctx.getTransform()
-                                        : null;
-                                const scale = ctm
-                                    ? Math.sqrt(
-                                          Math.abs(
-                                              ctm.a * ctm.d - ctm.b * ctm.c,
-                                          ),
-                                      ) ||
-                                      Math.hypot(ctm.a, ctm.b) ||
-                                      1
-                                    : Math.sqrt(
-                                          Math.abs(m.a * m.d - m.b * m.c),
-                                      ) ||
-                                      Math.hypot(m.a, m.b) ||
-                                      1;
+                                if (cachedStrokeScale < 0) {
+                                    if (
+                                        alphaMaskDepth > 0 &&
+                                        typeof ctx.getTransform === "function"
+                                    ) {
+                                        const ctm = ctx.getTransform();
+                                        cachedStrokeScale =
+                                            Math.sqrt(
+                                                Math.abs(
+                                                    ctm.a * ctm.d -
+                                                        ctm.b * ctm.c,
+                                                ),
+                                            ) ||
+                                            Math.hypot(ctm.a, ctm.b) ||
+                                            1;
+                                    } else {
+                                        cachedStrokeScale =
+                                            Math.sqrt(
+                                                Math.abs(m.a * m.d - m.b * m.c),
+                                            ) ||
+                                            Math.hypot(m.a, m.b) ||
+                                            1;
+                                    }
+                                }
                                 ctx.strokeStyle = style;
                                 // SWF width == 0 is a scale-invariant 1px hairline; positive widths
                                 // preserve fractional local thickness under parent transforms.
                                 ctx.lineWidth =
                                     path.width <= 0
-                                        ? 1 / scale
-                                        : Math.max(0.5 / scale, path.width);
+                                        ? 1 / cachedStrokeScale
+                                        : Math.max(
+                                              0.5 / cachedStrokeScale,
+                                              path.width,
+                                          );
                                 ctx.lineCap = path.cap as CanvasLineCap;
                                 ctx.lineJoin = path.join as CanvasLineJoin;
                                 ctx.miterLimit = path.miter_limit;
-                                ctx.stroke();
+                                if (p2d) {
+                                    ctx.stroke(p2d);
+                                } else {
+                                    traceDirect();
+                                    if (path.is_closed) {
+                                        ctx.closePath();
+                                    }
+                                    ctx.stroke();
+                                }
                             }
                         }
                     }
@@ -1493,11 +1781,13 @@ export class CanvasAudioBridge {
                     ) {
                         // BlendMode::Layer isolates inner Erase/Alpha blends into a transparent
                         // offscreen layer before compositing onto the parent canvas.
-                        let layerCanvas = this.#layerScratchStack[alphaMaskDepth];
-                        if (!layerCanvas) {
-                            layerCanvas = document.createElement("canvas");
-                            this.#layerScratchStack[alphaMaskDepth] = layerCanvas;
+                        let layerSlot = this.#layerScratchStack[alphaMaskDepth];
+                        if (!layerSlot) {
+                            const c = document.createElement("canvas");
+                            layerSlot = { canvas: c, ctx: c.getContext("2d") };
+                            this.#layerScratchStack[alphaMaskDepth] = layerSlot;
                         }
+                        const layerCanvas = layerSlot.canvas;
                         if (
                             layerCanvas.width !== this.#stageWidth ||
                             layerCanvas.height !== this.#stageHeight
@@ -1505,7 +1795,7 @@ export class CanvasAudioBridge {
                             layerCanvas.width = this.#stageWidth;
                             layerCanvas.height = this.#stageHeight;
                         }
-                        const lctx = layerCanvas.getContext("2d");
+                        const lctx = layerSlot.ctx;
                         if (lctx) {
                             const outerMatrix =
                                 typeof ctx.getTransform === "function"
@@ -1555,9 +1845,13 @@ export class CanvasAudioBridge {
                     ) {
                         let pair = this.#alphaMaskScratchPairs[alphaMaskDepth];
                         if (!pair) {
+                            const maskee = document.createElement("canvas");
+                            const mask = document.createElement("canvas");
                             pair = {
-                                maskee: document.createElement("canvas"),
-                                mask: document.createElement("canvas"),
+                                maskee,
+                                mask,
+                                mctx: maskee.getContext("2d"),
+                                kctx: mask.getContext("2d"),
                             };
                             this.#alphaMaskScratchPairs[alphaMaskDepth] = pair;
                         }
@@ -1577,8 +1871,8 @@ export class CanvasAudioBridge {
                             cMask.width = this.#stageWidth;
                             cMask.height = this.#stageHeight;
                         }
-                        const mctx = cMaskee.getContext("2d");
-                        const kctx = cMask.getContext("2d");
+                        const mctx = pair.mctx;
+                        const kctx = pair.kctx;
                         if (mctx && kctx) {
                             const outerMatrix =
                                 typeof ctx.getTransform === "function"
@@ -1641,11 +1935,24 @@ export class CanvasAudioBridge {
         ctx: CanvasRenderingContext2D,
         style: ProxyFillStyle,
         ct: ProxyColorTransform,
+        identityCt: boolean = isIdentityColorTransform(ct),
     ): string | CanvasGradient | CanvasPattern | null {
         switch (style.type) {
-            case "color":
+            case "color": {
+                if (identityCt) {
+                    let cached = IDENTITY_COLOR_CSS_CACHE.get(style);
+                    if (cached === undefined) {
+                        cached = rgbaCss(style.color);
+                        IDENTITY_COLOR_CSS_CACHE.set(style, cached);
+                    }
+                    return cached;
+                }
                 return rgbaCss(style.color, ct);
+            }
             case "linear_gradient": {
+                if (identityCt) {
+                    return getCachedIdentityGradient(ctx, style, false);
+                }
                 const m = style.matrix;
                 const x0 = -819.2 * m.a + m.tx;
                 const y0 = -819.2 * m.b + m.ty;
@@ -1661,6 +1968,9 @@ export class CanvasAudioBridge {
                 return grad;
             }
             case "radial_gradient": {
+                if (identityCt) {
+                    return getCachedIdentityGradient(ctx, style, false);
+                }
                 const m = style.matrix;
                 const r = Math.max(1, Math.hypot(819.2 * m.a, 819.2 * m.b));
                 const fx = m.tx + style.focal_point * 819.2 * m.a;
@@ -1681,54 +1991,26 @@ export class CanvasAudioBridge {
                 }
                 let patSource: HTMLCanvasElement = bmp;
                 const needsTint =
-                    hasRgbOrAdditiveTransform(ct) ||
-                    Math.abs(ct.a_mul - 1) > 1e-4;
+                    !identityCt &&
+                    (hasRgbOrAdditiveTransform(ct) ||
+                        Math.abs(ct.a_mul - 1) > 1e-4);
                 if (
                     needsTint &&
                     typeof document !== "undefined" &&
                     bmp.width > 0 &&
                     bmp.height > 0
                 ) {
-                    if (!this.#tintScratch) {
-                        this.#tintScratch = document.createElement("canvas");
-                    }
-                    const scratch = this.#tintScratch;
-                    if (
-                        scratch.width !== bmp.width ||
-                        scratch.height !== bmp.height
-                    ) {
-                        scratch.width = bmp.width;
-                        scratch.height = bmp.height;
-                    }
-                    const sctx = scratch.getContext("2d");
-                    if (sctx) {
-                        sctx.clearRect(0, 0, bmp.width, bmp.height);
-                        sctx.drawImage(bmp, 0, 0);
-                        const img = sctx.getImageData(
-                            0,
-                            0,
-                            bmp.width,
-                            bmp.height,
-                        );
-                        const d = img.data;
-                        const {
-                            r_mul,
-                            g_mul,
-                            b_mul,
-                            a_mul,
-                            r_add,
-                            g_add,
-                            b_add,
-                            a_add,
-                        } = ct;
-                        for (let i = 0; i < d.length; i += 4) {
-                            d[i] = clampByte(d[i]! * r_mul + r_add);
-                            d[i + 1] = clampByte(d[i + 1]! * g_mul + g_add);
-                            d[i + 2] = clampByte(d[i + 2]! * b_mul + b_add);
-                            d[i + 3] = clampByte(d[i + 3]! * a_mul + a_add);
-                        }
-                        sctx.putImageData(img, 0, 0);
-                        patSource = scratch;
+                    const tinted = this.#getOrCreateTintedCanvas(
+                        style.bitmap_id,
+                        bmp,
+                        0,
+                        0,
+                        bmp.width,
+                        bmp.height,
+                        ct,
+                    );
+                    if (tinted) {
+                        patSource = tinted;
                     }
                 }
                 const pat = ctx.createPattern(

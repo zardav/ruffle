@@ -727,7 +727,9 @@ impl ProxyRenderState {
                 b: 255,
                 a: 255,
             },
-            last_commands_bin: vec![0, 0, 0, 0],
+            // Stores `[clear_rgba(4B), encoded_commands...]` so `submit_frame()` can
+            // hash in-place with zero per-frame `digest_buf` allocation/copy.
+            last_commands_bin: vec![255, 255, 255, 255, 0, 0, 0, 0],
             last_render_digest: 0,
         }
     }
@@ -857,8 +859,9 @@ impl ProxyRenderHandle {
         let dirty_bitmap_ids: Vec<u32> = st.dirty_bitmaps.iter().copied().collect();
         st.dirty_bitmaps.clear();
 
+        let cmd_slice = &st.last_commands_bin[4..];
         let mut out = Vec::with_capacity(
-            64 + st.last_commands_bin.len() + pcm_interleaved.len() * 4,
+            64 + cmd_slice.len() + pcm_interleaved.len() * 4,
         );
         out.extend_from_slice(&FRAME_PACKET_MAGIC);
         out.extend_from_slice(&st.dimensions.width.to_le_bytes());
@@ -902,9 +905,9 @@ impl ProxyRenderHandle {
             out.extend_from_slice(&bmp.rgba);
         }
 
-        // Binary commands (already encoded during submit_frame!)
-        out.extend_from_slice(&(st.last_commands_bin.len() as u32).to_le_bytes());
-        out.extend_from_slice(&st.last_commands_bin);
+        // Binary commands (already encoded during submit_frame, after 4-byte clear prefix!)
+        out.extend_from_slice(&(cmd_slice.len() as u32).to_le_bytes());
+        out.extend_from_slice(cmd_slice);
 
         // PCM interleaved stereo f32 samples
         out.extend_from_slice(&(pcm_interleaved.len() as u32).to_le_bytes());
@@ -2535,17 +2538,16 @@ impl RenderBackend for ProxyRenderBackend {
             st.captured_rgba_commands = converted;
             return;
         }
-        let mut cmd_bin = Vec::with_capacity(converted.len() * 48 + 4);
-        encode_commands_binary(&converted, &mut cmd_bin);
-
-        let mut digest_buf = Vec::with_capacity(4 + cmd_bin.len());
-        clear_proxy.write_binary(&mut digest_buf);
-        digest_buf.extend_from_slice(&cmd_bin);
-        let digest = xxhash64(&digest_buf, 0x5246_5244);
-
         let mut st = self.state.lock().unwrap();
         st.last_clear = clear_proxy;
-        st.last_commands_bin = cmd_bin;
+        st.last_commands_bin.clear();
+        let min_cap = 4 + converted.len() * 48 + 4;
+        if st.last_commands_bin.capacity() < min_cap {
+            st.last_commands_bin.reserve(min_cap);
+        }
+        clear_proxy.write_binary(&mut st.last_commands_bin);
+        encode_commands_binary(&converted, &mut st.last_commands_bin);
+        let digest = xxhash64(&st.last_commands_bin, 0x5246_5244);
         st.last_render_digest = digest;
     }
 
@@ -2795,23 +2797,35 @@ impl SyncAudioHandle {
     }
 }
 
+struct TrackedStorageState {
+    map: BTreeMap<String, Vec<u8>>,
+    /// Cached `(seed, sol_count, digest)` invalidated on every mutation so
+    /// per-frame `refresh_logical_state_hash()` performs zero `.sol` hashing on steady frames.
+    cached_hash: Option<(u64, u32, u64)>,
+}
+
 /// Ordered, deterministic in-memory storage backend for `.sol` SharedObjects.
 #[derive(Clone)]
 pub struct TrackedStorageHandle {
-    map: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    state: Arc<Mutex<TrackedStorageState>>,
 }
 
 impl TrackedStorageHandle {
     pub fn sol_count(&self) -> usize {
-        self.map.lock().unwrap().len()
+        self.state.lock().unwrap().map.len()
     }
 
     /// Zero-allocation deterministic digest over all stored `.sol` entries in sorted key order.
     pub fn hash_sols(&self, seed: u64) -> (u32, u64) {
-        let map = self.map.lock().unwrap();
-        let count = map.len() as u32;
+        let mut st = self.state.lock().unwrap();
+        if let Some((cached_seed, count, digest)) = st.cached_hash {
+            if cached_seed == seed {
+                return (count, digest);
+            }
+        }
+        let count = st.map.len() as u32;
         let mut h = seed ^ 0x5246_534F;
-        for (k, v) in map.iter() {
+        for (k, v) in st.map.iter() {
             let mut lens = [0u8; 8];
             lens[0..4].copy_from_slice(&(k.len() as u32).to_le_bytes());
             lens[4..8].copy_from_slice(&(v.len() as u32).to_le_bytes());
@@ -2819,36 +2833,40 @@ impl TrackedStorageHandle {
             h = xxhash64(k.as_bytes(), h);
             h = xxhash64(v, h);
         }
+        st.cached_hash = Some((seed, count, h));
         (count, h)
     }
 
     pub fn export_sols(&self) -> Vec<(String, Vec<u8>)> {
-        self.map
+        self.state
             .lock()
             .unwrap()
+            .map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
 
     pub fn import_sols(&self, entries: &[(String, Vec<u8>)]) {
-        let mut map = self.map.lock().unwrap();
-        map.clear();
+        let mut st = self.state.lock().unwrap();
+        st.map.clear();
         for (k, v) in entries {
-            map.insert(k.clone(), v.clone());
+            st.map.insert(k.clone(), v.clone());
         }
+        st.cached_hash = None;
     }
 
     pub fn merge_sols(&self, entries: &[(String, Vec<u8>)]) {
-        let mut map = self.map.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
         for (k, v) in entries {
-            map.insert(k.clone(), v.clone());
+            st.map.insert(k.clone(), v.clone());
         }
+        st.cached_hash = None;
     }
 }
 
 pub struct TrackedStorageBackend {
-    map: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    state: Arc<Mutex<TrackedStorageState>>,
 }
 
 impl TrackedStorageBackend {
@@ -2857,29 +2875,33 @@ impl TrackedStorageBackend {
         for (k, v) in initial {
             map.insert(k.clone(), v.clone());
         }
-        let shared = Arc::new(Mutex::new(map));
+        let shared = Arc::new(Mutex::new(TrackedStorageState {
+            map,
+            cached_hash: None,
+        }));
         let handle = TrackedStorageHandle {
-            map: Arc::clone(&shared),
+            state: Arc::clone(&shared),
         };
-        (Self { map: shared }, handle)
+        (Self { state: shared }, handle)
     }
 }
 
 impl StorageBackend for TrackedStorageBackend {
     fn get(&self, name: &str) -> Option<Vec<u8>> {
-        self.map.lock().unwrap().get(name).cloned()
+        self.state.lock().unwrap().map.get(name).cloned()
     }
 
     fn put(&mut self, name: &str, value: &[u8]) -> bool {
-        self.map
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), value.to_vec());
+        let mut st = self.state.lock().unwrap();
+        st.map.insert(name.to_string(), value.to_vec());
+        st.cached_hash = None;
         true
     }
 
     fn remove_key(&mut self, name: &str) {
-        self.map.lock().unwrap().remove(name);
+        let mut st = self.state.lock().unwrap();
+        st.map.remove(name);
+        st.cached_hash = None;
     }
 }
 

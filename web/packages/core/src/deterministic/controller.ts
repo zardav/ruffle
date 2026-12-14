@@ -19,7 +19,9 @@ import {
     encodePageDeltaRaw,
     encodeReplayEnvelope,
     encodeSaveStateEnvelope,
+    findDirtyPageIndices,
     formatHex64,
+    PAGE_SIZE,
     gzipCompress,
     gzipDecompress,
     hashBaselineT0,
@@ -270,10 +272,23 @@ async function resolveCompiledWasmModule(
     return promise;
 }
 
+interface RollbackPagePatch {
+    /** Byte length of the previous slot before transitioning to this slot. */
+    prevLen: number;
+    /** Sorted 4 KB page indices (< prevLen) that differed from the previous slot. */
+    pageIndices: Uint32Array;
+    /** Packed pre-change bytes of those pages from the previous slot. */
+    prevPageBytes: Uint8Array;
+}
+
 interface RollbackSlot {
     frameIndex: number;
     targetLen: number;
-    deltaRaw: Uint8Array;
+    /**
+     * Reverse page patch transforming this slot back into the immediately preceding slot.
+     * `null` on the oldest retained slot in `#rollbackRing`.
+     */
+    reversePatch: RollbackPagePatch | null;
     bridgeResources: BridgeResourceSnapshot;
     rendered: boolean;
 }
@@ -366,10 +381,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #replaySpeed = 1;
     #lastSeekUsedCheckpoint = false;
 
-    // Rollback ring buffer (in JS heap, outside WASM RAM)
+    // Incremental reverse-diff rollback ring buffer (in JS heap, outside WASM RAM)
     #rollbackCapacity = 0;
     #rollbackSnapshotInterval = 1;
     #rollbackRing: RollbackSlot[] = [];
+    /** Exact WASM linear memory snapshot at `#rollbackRing[last]`, or null when empty. */
+    #rollbackHeadMem: Uint8Array | null = null;
 
     // Fixed-timestep rAF loop state
     #rafId: number | null = null;
@@ -691,7 +708,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#initialSols = mergedSols;
             this.#recordedInputsByFrame.clear();
             this.#recordedCheckpoints = [];
-            this.#rollbackRing = [];
+            this.#clearRollbackRing();
             this.#pendingLiveInputs = [];
             this.#historyStartFrame = 0;
             this.#clearReplayState();
@@ -1616,7 +1633,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     }
                     this.#clearReplayState();
                     this.#recordedCheckpoints = [];
-                    this.#rollbackRing = [];
+                    this.#clearRollbackRing();
                     return {
                         mode: "fast-delta",
                         frameIndex: vm.frame_index(),
@@ -1837,7 +1854,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const prevMemView = new Uint8Array(binding.memory.buffer);
         const prevMemLen = prevMemView.byteLength;
         const prevDelta = prevBaselineT0
-            ? encodePageDeltaRaw(prevBaselineT0, prevMemView)
+            ? encodePageDeltaRaw(prevBaselineT0, prevMemView, {
+                  skipHash: true,
+              })
             : null;
         const prevBridgeResources = this.#bridge.snapshotResources();
         const prevRecordedInputs = new Map<number, ReplayInputEvent[]>();
@@ -1845,7 +1864,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
             prevRecordedInputs.set(f, [...evs]);
         }
         const prevRecordedCheckpoints = [...this.#recordedCheckpoints];
-        const prevRollbackRing = [...this.#rollbackRing];
+        const prevRollbackRing = this.#rollbackRing.map((s) => ({ ...s }));
+        const prevRollbackHeadMem = this.#rollbackHeadMem
+            ? this.#rollbackHeadMem.slice()
+            : null;
         const prevReplayState = {
             loadedReplay: this.#loadedReplay,
             checkpointDeltas: [...this.#loadedReplayCheckpointDeltas],
@@ -1870,6 +1892,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#recordedInputsByFrame = prevRecordedInputs;
                 this.#recordedCheckpoints = prevRecordedCheckpoints;
                 this.#rollbackRing = prevRollbackRing;
+                this.#rollbackHeadMem = prevRollbackHeadMem;
                 this.#loadedReplay = prevReplayState.loadedReplay;
                 this.#loadedReplayCheckpointDeltas =
                     prevReplayState.checkpointDeltas;
@@ -2132,7 +2155,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         if (bestFrame === clamped) {
                             this.#lastPresentedFrame = clamped;
                         }
-                        this.#rollbackRing = [];
+                        this.#clearRollbackRing();
                         this.#recordedCheckpoints =
                             this.#recordedCheckpoints.filter(
                                 (c) => c.frameIndex <= bestFrame,
@@ -2240,11 +2263,16 @@ export class DeterministicController implements DeterministicPlayerAPI {
             );
         }
         if (this.#rollbackCapacity === 0) {
-            this.#rollbackRing = [];
+            this.#clearRollbackRing();
         } else if (this.#rollbackRing.length > this.#rollbackCapacity) {
             this.#rollbackRing = this.#rollbackRing.slice(
                 this.#rollbackRing.length - this.#rollbackCapacity,
             );
+            if (this.#rollbackRing.length > 0) {
+                this.#rollbackRing[0]!.reversePatch = null;
+            } else {
+                this.#rollbackHeadMem = null;
+            }
         }
     }
 
@@ -2321,10 +2349,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 // Find exact or nearest earlier snapshot across both `#rollbackRing` and `#recordedCheckpoints`
                 // (preferring `#rollbackRing` on tie since it already carries host Canvas2D resources).
                 let slot: RollbackSlot | undefined;
+                let slotIdx = -1;
                 for (let i = this.#rollbackRing.length - 1; i >= 0; i--) {
                     const candidate = this.#rollbackRing[i];
                     if (candidate && candidate.frameIndex <= normalizedTarget) {
                         slot = candidate;
+                        slotIdx = i;
                         break;
                     }
                 }
@@ -2378,10 +2408,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         playAudio: false,
                     });
                     ({ vm, binding } = this.#requireReady());
-                    this.#rollbackRing = this.#rollbackRing.filter(
-                        (s) => s.frameIndex < bestCp!.frameIndex,
-                    );
-                } else if (slot) {
+                    this.#pruneRollbackRingBefore(bestCp.frameIndex);
+                } else if (slot && slotIdx >= 0) {
+                    const slotMem = this.#materializeRollbackSlotMemory(slotIdx);
                     const alignedSlotTargetLen = Math.max(
                         this.#baselineT0.byteLength,
                         alignWasmMemoryBytes(slot.targetLen),
@@ -2401,18 +2430,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         this.#captureMemoryBaseline();
                         ({ vm, binding } = this.#requireReady());
                     }
-                    applyPageDeltaToWasmMemory(
-                        this.#baselineT0,
-                        slot.deltaRaw,
-                        binding.memory,
-                    );
+                    this.#writeSnapshotToWasmMemory(slotMem, binding.memory);
                     // Restore the exact host Canvas2D resource map from this rollback slot
                     // without mutating WASM linear memory (preserving bit-for-bit `getStateHash()`
                     // lockstep parity while evicting any mispredicted shapes/BitmapData).
                     this.#bridge.restoreResources(slot.bridgeResources);
-                    this.#rollbackRing = this.#rollbackRing.filter(
-                        (s) => s.frameIndex < slot!.frameIndex,
-                    );
+                    this.#pruneRollbackRingBefore(slot.frameIndex);
                 } else {
                     if (this.#historyStartFrame > 0) {
                         throw new Error(
@@ -2448,7 +2471,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     } else {
                         this.#bridge.clearResources();
                     }
-                    this.#rollbackRing = [];
+                    this.#clearRollbackRing();
                 }
 
                 // Headless resimulation back to currentFrame; render only the final frame unless
@@ -2556,10 +2579,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 // Find exact or nearest earlier snapshot <= clamped across `#rollbackRing` and
                 // `#recordedCheckpoints` (preferring `#rollbackRing` on tie).
                 let slot: RollbackSlot | undefined;
+                let slotIdx = -1;
                 for (let i = this.#rollbackRing.length - 1; i >= 0; i--) {
                     const candidate = this.#rollbackRing[i];
                     if (candidate && candidate.frameIndex <= clamped) {
                         slot = candidate;
+                        slotIdx = i;
                         break;
                     }
                 }
@@ -2578,6 +2603,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     bestCp !== undefined &&
                     (slot === undefined || bestCp.frameIndex > slot.frameIndex);
 
+                let materializedSlotMem: Uint8Array | null = null;
                 if (useCheckpoint && bestCp) {
                     const cpTargetLen = new DataView(
                         bestCp.deltaRaw.buffer,
@@ -2616,10 +2642,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     if (bestCp.frameIndex === clamped) {
                         this.#lastPresentedFrame = clamped;
                     }
-                    this.#rollbackRing = this.#rollbackRing.filter(
-                        (s) => s.frameIndex < bestCp!.frameIndex,
-                    );
-                } else if (slot) {
+                    this.#pruneRollbackRingBefore(bestCp.frameIndex);
+                } else if (slot && slotIdx >= 0) {
+                    const slotMem = this.#materializeRollbackSlotMemory(slotIdx);
+                    materializedSlotMem = slotMem;
                     const alignedSlotTargetLen = Math.max(
                         this.#baselineT0.byteLength,
                         alignWasmMemoryBytes(slot.targetLen),
@@ -2639,18 +2665,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         this.#captureMemoryBaseline();
                         ({ vm, binding } = this.#requireReady());
                     }
-                    applyPageDeltaToWasmMemory(
-                        this.#baselineT0,
-                        slot.deltaRaw,
-                        binding.memory,
-                    );
+                    this.#writeSnapshotToWasmMemory(slotMem, binding.memory);
                     this.#bridge.restoreResources(slot.bridgeResources);
                     // Always strictly prune `< slot.frameIndex`: if `slot.frameIndex === clamped`,
                     // the next `stepFrame()` will re-record a fresh slot at `clamped`, preventing
                     // duplicate slots in `#rollbackRing`.
-                    this.#rollbackRing = this.#rollbackRing.filter(
-                        (s) => s.frameIndex < slot!.frameIndex,
-                    );
+                    this.#pruneRollbackRingBefore(slot.frameIndex);
                 } else {
                     if (this.#historyStartFrame > 0) {
                         throw new Error(
@@ -2686,7 +2706,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     } else {
                         this.#bridge.clearResources();
                     }
-                    this.#rollbackRing = [];
+                    this.#clearRollbackRing();
                 }
 
                 const startFrame = vm.frame_index();
@@ -2719,13 +2739,35 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     } else if (slot && slot.rendered) {
                         this.#bridge.rePresentLastPacket();
                         this.#lastPresentedFrame = clamped;
-                    } else if (slot) {
+                    } else if (slot && materializedSlotMem) {
                         // Rollback slot was captured after a `render: false` tick; render
-                        // the live frame and restore the exact slot delta so WASM RAM stays clean.
-                        await this.#hydrateAndReapplyDelta(slot.deltaRaw, {
-                            drawCanvas: true,
-                            playAudio: false,
-                        });
+                        // the live frame and restore exact slot memory so WASM RAM stays clean.
+                        const preLen = binding.memory.buffer.byteLength;
+                        const pkt = vm.render_current_frame();
+                        if (pkt.byteLength > 0) {
+                            this.#bridge.presentPacket(pkt, {
+                                drawCanvas: true,
+                                playAudio: false,
+                            });
+                        }
+                        if (binding.memory.buffer.byteLength === preLen) {
+                            this.#writeSnapshotToWasmMemory(
+                                materializedSlotMem,
+                                binding.memory,
+                            );
+                        } else if (this.#config) {
+                            await this.#bootFreshVm(
+                                this.#config,
+                                this.#initialSols,
+                                true,
+                            );
+                            this.#captureMemoryBaseline();
+                            ({ vm, binding } = this.#requireReady());
+                            this.#writeSnapshotToWasmMemory(
+                                materializedSlotMem,
+                                binding.memory,
+                            );
+                        }
                         this.#lastPresentedFrame = clamped;
                     } else {
                         this.#bridge.rePresentLastPacket();
@@ -2849,7 +2891,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             : mergeSolsLists(this.#initialSols, normalized);
                     this.#clearReplayState();
                     this.#recordedCheckpoints = [];
-                    this.#rollbackRing = [];
+                    this.#clearRollbackRing();
                     this.#bridge.clearResources();
                     await this.#bootFreshVm(this.#config, this.#initialSols);
                     this.captureBaseline();
@@ -2906,7 +2948,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#recordedInputsByFrame.clear();
             this.#historyStartFrame = vm.frame_index();
             this.#recordedCheckpoints = [];
-            this.#rollbackRing = [];
+            this.#clearRollbackRing();
             this.#clearReplayState();
         });
     }
@@ -3047,6 +3089,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     ? encodePageDeltaRaw(
                           this.#baselineT0,
                           new Uint8Array(this.#binding.memory.buffer),
+                          { skipHash: true },
                       ).raw
                     : null;
             try {
@@ -3144,6 +3187,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 const preDelta = encodePageDeltaRaw(
                     this.#baselineT0,
                     new Uint8Array(this.#binding.memory.buffer),
+                    { skipHash: true },
                 ).raw;
                 await this.#hydrateAndReapplyDelta(preDelta, {
                     drawCanvas: true,
@@ -3200,9 +3244,13 @@ export class DeterministicController implements DeterministicPlayerAPI {
             const mem = new Uint8Array(this.#binding.memory.buffer);
             dirtyPageCount = countDirtyPages(this.#baselineT0, mem);
         }
-        let rollbackRingBytes = 0;
+        let rollbackRingBytes = this.#rollbackHeadMem?.byteLength ?? 0;
         for (const slot of this.#rollbackRing) {
-            rollbackRingBytes += slot.deltaRaw.byteLength;
+            if (slot.reversePatch) {
+                rollbackRingBytes +=
+                    slot.reversePatch.prevPageBytes.byteLength +
+                    slot.reversePatch.pageIndices.byteLength;
+            }
         }
         let checkpointBytes = 0;
         for (const cp of this.#recordedCheckpoints) {
@@ -3500,7 +3548,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#initialSols = replay.initial_sols.map(([k, v]) => [k, [...v]]);
         this.#recordedInputsByFrame.clear();
         this.#recordedCheckpoints = [];
-        this.#rollbackRing = [];
+        this.#clearRollbackRing();
         this.#historyStartFrame = 0;
         this.#bridge.clearResources();
 
@@ -3543,21 +3591,162 @@ export class DeterministicController implements DeterministicPlayerAPI {
         }
     }
 
+    #clearRollbackRing(): void {
+        this.#rollbackRing = [];
+        this.#rollbackHeadMem = null;
+    }
+
+    #materializeRollbackSlotMemory(slotIdx: number): Uint8Array {
+        const targetSlot = this.#rollbackRing[slotIdx];
+        if (!targetSlot || !this.#rollbackHeadMem) {
+            throw new Error(
+                `Rollback slot index ${slotIdx} out of range (len=${this.#rollbackRing.length})`,
+            );
+        }
+        let buf = this.#rollbackHeadMem.slice();
+        for (let i = this.#rollbackRing.length - 1; i > slotIdx; i--) {
+            const patch = this.#rollbackRing[i]?.reversePatch;
+            if (!patch) {
+                throw new Error(
+                    `Missing reverse rollback patch at ring index ${i}`,
+                );
+            }
+            if (patch.prevLen < buf.byteLength) {
+                buf = buf.subarray(0, patch.prevLen);
+            } else if (patch.prevLen > buf.byteLength) {
+                const grown = new Uint8Array(patch.prevLen);
+                grown.set(buf, 0);
+                buf = grown;
+            }
+            let off = 0;
+            const indices = patch.pageIndices;
+            const bytes = patch.prevPageBytes;
+            for (let j = 0; j < indices.length; j++) {
+                const start = indices[j]! * PAGE_SIZE;
+                const len = Math.min(PAGE_SIZE, patch.prevLen - start);
+                buf.set(bytes.subarray(off, off + len), start);
+                off += len;
+            }
+        }
+        if (buf.byteLength !== targetSlot.targetLen) {
+            const sized = new Uint8Array(targetSlot.targetLen);
+            sized.set(
+                buf.subarray(0, Math.min(buf.byteLength, targetSlot.targetLen)),
+                0,
+            );
+            return sized;
+        }
+        return buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength
+            ? buf
+            : buf.slice();
+    }
+
+    #pruneRollbackRingBefore(cutoffFrame: number): void {
+        let keepIdx = -1;
+        for (let i = this.#rollbackRing.length - 1; i >= 0; i--) {
+            if (this.#rollbackRing[i]!.frameIndex < cutoffFrame) {
+                keepIdx = i;
+                break;
+            }
+        }
+        if (keepIdx < 0) {
+            this.#clearRollbackRing();
+            return;
+        }
+        if (keepIdx === this.#rollbackRing.length - 1) {
+            return;
+        }
+        this.#rollbackHeadMem = this.#materializeRollbackSlotMemory(keepIdx);
+        this.#rollbackRing.length = keepIdx + 1;
+    }
+
+    #writeSnapshotToWasmMemory(
+        snapshot: Uint8Array,
+        targetMemory: WebAssembly.Memory,
+    ): void {
+        const targetLen = snapshot.byteLength;
+        const currentByteLen = targetMemory.buffer.byteLength;
+        if (targetLen > currentByteLen) {
+            const wasmPageSize = 65536;
+            const neededPages = Math.ceil(
+                (targetLen - currentByteLen) / wasmPageSize,
+            );
+            targetMemory.grow(neededPages);
+        }
+        const mem = new Uint8Array(targetMemory.buffer);
+        mem.set(snapshot, 0);
+        if (mem.byteLength > targetLen) {
+            mem.fill(0, targetLen, mem.byteLength);
+        }
+    }
+
     #recordRollbackSlot(frameIndex: number, memory: WebAssembly.Memory): void {
         if (!this.#baselineT0) {
             return;
         }
         const memView = new Uint8Array(memory.buffer);
-        const { raw } = encodePageDeltaRaw(this.#baselineT0, memView);
+        const curLen = memView.byteLength;
+        let reversePatch: RollbackPagePatch | null = null;
+
+        if (this.#rollbackRing.length === 0 || !this.#rollbackHeadMem) {
+            this.#rollbackHeadMem = memView.slice();
+        } else {
+            const prevMem = this.#rollbackHeadMem;
+            const prevLen = prevMem.byteLength;
+            const commonLen = Math.min(prevLen, curLen);
+            const dirtyCommon = findDirtyPageIndices(prevMem, memView, commonLen);
+            const tailPagesStart = Math.ceil(commonLen / PAGE_SIZE);
+            const prevTotalPages = Math.ceil(prevLen / PAGE_SIZE);
+
+            const allDirty: number[] = dirtyCommon;
+            for (let p = tailPagesStart; p < prevTotalPages; p++) {
+                allDirty.push(p);
+            }
+
+            let totalBytes = 0;
+            for (let i = 0; i < allDirty.length; i++) {
+                const start = allDirty[i]! * PAGE_SIZE;
+                totalBytes += Math.min(PAGE_SIZE, prevLen - start);
+            }
+            const pageIndices = new Uint32Array(allDirty.length);
+            const prevPageBytes = new Uint8Array(totalBytes);
+            let off = 0;
+            for (let i = 0; i < allDirty.length; i++) {
+                const p = allDirty[i]!;
+                pageIndices[i] = p;
+                const start = p * PAGE_SIZE;
+                const len = Math.min(PAGE_SIZE, prevLen - start);
+                prevPageBytes.set(prevMem.subarray(start, start + len), off);
+                off += len;
+            }
+            reversePatch = { prevLen, pageIndices, prevPageBytes };
+
+            // Advance head mirror in-place (zero full copy when WASM memory size is steady)
+            if (curLen === prevLen) {
+                for (let i = 0; i < dirtyCommon.length; i++) {
+                    const start = dirtyCommon[i]! * PAGE_SIZE;
+                    const len = Math.min(PAGE_SIZE, curLen - start);
+                    prevMem.set(memView.subarray(start, start + len), start);
+                }
+            } else {
+                this.#rollbackHeadMem = memView.slice();
+            }
+        }
+
         this.#rollbackRing.push({
             frameIndex,
-            targetLen: memView.byteLength,
-            deltaRaw: raw,
+            targetLen: curLen,
+            reversePatch,
             bridgeResources: this.#bridge.snapshotResources(),
             rendered: this.#lastPresentedFrame === frameIndex,
         });
         if (this.#rollbackRing.length > this.#rollbackCapacity) {
             this.#rollbackRing.shift();
+            if (this.#rollbackRing.length > 0) {
+                this.#rollbackRing[0]!.reversePatch = null;
+            } else {
+                this.#rollbackHeadMem = null;
+            }
         }
     }
 
@@ -3591,7 +3780,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#releaseJsModuleSlot();
         this.#baselineT0 = null;
         this.#bridgeResourcesT0 = null;
-        this.#rollbackRing = [];
+        this.#clearRollbackRing();
         this.#recordedCheckpoints = [];
         this.#listeners.clear();
         this.#traceObserver = null;
