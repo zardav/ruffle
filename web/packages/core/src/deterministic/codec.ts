@@ -136,15 +136,18 @@ function xxHash64Js(data: Uint8Array, seed: bigint = 0n): bigint {
 }
 
 // --- Inline 2.1 KB standalone WASM xxHash64 + 64-bit page-diff accelerator ---
-// Fixed 256 KB private scratch memory (never touches or imports VM linear memory).
-// Accelerates hashBaselineT0 (~300x), hashDirtyPages (~100x), and 4 KB page diffing (~2.2x).
-const WASM_ACCEL_CHUNK = 65536; // 64 KB = 16 pages
-const WASM_ACCEL_CRC_CHUNK = 131072; // 128 KB (reuses A+B scratch buffers)
-const WASM_ACCEL_A_PTR = 65536;
-const WASM_ACCEL_B_PTR = 131072;
+// Fixed 1 MiB private scratch memory (never touches or imports VM linear memory).
+// Accelerates hashBaselineT0 (~300x), hashDirtyPages (~100x), 4 KB page diffing (~2.2x),
+// and slicing-by-4 IEEE CRC-32 with 7.5x fewer JS<->WASM boundary crossings.
+const WASM_ACCEL_CHUNK_PAGES = 120; // 480 KB = 120 pages
+const WASM_ACCEL_CHUNK = WASM_ACCEL_CHUNK_PAGES * 4096; // 480 KB
+const WASM_ACCEL_CRC_CHUNK = WASM_ACCEL_CHUNK * 2; // 960 KB (reuses A+B scratch buffers)
+const WASM_ACCEL_A_PTR = 16384;
+const WASM_ACCEL_B_PTR = WASM_ACCEL_A_PTR + WASM_ACCEL_CHUNK;
 const WASM_ACCEL_IDX_PTR = 256;
+const WASM_ACCEL_SEQ_IDX_PTR = 1024; // 120 x 4 = 480 B sequential [0..119] indices for grown pages
 const WASM_ACCEL_STATE_PTR = 64;
-const WASM_ACCEL_CRC_TBL_PTR = 4096; // 4 x 256 x 4 = 4096 B slicing-by-4 IEEE CRC32 LUT
+const WASM_ACCEL_CRC_TBL_PTR = 4096; // 8 x 256 x 4 = 8192 B slicing-by-8 IEEE CRC32 LUT (4096..12288)
 
 interface WasmHashDiffAccel {
     u8: Uint8Array;
@@ -467,31 +470,42 @@ function buildWasmHashDiffAccel(): WasmHashDiffAccel | null {
         ];
 
         // fn 6: crc32Slice4(ptr: i32, len: i32, crc: i32, tblPtr: i32) -> i32
-        // Slicing-by-4 IEEE CRC32 (>2 GB/s in WASM). Tables at tblPtr + {0, 1024, 2048, 3072}.
-        // Locals: 0=ptr, 1=len, 2=crc, 3=tblPtr, 4=end4, 5=end
+        // Slicing-by-8 IEEE CRC32 (~2x faster than slicing-by-4; d1 loads overlap with crc chain).
+        // Tables T0..T7 live at tblPtr + k * 1024.
+        // Locals: 0=ptr, 1=len, 2=crc, 3=tblPtr, 4=end8, 5=end, 6=d1
         const fnCrc32Slice4: number[] = [
-            ...vec([[2, I32]]),
-            // end = ptr + len; end4 = ptr + (len & ~3)
+            ...vec([[3, I32]]),
+            // end = ptr + len; end8 = ptr + (len & ~7)
             ...lget(0), ...lget(1), 0x6a, ...lset(5),
-            ...lget(0), ...lget(1), 0x41, 0x02, 0x76, 0x41, 0x02, 0x74, 0x6a, ...lset(4),
-            // 4-byte main loop
+            ...lget(0), ...lget(1), 0x41, 0x03, 0x76, 0x41, 0x03, 0x74, 0x6a, ...lset(4),
+            // 8-byte main loop
             0x02, 0x40, 0x03, 0x40,
-                ...lget(0), ...lget(4), 0x4f, 0x0d, 0x01, // if ptr >= end4 break
-                // crc ^= i32.load(ptr)
+                ...lget(0), ...lget(4), 0x4f, 0x0d, 0x01, // if ptr >= end8 break
+                // d1 = i32.load(ptr + 4); crc ^= i32.load(ptr)
+                ...lget(0), 0x28, 0x00, 0x04, ...lset(6),
                 ...lget(2), ...lget(0), 0x28, 0x00, 0x00, 0x73, ...lset(2),
-                // T3[crc & 0xff] ^ T2[(crc >> 8) & 0xff] ^ T1[(crc >> 16) & 0xff] ^ T0[crc >>> 24]
-                ...lget(3), ...lget(2), ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(3072),
-                ...lget(3), ...lget(2), 0x41, 0x08, 0x76, ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(2048),
+                // T7[crc & 0xff] ^ T6[(crc >> 8) & 0xff] ^ T5[(crc >> 16) & 0xff] ^ T4[crc >>> 24]
+                // ^ T3[d1 & 0xff] ^ T2[(d1 >> 8) & 0xff] ^ T1[(d1 >> 16) & 0xff] ^ T0[d1 >>> 24]
+                ...lget(3), ...lget(2), ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(7168),
+                ...lget(3), ...lget(2), 0x41, 0x08, 0x76, ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(6144),
                 0x73,
-                ...lget(3), ...lget(2), 0x41, 0x10, 0x76, ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(1024),
+                ...lget(3), ...lget(2), 0x41, 0x10, 0x76, ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(5120),
                 0x73,
-                ...lget(3), ...lget(2), 0x41, 0x18, 0x76, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, 0x00,
+                ...lget(3), ...lget(2), 0x41, 0x18, 0x76, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(4096),
+                0x73,
+                ...lget(3), ...lget(6), ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(3072),
+                0x73,
+                ...lget(3), ...lget(6), 0x41, 0x08, 0x76, ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(2048),
+                0x73,
+                ...lget(3), ...lget(6), 0x41, 0x10, 0x76, ...i32c(255), 0x71, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, ...uleb(1024),
+                0x73,
+                ...lget(3), ...lget(6), 0x41, 0x18, 0x76, 0x41, 0x02, 0x74, 0x6a, 0x28, 0x02, 0x00,
                 0x73,
                 ...lset(2),
-                ...lget(0), 0x41, 0x04, 0x6a, ...lset(0),
+                ...lget(0), 0x41, 0x08, 0x6a, ...lset(0),
                 0x0c, 0x00,
             0x0b, 0x0b,
-            // Tail byte loop (0..3 bytes)
+            // Tail byte loop (0..7 bytes)
             0x02, 0x40, 0x03, 0x40,
                 ...lget(0), ...lget(5), 0x4f, 0x0d, 0x01,
                 // crc = (crc >>> 8) ^ T0[(crc ^ u8[ptr]) & 0xff]
@@ -516,7 +530,7 @@ function buildWasmHashDiffAccel(): WasmHashDiffAccel | null {
                 [0x60, ...vec([I32, I32, I32, I32, I32]), ...vec([])],
             ])),
             ...sec(3, vec([[0], [1], [1], [2], [3], [4], [3]])),
-            ...sec(5, vec([[0x00, ...uleb(4)]])),
+            ...sec(5, vec([[0x00, ...uleb(16)]])),
             ...sec(7, vec([
                 [...encStr("mem"), 0x02, 0],
                 [...encStr("hashBlock"), 0x00, 0],
@@ -553,17 +567,23 @@ function buildWasmHashDiffAccel(): WasmHashDiffAccel | null {
         };
         const u8 = new Uint8Array(exports.mem.buffer);
         const dv = new DataView(exports.mem.buffer);
-        // Populate 4-slice IEEE CRC32 lookup tables at WASM_ACCEL_CRC_TBL_PTR
+        // Populate sequential page indices [0..WASM_ACCEL_CHUNK_PAGES-1] for grown-memory hashing
+        for (let i = 0; i < WASM_ACCEL_CHUNK_PAGES; i++) {
+            dv.setUint32(WASM_ACCEL_SEQ_IDX_PTR + (i << 2), i, true);
+        }
+        // Populate 8-slice IEEE CRC32 lookup tables (T0..T7) at WASM_ACCEL_CRC_TBL_PTR
         const t0 = getCrc32Table0();
         for (let i = 0; i < 256; i++) {
-            const c0 = t0[i]!;
-            const c1 = (c0 >>> 8) ^ t0[c0 & 0xff]!;
-            const c2 = (c1 >>> 8) ^ t0[c1 & 0xff]!;
-            const c3 = (c2 >>> 8) ^ t0[c2 & 0xff]!;
-            dv.setUint32(WASM_ACCEL_CRC_TBL_PTR + (i << 2), c0, true);
-            dv.setUint32(WASM_ACCEL_CRC_TBL_PTR + 1024 + (i << 2), c1, true);
-            dv.setUint32(WASM_ACCEL_CRC_TBL_PTR + 2048 + (i << 2), c2, true);
-            dv.setUint32(WASM_ACCEL_CRC_TBL_PTR + 3072 + (i << 2), c3, true);
+            let c = t0[i]!;
+            dv.setUint32(WASM_ACCEL_CRC_TBL_PTR + (i << 2), c, true);
+            for (let s = 1; s < 8; s++) {
+                c = (c >>> 8) ^ t0[c & 0xff]!;
+                dv.setUint32(
+                    WASM_ACCEL_CRC_TBL_PTR + s * 1024 + (i << 2),
+                    c,
+                    true,
+                );
+            }
         }
         return {
             u8,
@@ -600,7 +620,7 @@ export function xxHash64(data: Uint8Array, seed: bigint = 0n): bigint {
     }
     const sLo = Number(seed & 0xffff_ffffn) | 0;
     const sHi = Number((seed >> 32n) & 0xffff_ffffn) | 0;
-    if (data.length <= WASM_ACCEL_CHUNK) {
+    if (data.length <= WASM_ACCEL_CRC_CHUNK) {
         accel.u8.set(data, WASM_ACCEL_A_PTR);
         accel.hashBlock(WASM_ACCEL_A_PTR, data.length, sLo, sHi);
         return (
@@ -612,7 +632,7 @@ export function xxHash64(data: Uint8Array, seed: bigint = 0n): bigint {
     let off = 0;
     const full32 = data.length & ~31;
     while (off < full32) {
-        const n = Math.min(WASM_ACCEL_CHUNK, full32 - off);
+        const n = Math.min(WASM_ACCEL_CRC_CHUNK, full32 - off);
         accel.u8.set(data.subarray(off, off + n), WASM_ACCEL_A_PTR);
         accel.xxhUpdate32(WASM_ACCEL_A_PTR, n);
         off += n;
@@ -733,8 +753,8 @@ export function findDirtyPageIndices(
     const commonFullPages = Math.min(baseline.length, effLen) >>> 12;
 
     if (accel && commonFullPages > 0) {
-        for (let p = 0; p < commonFullPages; p += 16) {
-            const cnt = Math.min(16, commonFullPages - p);
+        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
+            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
             const bytes = cnt << 12;
             const off = p << 12;
             accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
@@ -751,7 +771,11 @@ export function findDirtyPageIndices(
                 );
             }
         }
-        for (let pageIdx = commonFullPages; pageIdx < totalPages; pageIdx++) {
+        const fullCurrentPages = effLen >>> 12;
+        for (let pageIdx = commonFullPages; pageIdx < fullCurrentPages; pageIdx++) {
+            dirtyIndices.push(pageIdx);
+        }
+        for (let pageIdx = fullCurrentPages; pageIdx < totalPages; pageIdx++) {
             const start = pageIdx * PAGE_SIZE;
             const end = Math.min(start + PAGE_SIZE, effLen);
             if (!pagesEqualFallback(baseline, current, start, end, null, null)) {
@@ -797,6 +821,8 @@ export interface PageDeltaRawResult {
 export interface EncodePageDeltaOptions {
     /** Skip computing the xxHash64 `stateHash` digest (returns `0n`). */
     skipHash?: boolean | undefined;
+    /** Optional allocator for reusing a warm scratch buffer for the output `raw` bytes. */
+    alloc?: ((byteLength: number) => Uint8Array) | undefined;
 }
 
 /**
@@ -836,8 +862,8 @@ export function encodePageDeltaRaw(
         );
 
         const commonFullPages = Math.min(baseline.length, effLen) >>> 12;
-        for (let p = 0; p < commonFullPages; p += 16) {
-            const cnt = Math.min(16, commonFullPages - p);
+        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
+            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
             const bytes = cnt << 12;
             const off = p << 12;
             accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
@@ -867,14 +893,31 @@ export function encodePageDeltaRaw(
                 }
             }
         }
+        const fullCurrentPages = effLen >>> 12;
+        for (let p = commonFullPages; p < fullCurrentPages; p += WASM_ACCEL_CHUNK_PAGES) {
+            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, fullCurrentPages - p);
+            const bytes = cnt << 12;
+            const off = p << 12;
+            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
+            accel.hashDirtyChunk(
+                WASM_ACCEL_B_PTR,
+                WASM_ACCEL_SEQ_IDX_PTR,
+                cnt,
+                p,
+                WASM_ACCEL_STATE_PTR,
+            );
+            for (let i = 0; i < cnt; i++) {
+                dirtyIndices.push(p + i);
+            }
+        }
         stateHash =
             BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR, true)) |
             (BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR + 4, true)) << 32n);
 
-        if (commonFullPages < totalPages) {
+        if (fullCurrentPages < totalPages) {
             const mixBuf = new Uint8Array(16);
             const mixView = new DataView(mixBuf.buffer);
-            for (let pageIdx = commonFullPages; pageIdx < totalPages; pageIdx++) {
+            for (let pageIdx = fullCurrentPages; pageIdx < totalPages; pageIdx++) {
                 const start = pageIdx * PAGE_SIZE;
                 const end = Math.min(start + PAGE_SIZE, effLen);
                 if (!pagesEqualFallback(baseline, current, start, end, null, null)) {
@@ -916,8 +959,8 @@ export function encodePageDeltaRaw(
         totalBytes += 6 + (end - start);
     }
 
-    const raw = new Uint8Array(totalBytes);
-    const view = new DataView(raw.buffer);
+    const raw = options?.alloc ? options.alloc(totalBytes) : new Uint8Array(totalBytes);
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
     view.setUint32(0, effLen, true);
     view.setUint32(4, dirtyIndices.length, true);
 
@@ -955,8 +998,8 @@ export function countDirtyPages(
     let dirty = 0;
 
     if (accel && commonFullPages > 0) {
-        for (let p = 0; p < commonFullPages; p += 16) {
-            const cnt = Math.min(16, commonFullPages - p);
+        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
+            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
             const bytes = cnt << 12;
             const off = p << 12;
             accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
@@ -968,7 +1011,11 @@ export function countDirtyPages(
                 WASM_ACCEL_IDX_PTR,
             );
         }
-        for (let pageIdx = commonFullPages; pageIdx < totalPages; pageIdx++) {
+        const fullCurrentPages = effLen >>> 12;
+        if (fullCurrentPages > commonFullPages) {
+            dirty += fullCurrentPages - commonFullPages;
+        }
+        for (let pageIdx = fullCurrentPages; pageIdx < totalPages; pageIdx++) {
             const start = pageIdx * PAGE_SIZE;
             const end = Math.min(start + PAGE_SIZE, effLen);
             if (!pagesEqualFallback(baseline, current, start, end, null, null)) {
@@ -1008,8 +1055,8 @@ export function hashDirtyPages(
         );
 
         const commonFullPages = Math.min(baseline.length, effLen) >>> 12;
-        for (let p = 0; p < commonFullPages; p += 16) {
-            const cnt = Math.min(16, commonFullPages - p);
+        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
+            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
             const bytes = cnt << 12;
             const off = p << 12;
             accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
@@ -1031,14 +1078,29 @@ export function hashDirtyPages(
             }
         }
 
+        const fullCurrentPages = effLen >>> 12;
+        for (let p = commonFullPages; p < fullCurrentPages; p += WASM_ACCEL_CHUNK_PAGES) {
+            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, fullCurrentPages - p);
+            const bytes = cnt << 12;
+            const off = p << 12;
+            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
+            accel.hashDirtyChunk(
+                WASM_ACCEL_B_PTR,
+                WASM_ACCEL_SEQ_IDX_PTR,
+                cnt,
+                p,
+                WASM_ACCEL_STATE_PTR,
+            );
+        }
+
         let stateHash =
             BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR, true)) |
             (BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR + 4, true)) << 32n);
 
-        if (commonFullPages < totalPages) {
+        if (fullCurrentPages < totalPages) {
             const mixBuf = new Uint8Array(16);
             const mixView = new DataView(mixBuf.buffer);
-            for (let pageIdx = commonFullPages; pageIdx < totalPages; pageIdx++) {
+            for (let pageIdx = fullCurrentPages; pageIdx < totalPages; pageIdx++) {
                 const start = pageIdx * PAGE_SIZE;
                 const end = Math.min(start + PAGE_SIZE, effLen);
                 if (!pagesEqualFallback(baseline, current, start, end, null, null)) {
@@ -1225,20 +1287,32 @@ export function crc32(data: Uint8Array): number {
  * ~60-90x faster than `CompressionStream("gzip")` on binary WASM linear memory snapshots
  * (~4-7 ms for 10 MB) while remaining 100% readable by `flate2`, `zlib`, and `DecompressionStream`.
  */
-export function gzipStore(data: Uint8Array): Uint8Array {
+export function gzipStoreSize(len: number): number {
+    const blockCount = len === 0 ? 1 : Math.ceil(len / 65535);
+    return 10 + len + blockCount * 5 + 8;
+}
+
+export function gzipStoreInto(
+    data: Uint8Array,
+    out: Uint8Array,
+    outOffset: number,
+): number {
     const MAX_BLOCK = 65535;
     const len = data.length;
-    const blockCount = len === 0 ? 1 : Math.ceil(len / MAX_BLOCK);
-    const out = new Uint8Array(10 + len + blockCount * 5 + 8);
     // RFC 1952 deterministic 10-byte header (MTIME=0, XFL=0, OS=255)
-    out[0] = 0x1f;
-    out[1] = 0x8b;
-    out[2] = 0x08;
-    out[3] = 0x00;
-    out[9] = 0xff;
+    out[outOffset] = 0x1f;
+    out[outOffset + 1] = 0x8b;
+    out[outOffset + 2] = 0x08;
+    out[outOffset + 3] = 0x00;
+    out[outOffset + 4] = 0x00;
+    out[outOffset + 5] = 0x00;
+    out[outOffset + 6] = 0x00;
+    out[outOffset + 7] = 0x00;
+    out[outOffset + 8] = 0x00;
+    out[outOffset + 9] = 0xff;
 
     let inOff = 0;
-    let outOff = 10;
+    let outOff = outOffset + 10;
     if (len === 0) {
         out[outOff++] = 0x01; // BFINAL=1, BTYPE=00
         out[outOff++] = 0x00;
@@ -1265,6 +1339,12 @@ export function gzipStore(data: Uint8Array): Uint8Array {
     const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
     dv.setUint32(outOff, checksum, true);
     dv.setUint32(outOff + 4, len >>> 0, true);
+    return outOff + 8 - outOffset;
+}
+
+export function gzipStore(data: Uint8Array): Uint8Array {
+    const out = new Uint8Array(gzipStoreSize(data.length));
+    gzipStoreInto(data, out, 0);
     return out;
 }
 
@@ -1277,6 +1357,7 @@ export function gzipStore(data: Uint8Array): Uint8Array {
 function tryGzipDecompressStored(
     data: Uint8Array,
     maxBytes: number,
+    alloc?: (byteLength: number) => Uint8Array,
 ): Uint8Array | null {
     const len = data.length;
     if (len < 18 || data[0] !== 0x1f || data[1] !== 0x8b || data[2] !== 0x08) {
@@ -1359,7 +1440,7 @@ function tryGzipDecompressStored(
     }
 
     // Pass 2: single bulk copy of all stored blocks + WASM CRC32 verification
-    const out = new Uint8Array(totalOut);
+    const out = alloc ? alloc(totalOut) : new Uint8Array(totalOut);
     let r = pos;
     let w = 0;
     while (r < dataEnd) {
@@ -1437,8 +1518,9 @@ export const DEFAULT_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 export async function gzipDecompress(
     data: Uint8Array,
     maxBytes: number = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    alloc?: (byteLength: number) => Uint8Array,
 ): Promise<Uint8Array> {
-    const fast = tryGzipDecompressStored(data, maxBytes);
+    const fast = tryGzipDecompressStored(data, maxBytes, alloc);
     if (fast !== null) {
         return fast;
     }
@@ -2210,6 +2292,14 @@ class ByteWriter {
         this.writeRaw(bytes);
     }
 
+    writeGzipStoredBytes(raw: Uint8Array): void {
+        const gzLen = gzipStoreSize(raw.byteLength);
+        this.writeVarUint(gzLen);
+        this.#ensure(gzLen);
+        gzipStoreInto(raw, this.#buf, this.#pos);
+        this.#pos += gzLen;
+    }
+
     writeStr(s: string): void {
         this.writeBytes(textEncoder.encode(s));
     }
@@ -2302,7 +2392,14 @@ export interface EncodeReplayEnvelopeOptions {
     fixedFps: number;
     totalFrames: number;
     initialSols: Array<[string, number[]]>;
-    checkpoints: PackedCheckpointInput[];
+    checkpoints: Array<
+        | PackedCheckpointInput
+        | {
+              frameIndex: number;
+              stateHash: bigint;
+              pageDeltaRawUncompressed: Uint8Array;
+          }
+    >;
     events: StampedReplayEvent[];
     assetManifestSha256Hex?: string;
     metadataJson?: string;
@@ -2310,6 +2407,7 @@ export interface EncodeReplayEnvelopeOptions {
     parameters?: Array<[string, string]> | undefined;
     swfUrl?: string | undefined;
     maxTimeoutChecks?: number | undefined;
+    compression?: "gzip" | "none" | undefined;
 }
 
 /**
@@ -2320,7 +2418,15 @@ export interface EncodeReplayEnvelopeOptions {
 export async function encodeReplayEnvelope(
     opts: EncodeReplayEnvelopeOptions,
 ): Promise<Uint8Array> {
-    const w = new ByteWriter(512);
+    let estBytes = 512 + opts.events.length * 16;
+    for (const cp of opts.checkpoints) {
+        estBytes +=
+            24 +
+            ("pageDeltaRawUncompressed" in cp
+                ? gzipStoreSize(cp.pageDeltaRawUncompressed.byteLength)
+                : cp.pageDeltaGz.byteLength);
+    }
+    const w = new ByteWriter(estBytes);
     w.writeStr(opts.wasmBuildId);
     w.writeStr(opts.ruffleCommit);
     w.writeRaw(hexToBytes32(opts.swfSha256Hex));
@@ -2339,7 +2445,11 @@ export async function encodeReplayEnvelope(
     for (const cp of opts.checkpoints) {
         w.writeVarUint(cp.frameIndex);
         w.writeU64LE(cp.stateHash);
-        w.writeBytes(cp.pageDeltaGz);
+        if ("pageDeltaRawUncompressed" in cp) {
+            w.writeGzipStoredBytes(cp.pageDeltaRawUncompressed);
+        } else {
+            w.writeBytes(cp.pageDeltaGz);
+        }
     }
 
     // Stably sort events by frame so delta encoding never corrupts non-monotonic timestamps
@@ -2404,7 +2514,19 @@ export async function encodeReplayEnvelope(
         }
     }
 
-    const compressed = await gzipCompress(w.finish());
+    const body = w.finish();
+    if (opts.compression === "none") {
+        const out = new Uint8Array(6 + gzipStoreSize(body.byteLength));
+        out[0] = 0x52; // R
+        out[1] = 0x46; // F
+        out[2] = 0x52; // R
+        out[3] = 0x50; // P
+        out[4] = 1; // version 1 LE
+        out[5] = 0;
+        gzipStoreInto(body, out, 6);
+        return out;
+    }
+    const compressed = await gzipCompress(body);
     const out = new Uint8Array(6 + compressed.byteLength);
     out[0] = 0x52; // R
     out[1] = 0x46; // F
@@ -2567,7 +2689,7 @@ export async function parseReplayEnvelope(
             throw new Error(`Replay checkpoint frame_index exceeds u32 range (${frameIndex})`);
         }
         const stateHash = readU64();
-        const deltaGz = new Uint8Array(readBytes());
+        const deltaGz = readBytes();
         checkpoints.push({
             frame_index: frameIndex,
             state_hash: formatHex64(stateHash),
@@ -2742,6 +2864,8 @@ export interface EncodeSaveStateEnvelopeOptions {
     stateHash: bigint;
     canonicalRecipe: Uint8Array;
     pageDeltaGz: Uint8Array | null;
+    /** Raw uncompressed page delta to embed directly as stored-block gzip (zero intermediate copy). */
+    pageDeltaRawUncompressed?: Uint8Array | null | undefined;
     sols: Array<[string, number[]]>;
     assetManifestSha256Hex?: string;
     baselineT0Hash?: bigint | undefined;
@@ -2759,8 +2883,12 @@ export interface EncodeSaveStateEnvelopeOptions {
 export async function encodeSaveStateEnvelope(
     opts: EncodeSaveStateEnvelopeOptions,
 ): Promise<Uint8Array> {
+    const rawUncomp = opts.pageDeltaRawUncompressed ?? null;
+    const deltaEstLen = rawUncomp
+        ? gzipStoreSize(rawUncomp.byteLength)
+        : (opts.pageDeltaGz?.byteLength ?? 0);
     const w = new ByteWriter(
-        256 + opts.canonicalRecipe.byteLength + (opts.pageDeltaGz?.byteLength ?? 0),
+        256 + opts.canonicalRecipe.byteLength + deltaEstLen,
     );
     w.writeU8(0x52); // R
     w.writeU8(0x46); // F
@@ -2781,7 +2909,7 @@ export async function encodeSaveStateEnvelope(
     if (opts.canonicalRecipe.byteLength > 0) {
         flags |= 1 << 0;
     }
-    if (opts.pageDeltaGz !== null) {
+    if (rawUncomp !== null || opts.pageDeltaGz !== null) {
         flags |= 1 << 1;
     }
     if (opts.sols.length > 0) {
@@ -2792,7 +2920,9 @@ export async function encodeSaveStateEnvelope(
     if ((flags & 1) !== 0) {
         w.writeBytes(opts.canonicalRecipe);
     }
-    if (opts.pageDeltaGz !== null) {
+    if (rawUncomp !== null) {
+        w.writeGzipStoredBytes(rawUncomp);
+    } else if (opts.pageDeltaGz !== null) {
         w.writeBytes(opts.pageDeltaGz);
     }
     if ((flags & 4) !== 0) {

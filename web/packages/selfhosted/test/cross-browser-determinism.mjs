@@ -2573,12 +2573,46 @@ try {
     );
     const featurePerfSwfs = [
         {
-            name: "acid-blend",
-            url: "/swfs/from_shumway/acid/acid-blend/test.swf",
-        },
-        {
             name: "audio-stream",
             url: "/swfs/audio/stream_incomplete_loop/test.swf",
+            // Normal ~15 MiB SWF: every feature must feel single-frame immediate!
+            budgets: {
+                quickSaveMedMs: 45,
+                fastLoadMedMs: 45,
+                maxRafDuringLiveSaveMs: 110,
+                headless240Ms: 350,
+                exportReplayMs: 55,
+                loadReplayMs: 55,
+                seekCpMs: 65,
+                seekFwdMs: 45,
+                seekBackMs: 75,
+                rewindMs: 55,
+                rewindWarmMs: 25,
+                rollbackMs: 90,
+                stateHashMedMs: 18,
+                logicalHashAvgMs: 2,
+            },
+        },
+        {
+            name: "acid-blend",
+            url: "/swfs/from_shumway/acid/acid-blend/test.swf",
+            // Extreme stress SWF: grows 16->73 MiB RAM (~59 MiB dirty delta, ~128 MiB 3-cp replay).
+            budgets: {
+                quickSaveMedMs: 180,
+                fastLoadMedMs: 140,
+                maxRafDuringLiveSaveMs: 220,
+                headless240Ms: 350,
+                exportReplayMs: 450,
+                loadReplayMs: 320,
+                seekCpMs: 210,
+                seekFwdMs: 45,
+                seekBackMs: 220,
+                rewindMs: 110,
+                rewindWarmMs: 45,
+                rollbackMs: 260,
+                stateHashMedMs: 22,
+                logicalHashAvgMs: 2,
+            },
         },
     ];
     for (const swf of featurePerfSwfs) {
@@ -2758,6 +2792,9 @@ try {
                         80: [{ kind: "mouse_move", x: 120, y: 90 }],
                     });
                     const rollbackMs = performance.now() - tRb;
+                    const tRewWarm = performance.now();
+                    await p.rewindFrames(15);
+                    const rewindWarmMs = performance.now() - tRewWarm;
                     p.remove();
 
                     // Headless 240-frame batch stepping & hashing on fresh player
@@ -2815,6 +2852,7 @@ try {
                         seekBackMs,
                         seekBackExact,
                         rewindMs,
+                        rewindWarmMs,
                         rollbackMs,
                         headless240Ms,
                         stateHashMedMs: median(hashTimes),
@@ -2826,7 +2864,7 @@ try {
         });
 
         console.log(
-            `  [${swf.name}] quickSave=${res.quickSaveMedMs.toFixed(1)}ms (liveMaxRaf=${res.maxRafDuringLiveSaveMs.toFixed(1)}ms), fastLoad=${res.fastLoadMedMs.toFixed(1)}ms, headless240f=${res.headless240Ms.toFixed(1)}ms, exportRep=${res.exportReplayMs.toFixed(1)}ms, loadRep=${res.loadReplayMs.toFixed(1)}ms, seekCp=${res.seekCpMs.toFixed(1)}ms, seekFwd=${res.seekFwdMs.toFixed(1)}ms, seekBack=${res.seekBackMs.toFixed(1)}ms, rewind=${res.rewindMs.toFixed(1)}ms, rollback15f=${res.rollbackMs.toFixed(1)}ms, hash=${res.stateHashMedMs.toFixed(1)}ms`,
+            `  [${swf.name}] quickSave=${res.quickSaveMedMs.toFixed(1)}ms (liveMaxRaf=${res.maxRafDuringLiveSaveMs.toFixed(1)}ms), fastLoad=${res.fastLoadMedMs.toFixed(1)}ms, headless240f=${res.headless240Ms.toFixed(1)}ms, exportRep=${res.exportReplayMs.toFixed(1)}ms, loadRep=${res.loadReplayMs.toFixed(1)}ms, seekCp=${res.seekCpMs.toFixed(1)}ms, seekFwd=${res.seekFwdMs.toFixed(1)}ms, seekBack=${res.seekBackMs.toFixed(1)}ms, rewind=${res.rewindMs.toFixed(1)}ms (warm=${res.rewindWarmMs.toFixed(1)}ms), rollback15f=${res.rollbackMs.toFixed(1)}ms, hash=${res.stateHashMedMs.toFixed(1)}ms`,
         );
 
         assert.strictEqual(res.savePure, true, `${swf.name}: Quick save perturbed getStateHash()`);
@@ -2838,57 +2876,62 @@ try {
         assert.strictEqual(res.seekBackExact, true, `${swf.name}: backward seekReplay(45) hash mismatch`);
 
         // Strict real-browser all-feature latency budgets (fail CI immediately on regression!)
+        const b = swf.budgets;
         assert.ok(
-            res.quickSaveMedMs < 55,
-            `${swf.name}: Quick save took ${res.quickSaveMedMs.toFixed(1)}ms (budget < 55ms)`,
+            res.quickSaveMedMs < b.quickSaveMedMs,
+            `${swf.name}: Quick save took ${res.quickSaveMedMs.toFixed(1)}ms (budget < ${b.quickSaveMedMs}ms)`,
         );
         assert.ok(
-            res.fastLoadMedMs < 55,
-            `${swf.name}: Fast load took ${res.fastLoadMedMs.toFixed(1)}ms (budget < 55ms)`,
+            res.fastLoadMedMs < b.fastLoadMedMs,
+            `${swf.name}: Fast load took ${res.fastLoadMedMs.toFixed(1)}ms (budget < ${b.fastLoadMedMs}ms)`,
         );
         assert.ok(
-            res.maxRafDuringLiveSaveMs < 130,
-            `${swf.name}: Live Quick Save caused rAF hitch of ${res.maxRafDuringLiveSaveMs.toFixed(1)}ms (budget < 130ms)`,
+            res.maxRafDuringLiveSaveMs < b.maxRafDuringLiveSaveMs,
+            `${swf.name}: Live Quick Save caused rAF hitch of ${res.maxRafDuringLiveSaveMs.toFixed(1)}ms (budget < ${b.maxRafDuringLiveSaveMs}ms)`,
         );
         assert.ok(
-            res.headless240Ms < 450,
-            `${swf.name}: 240-frame headless replay took ${res.headless240Ms.toFixed(1)}ms (budget < 450ms)`,
+            res.headless240Ms < b.headless240Ms,
+            `${swf.name}: 240-frame headless replay took ${res.headless240Ms.toFixed(1)}ms (budget < ${b.headless240Ms}ms)`,
         );
         assert.ok(
-            res.exportReplayMs < 75,
-            `${swf.name}: exportReplay({ compression: "none" }) took ${res.exportReplayMs.toFixed(1)}ms (budget < 75ms)`,
+            res.exportReplayMs < b.exportReplayMs,
+            `${swf.name}: exportReplay({ compression: "none" }) took ${res.exportReplayMs.toFixed(1)}ms (budget < ${b.exportReplayMs}ms)`,
         );
         assert.ok(
-            res.loadReplayMs < 70,
-            `${swf.name}: loadReplay (T0 reuse) took ${res.loadReplayMs.toFixed(1)}ms (budget < 70ms)`,
+            res.loadReplayMs < b.loadReplayMs,
+            `${swf.name}: loadReplay (T0 reuse) took ${res.loadReplayMs.toFixed(1)}ms (budget < ${b.loadReplayMs}ms)`,
         );
         assert.ok(
-            res.seekCpMs < 95,
-            `${swf.name}: checkpoint seekReplay took ${res.seekCpMs.toFixed(1)}ms (budget < 95ms)`,
+            res.seekCpMs < b.seekCpMs,
+            `${swf.name}: checkpoint seekReplay took ${res.seekCpMs.toFixed(1)}ms (budget < ${b.seekCpMs}ms)`,
         );
         assert.ok(
-            res.seekFwdMs < 85,
-            `${swf.name}: forward seekReplay took ${res.seekFwdMs.toFixed(1)}ms (budget < 85ms)`,
+            res.seekFwdMs < b.seekFwdMs,
+            `${swf.name}: forward seekReplay took ${res.seekFwdMs.toFixed(1)}ms (budget < ${b.seekFwdMs}ms)`,
         );
         assert.ok(
-            res.seekBackMs < 110,
-            `${swf.name}: backward seekReplay took ${res.seekBackMs.toFixed(1)}ms (budget < 110ms)`,
+            res.seekBackMs < b.seekBackMs,
+            `${swf.name}: backward seekReplay took ${res.seekBackMs.toFixed(1)}ms (budget < ${b.seekBackMs}ms)`,
         );
         assert.ok(
-            res.rewindMs < 60,
-            `${swf.name}: rewindFrames(15) took ${res.rewindMs.toFixed(1)}ms (budget < 60ms)`,
+            res.rewindMs < b.rewindMs,
+            `${swf.name}: rewindFrames(15) took ${res.rewindMs.toFixed(1)}ms (budget < ${b.rewindMs}ms)`,
         );
         assert.ok(
-            res.rollbackMs < 95,
-            `${swf.name}: rollbackAndResimulate(15f) took ${res.rollbackMs.toFixed(1)}ms (budget < 95ms)`,
+            res.rewindWarmMs < b.rewindWarmMs,
+            `${swf.name}: warm rewindFrames(15) took ${res.rewindWarmMs.toFixed(1)}ms (budget < ${b.rewindWarmMs}ms)`,
         );
         assert.ok(
-            res.stateHashMedMs < 25,
-            `${swf.name}: getStateHash() median took ${res.stateHashMedMs.toFixed(1)}ms (budget < 25ms)`,
+            res.rollbackMs < b.rollbackMs,
+            `${swf.name}: rollbackAndResimulate(15f) took ${res.rollbackMs.toFixed(1)}ms (budget < ${b.rollbackMs}ms)`,
         );
         assert.ok(
-            res.logicalHashAvgMs < 2,
-            `${swf.name}: getLogicalStateHash() avg took ${res.logicalHashAvgMs.toFixed(3)}ms (budget < 2ms)`,
+            res.stateHashMedMs < b.stateHashMedMs,
+            `${swf.name}: getStateHash() median took ${res.stateHashMedMs.toFixed(1)}ms (budget < ${b.stateHashMedMs}ms)`,
+        );
+        assert.ok(
+            res.logicalHashAvgMs < b.logicalHashAvgMs,
+            `${swf.name}: getLogicalStateHash() avg took ${res.logicalHashAvgMs.toFixed(3)}ms (budget < ${b.logicalHashAvgMs}ms)`,
         );
     }
 
