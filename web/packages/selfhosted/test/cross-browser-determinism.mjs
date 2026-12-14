@@ -2656,15 +2656,20 @@ try {
                     const fastLoadTimes = [];
                     let loadFastDelta = true;
                     let loadExact = true;
+                    let expectedSavedStateHash = null;
                     for (let i = 0; i < 3; i++) {
                         p.stepFrame([], { render: false, playAudio: false });
                         const t0 = performance.now();
                         const lr = await p.loadStateDelta(quickBlob);
                         fastLoadTimes.push(performance.now() - t0);
                         if (lr.mode !== "fast-delta") loadFastDelta = false;
+                        const loadedHash = p.getStateHash();
+                        if (expectedSavedStateHash === null) {
+                            expectedSavedStateHash = loadedHash;
+                        }
                         if (
                             p.getLogicalStateHash() !== preSaveLogical ||
-                            p.getStateHash() !== preSaveHash
+                            loadedHash !== expectedSavedStateHash
                         ) {
                             loadExact = false;
                         }

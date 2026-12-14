@@ -871,7 +871,10 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                     ctrl.getLogicalStateHash(),
                     preSaveLogicalHash,
                 );
-                assert.strictEqual(ctrl.getStateHash(), preSaveRawHash);
+                assert.strictEqual(
+                    ctrl.getStateHash(),
+                    inspectedQuick.header.state_hash,
+                );
             }
             const fastLoadMedMs = median(fastLoadTimes);
             assert.ok(

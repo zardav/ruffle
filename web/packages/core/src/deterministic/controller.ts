@@ -3099,6 +3099,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 true,
                 playAudio,
                 false,
+                true,
             );
             return this.frameIndex;
         }
@@ -3743,15 +3744,87 @@ export class DeterministicController implements DeterministicPlayerAPI {
         renderLast: boolean,
         playAudio: boolean,
         internalResim: boolean,
+        useWasmBatch: boolean = false,
     ): void {
         if (endFrame <= startFrame) {
             return;
         }
         const { vm, binding } = this.#requireReady();
-        const hasBatch = typeof vm.step_frames_batch === "function";
+        const hasBatch =
+            useWasmBatch && typeof vm.step_frames_batch === "function";
         const sameInputsMap = eventsMap === this.#recordedInputsByFrame;
-        let f = startFrame;
 
+        // Fast tight loop for internal resimulation (`seekReplay`, `#rebuildToFrame`,
+        // `rollbackAndResimulate`) that calls the exact same `step_frame_empty`/`step_frame_bin`
+        // exports inside ONE suppressed-observer guard, preserving 100% bit-exact raw WASM
+        // stack/heap `getStateHash()` parity with live frame-by-frame stepping.
+        if (!hasBatch && internalResim) {
+            const hasEmpty = typeof vm.step_frame_empty === "function";
+            const hasBin = typeof vm.step_frame_bin === "function";
+            const rbCap = this.#rollbackCapacity;
+            const rbInt = this.#rollbackSnapshotInterval;
+            const cpInt = this.#checkpointIntervalFrames;
+            const suppressCpUntil = this.#suppressAutoCheckpointUntilFrame;
+            let finalPacket: Uint8Array | null = null;
+            let finalFrame = startFrame;
+
+            this.#withHostObserverCallbacksSuppressed(() => {
+                for (let f = startFrame; f < endFrame; f++) {
+                    if (rbCap > 0 && this.#baselineT0 && f % rbInt === 0) {
+                        this.#recordRollbackSlot(f, binding.memory);
+                    }
+                    const evs = eventsMap?.get(f);
+                    const hasInputs = Boolean(evs && evs.length > 0);
+                    if (!sameInputsMap) {
+                        if (hasInputs) {
+                            this.#recordedInputsByFrame.set(f, [...evs!]);
+                        } else if (this.#recordedInputsByFrame.size > 0) {
+                            this.#recordedInputsByFrame.delete(f);
+                        }
+                    }
+                    const doRender = renderLast && f + 1 === endFrame;
+                    let packet: Uint8Array;
+                    if (!hasInputs && hasEmpty) {
+                        packet = vm.step_frame_empty!(doRender);
+                    } else if (hasInputs && hasBin) {
+                        packet = vm.step_frame_bin!(
+                            encodeInputBatch(evs!),
+                            doRender,
+                        );
+                    } else {
+                        const inputsJson = hasInputs
+                            ? JSON.stringify(evs!.map(stripPlayerId))
+                            : "[]";
+                        packet = vm.step_frame(inputsJson, doRender);
+                    }
+                    const frameAfter = vm.frame_index();
+                    if (
+                        cpInt > 0 &&
+                        this.#baselineT0 &&
+                        frameAfter > 0 &&
+                        frameAfter > suppressCpUntil &&
+                        frameAfter % cpInt === 0
+                    ) {
+                        this.captureReplayCheckpoint();
+                    }
+                    if (doRender && packet.byteLength > 0) {
+                        finalPacket = packet;
+                        finalFrame = frameAfter;
+                    }
+                }
+            });
+
+            if (finalPacket !== null) {
+                this.#bridge.presentPacket(finalPacket, {
+                    drawCanvas: true,
+                    playAudio,
+                });
+                this.#lastPresentedFrame = finalFrame;
+            }
+            return;
+        }
+
+        let f = startFrame;
         while (f < endFrame) {
             let chunkEnd = endFrame;
             if (this.#rollbackCapacity > 0 && this.#baselineT0) {
