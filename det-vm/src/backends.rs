@@ -2818,10 +2818,10 @@ impl TrackedStorageHandle {
     /// Zero-allocation deterministic digest over all stored `.sol` entries in sorted key order.
     pub fn hash_sols(&self, seed: u64) -> (u32, u64) {
         let mut st = self.state.lock().unwrap();
-        if let Some((cached_seed, count, digest)) = st.cached_hash {
-            if cached_seed == seed {
-                return (count, digest);
-            }
+        if let Some((cached_seed, count, digest)) = st.cached_hash
+            && cached_seed == seed
+        {
+            return (count, digest);
         }
         let count = st.map.len() as u32;
         let mut h = seed ^ 0x5246_534F;
