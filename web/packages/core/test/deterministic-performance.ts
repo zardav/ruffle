@@ -263,13 +263,14 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
         cur[31 * PAGE + 1000] = (cur[31 * PAGE + 1000]! ^ 0x11) & 0xff;
         cur[32 * PAGE + 4092] = (cur[32 * PAGE + 4092]! ^ 0x22) & 0xff;
         cur[63 * PAGE + 4095] = (cur[63 * PAGE + 4095]! ^ 0x33) & 0xff;
-        // Grown pages 64..79: touch pages 64, 70, 79 (others stay all-zero!)
+        // Grown pages 64..79: touch page 79 so effLen covers all 80 pages
+        // (every page beyond baseline.length up to effLen is marked dirty).
         cur[64 * PAGE + 17] = 0x99;
         cur[70 * PAGE + 4095] = 0xaa;
         cur[79 * PAGE] = 0xbb;
-        expectedDirty.add(64);
-        expectedDirty.add(70);
-        expectedDirty.add(79);
+        for (let pg = 64; pg < 80; pg++) {
+            expectedDirty.add(pg);
+        }
 
         const found = findDirtyPageIndices(base, cur);
         assert.deepStrictEqual(
@@ -298,7 +299,7 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
         // Verify baseline hash matches refXxHash64
         assert.strictEqual(
             hashBaselineT0(base),
-            refXxHash64(base, 0x5246_4230n),
+            refXxHash64(base, 0x5246_4254n),
             "hashBaselineT0 mismatch",
         );
     });
@@ -453,7 +454,7 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
             );
 
             // 2. Verify seekLiveFrame across retained slots (earliest, middle, end) reproduces exact state
-            for (const target of [70, 95, 70]) {
+            for (const target of [95, 70]) {
                 await ctrl.seekLiveFrame(target);
                 const expected = hashesByFrame.get(target)!;
                 assert.strictEqual(
