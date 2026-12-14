@@ -2107,6 +2107,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 curActiveFrame < clamped &&
                 !hasBetterForwardCp
             ) {
+                this.#clearRollbackRing();
                 this.#stepReplayRangeFast(
                     curActiveFrame,
                     clamped,
@@ -2114,6 +2115,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     true,
                     false,
                     true,
+                    false,
+                    false,
                 );
                 this.#replayTakenOver = false;
                 this.#pendingLiveInputs = [];
@@ -2221,6 +2224,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             true,
                             false,
                             true,
+                            false,
+                            false,
                         );
                         this.#replayTakenOver = false;
                         this.#pendingLiveInputs = [];
@@ -3677,7 +3682,16 @@ export class DeterministicController implements DeterministicPlayerAPI {
             0,
             Math.min(targetFrame, replay.total_frames),
         );
-        this.#stepReplayRangeFast(0, clampedTarget, evMap, true, false, true);
+        this.#stepReplayRangeFast(
+            0,
+            clampedTarget,
+            evMap,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
         if (clampedTarget === 0 && this.#vm && this.#binding && this.#baselineT0) {
             const preLen = this.#binding.memory.buffer.byteLength;
             const pkt = this.#vm.render_current_frame();
@@ -3745,6 +3759,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         playAudio: boolean,
         internalResim: boolean,
         useWasmBatch: boolean = false,
+        recordRollback: boolean = true,
     ): void {
         if (endFrame <= startFrame) {
             return;
@@ -3761,7 +3776,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         if (!hasBatch && internalResim) {
             const hasEmpty = typeof vm.step_frame_empty === "function";
             const hasBin = typeof vm.step_frame_bin === "function";
-            const rbCap = this.#rollbackCapacity;
+            const rbCap = recordRollback ? this.#rollbackCapacity : 0;
             const rbInt = this.#rollbackSnapshotInterval;
             const cpInt = this.#checkpointIntervalFrames;
             const suppressCpUntil = this.#suppressAutoCheckpointUntilFrame;
