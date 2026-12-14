@@ -806,7 +806,22 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
             }
             assert.strictEqual(ctrl.getFrameIndex(), 180);
 
-            // 2a. Instant Quick Save (compression: "none", skipGc: true, preserveLiveState: true)
+            // 2a. Fast Replay Export (compression: "none") while auto-checkpoints [60, 120, 180] are active
+            const tExp = performance.now();
+            const fastReplay = await ctrl.exportReplay({ compression: "none" });
+            const exportReplayMs = performance.now() - tExp;
+            const repInfo = await inspectReplay(fastReplay);
+            assert.strictEqual(repInfo.header.total_frames, 180);
+            assert.ok(
+                repInfo.header.checkpoint_count >= 2,
+                `Expected >= 2 checkpoints, got ${repInfo.header.checkpoint_count}`,
+            );
+            assert.ok(
+                exportReplayMs < 45,
+                `exportReplay({ compression: "none" }) too slow: ${exportReplayMs.toFixed(2)}ms (budget < 45ms)`,
+            );
+
+            // 2b. Instant Quick Save (compression: "none", skipGc: true, preserveLiveState: true)
             // Warm up 1 save + load before measuring
             const warmBlob = await ctrl.saveStateDelta({
                 compression: "none",
@@ -895,21 +910,7 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
             assert.strictEqual(gzRes.mode, "fast-delta");
             assert.strictEqual(ctrl.getLogicalStateHash(), preSaveLogicalHash);
 
-            // 2d. Fast Replay Export (compression: "none") + Instant LoadReplay (T0 reuse) + Seek
-            const tExp = performance.now();
-            const fastReplay = await ctrl.exportReplay({ compression: "none" });
-            const exportReplayMs = performance.now() - tExp;
-            const repInfo = await inspectReplay(fastReplay);
-            assert.strictEqual(repInfo.header.total_frames, 180);
-            assert.ok(
-                repInfo.header.checkpoint_count >= 2,
-                `Expected >= 2 checkpoints, got ${repInfo.header.checkpoint_count}`,
-            );
-            assert.ok(
-                exportReplayMs < 45,
-                `exportReplay({ compression: "none" }) too slow: ${exportReplayMs.toFixed(2)}ms (budget < 45ms)`,
-            );
-
+            // 2d. Instant LoadReplay (T0 reuse) + Checkpoint Seek + Forward Scrub + Backward Seek
             const tLoadRep = performance.now();
             await ctrl.loadReplay(fastReplay);
             const loadReplayMs = performance.now() - tLoadRep;

@@ -2625,6 +2625,13 @@ try {
                         }
                     }
 
+                    // Measure Replay Export (compression: "none") while checkpoints [60, 120, 180] are active
+                    const tExp = performance.now();
+                    const fastReplay = await p.exportReplay({
+                        compression: "none",
+                    });
+                    const exportReplayMs = performance.now() - tExp;
+
                     // Warm up 1 quick save + load
                     const warmSave = await p.saveStateDelta({
                         compression: "none",
@@ -2713,13 +2720,7 @@ try {
                     p.pause();
                     await p.loadStateDelta(quickBlob);
 
-                    // Measure Replay Export (fast), Load (T0 reuse), Checkpoint Seek, Forward Scrub, Backward Seek
-                    const tExp = performance.now();
-                    const fastReplay = await p.exportReplay({
-                        compression: "none",
-                    });
-                    const exportReplayMs = performance.now() - tExp;
-
+                    // Measure Replay Load (T0 reuse), Checkpoint Seek, Forward Scrub, Backward Seek
                     const tLoadRep = performance.now();
                     await p.loadReplay(fastReplay);
                     const loadReplayMs = performance.now() - tLoadRep;
