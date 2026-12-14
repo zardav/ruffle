@@ -266,6 +266,29 @@ export interface SaveStateOptions {
      * Defaults to `false` (live VM settles on the compacted snapshot state).
      */
     preserveLiveState?: boolean;
+    /**
+     * Gzip compression strategy for the 4 KB page-delta payload:
+     * - `"gzip"` (default): compact DEFLATE via `CompressionStream("gzip")` for disk/network sharing.
+     * - `"none"`: instant RFC 1952 stored-block gzip (`BTYPE=00` + WASM CRC32), ~60-90x faster
+     *   (~5 ms save, ~4 ms load) for unnoticeable in-game quicksaves while remaining 100% valid `.rfss`.
+     */
+    compression?: "gzip" | "none" | undefined;
+    /**
+     * When `true`, skips the 2-cycle `collect_all_gc()` compaction pass in `prepare_for_snapshot()`
+     * (still flushing any dirty `.sol` SharedObjects). Eliminates GC pause and double memory
+     * diffing during live quicksaves so `saveStateDelta()` completes in ~10-25 ms with zero jank.
+     * Defaults to `false`.
+     */
+    skipGc?: boolean | undefined;
+}
+
+export interface ExportReplayOptions {
+    /**
+     * Gzip compression strategy for embedded replay checkpoint page deltas:
+     * - `"gzip"` (default): compact DEFLATE via `CompressionStream("gzip")`.
+     * - `"none"`: instant RFC 1952 stored-block gzip for immediate in-session replay export.
+     */
+    compression?: "gzip" | "none" | undefined;
 }
 
 export interface StepFramesOptions {
@@ -357,6 +380,12 @@ export interface WasmDetVmInstance {
     wasm_build_id(): string;
     step_frame_empty?(render: boolean): Uint8Array;
     step_frame_bin?(batchBytes: Uint8Array, render: boolean): Uint8Array;
+    step_frames_batch?(
+        totalFrames: number,
+        packedSchedule: Uint8Array,
+        renderLast: boolean,
+    ): Uint8Array;
+    flush_shared_objects?(): void;
     step_frame(inputsJson: string, render: boolean): Uint8Array;
     prepare_for_snapshot(): void;
     post_restore_sync(): void;
@@ -473,7 +502,7 @@ export interface DeterministicPlayerAPI {
     getLogicalStateHash(): string;
     getFrameIndex(): number;
     captureReplayCheckpoint(): void;
-    exportReplay(): Promise<Uint8Array>;
+    exportReplay(options?: ExportReplayOptions): Promise<Uint8Array>;
     loadReplay(blob: Uint8Array): Promise<ReplayHeader>;
     playReplay(): void;
     pauseReplay(): void;

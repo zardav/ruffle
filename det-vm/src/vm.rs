@@ -311,6 +311,149 @@ impl DeterministicVm {
         Ok(self.step_frame(&inputs, render))
     }
 
+    /// High-throughput headless batch step advancing `total_frames` logical frames in one call.
+    /// `packed_schedule` format:
+    /// `[entry_count: u32 LE]` followed by `entry_count` strictly-ascending entries of
+    /// `[rel_frame: u32 LE][batch_len: u32 LE][batch_bytes: u8; batch_len]`.
+    /// Skips intermediate frame rendering, `Vec<u8>` packet allocations, and per-frame
+    /// `refresh_logical_state_hash()` recomputations; renders only the final frame if `render_last`
+    /// is true and refreshes the logical state hash once at the end.
+    pub fn step_frames_batch(
+        &mut self,
+        total_frames: u32,
+        packed_schedule: &[u8],
+        render_last: bool,
+    ) -> Result<Vec<u8>, String> {
+        let mut schedule: Vec<(u32, Vec<ReplayInputEvent>)> = Vec::new();
+        if !packed_schedule.is_empty() {
+            if packed_schedule.len() < 4 {
+                return Err("Truncated batch schedule header".to_string());
+            }
+            let entry_count = u32::from_le_bytes([
+                packed_schedule[0],
+                packed_schedule[1],
+                packed_schedule[2],
+                packed_schedule[3],
+            ]) as usize;
+            let mut off = 4usize;
+            schedule.reserve(entry_count.min(4096));
+            let mut prev_rel: Option<u32> = None;
+            for _ in 0..entry_count {
+                if off + 8 > packed_schedule.len() {
+                    return Err("Truncated batch schedule entry header".to_string());
+                }
+                let rel_frame = u32::from_le_bytes([
+                    packed_schedule[off],
+                    packed_schedule[off + 1],
+                    packed_schedule[off + 2],
+                    packed_schedule[off + 3],
+                ]);
+                let batch_len = u32::from_le_bytes([
+                    packed_schedule[off + 4],
+                    packed_schedule[off + 5],
+                    packed_schedule[off + 6],
+                    packed_schedule[off + 7],
+                ]) as usize;
+                off += 8;
+                if rel_frame >= total_frames {
+                    return Err(format!(
+                        "Batch schedule relative frame {rel_frame} out of range (total_frames={total_frames})"
+                    ));
+                }
+                if let Some(prev) = prev_rel
+                    && rel_frame <= prev
+                {
+                    return Err(format!(
+                        "Batch schedule relative frames must be strictly ascending ({rel_frame} <= {prev})"
+                    ));
+                }
+                if off + batch_len > packed_schedule.len() {
+                    return Err("Truncated batch schedule input payload".to_string());
+                }
+                let inputs = decode_input_batch(&packed_schedule[off..off + batch_len])?;
+                off += batch_len;
+                prev_rel = Some(rel_frame);
+                schedule.push((rel_frame, inputs));
+            }
+        }
+
+        if total_frames == 0 {
+            return Ok(Vec::new());
+        }
+
+        let dt_ms = 1000.0 / self.effective_fps;
+        let mut sched_idx = 0usize;
+        let mut final_packet = Vec::new();
+        let has_headless_prefix = !render_last || total_frames > 1;
+        if has_headless_prefix {
+            self.render_handle.set_suppress_frame_submit(true);
+        }
+
+        for rel in 0..total_frames {
+            let inputs: &[ReplayInputEvent] =
+                if sched_idx < schedule.len() && schedule[sched_idx].0 == rel {
+                    let slice = schedule[sched_idx].1.as_slice();
+                    sched_idx += 1;
+                    slice
+                } else {
+                    &[]
+                };
+            let render = render_last && (rel + 1 == total_frames);
+            if render && has_headless_prefix {
+                self.render_handle.set_suppress_frame_submit(false);
+            }
+
+            if self.record_events {
+                for input in inputs {
+                    self.event_log.push(StampedEvent {
+                        frame: self.frame_index,
+                        player_id: 0,
+                        event: input.clone(),
+                    });
+                }
+            }
+
+            {
+                let mut lock = self.player.lock().unwrap();
+                lock.begin_deterministic_frame();
+                for input in inputs {
+                    if let Some(player_ev) = input.to_player_event() {
+                        lock.handle_event(player_ev);
+                    }
+                }
+                lock.step_frame(dt_ms, render);
+                self.last_frame_hit_op_limit = lock.deterministic_execution_timed_out();
+            }
+
+            {
+                let _det_guard = self
+                    .virtual_clock
+                    .as_ref()
+                    .map(DeterministicScopeGuard::enter);
+                self.navigator_handle.poll_tasks();
+            }
+
+            let (pcm, audio_digest) = self.audio_handle.mix_frame(dt_ms, render);
+            self.frame_index = self.frame_index.saturating_add(1);
+            self.prepared_snapshot_frame = None;
+
+            if render {
+                final_packet = self.render_handle.encode_frame_packet(
+                    self.frame_index,
+                    pcm,
+                    audio_digest,
+                );
+            }
+        }
+
+        if !render_last {
+            self.render_handle.set_suppress_frame_submit(false);
+        }
+
+        self.refresh_logical_state_hash();
+        Ok(final_packet)
+    }
+
     /// Advances the VM by exactly 1 deterministic logical frame.
     /// When `render` is `true`, returns an encoded `RFD2` binary frame packet for the host
     /// canvas/WebAudio bridge; when `false`, skips draw & packet encoding for fast-forward/rollback.
@@ -381,6 +524,16 @@ impl DeterministicVm {
             lock.collect_all_gc();
         }
         self.prepared_snapshot_frame = Some(self.frame_index);
+        self.refresh_logical_state_hash();
+    }
+
+    /// Flushes pending SharedObjects without running a full `gc_arena` compaction cycle.
+    /// Used by instant in-session quick saves (`skipGc: true`) to avoid 15-30 ms GC pauses.
+    pub fn flush_shared_objects(&mut self) {
+        {
+            let mut lock = self.player.lock().unwrap();
+            lock.flush_shared_objects();
+        }
         self.refresh_logical_state_hash();
     }
 

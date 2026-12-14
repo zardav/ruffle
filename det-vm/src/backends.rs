@@ -623,67 +623,110 @@ pub enum ProxyCommand {
     },
 }
 
-fn encode_commands_binary(commands: &[ProxyCommand], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(commands.len() as u32).to_le_bytes());
-    for cmd in commands {
+/// Encodes a `CommandList` directly into the `RFD2` binary command stream without
+/// allocating intermediate `Vec<ProxyCommand>` buffers on every live rendered frame.
+fn encode_command_list_binary(list: &CommandList, out: &mut Vec<u8>) {
+    let count_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let mut emitted = 0u32;
+    for cmd in &list.commands {
         match cmd {
-            ProxyCommand::RenderShape {
-                shape_id,
-                matrix,
-                color_transform,
-            } => {
-                out.push(0);
-                out.extend_from_slice(&shape_id.to_le_bytes());
-                matrix.write_binary(out);
-                color_transform.write_binary(out);
-            }
-            ProxyCommand::RenderBitmap {
-                bitmap_id,
-                matrix,
-                color_transform,
-                smoothing,
-                region,
-            } => {
-                out.push(1);
-                out.extend_from_slice(&bitmap_id.to_le_bytes());
-                matrix.write_binary(out);
-                color_transform.write_binary(out);
-                out.push(u8::from(*smoothing));
-                for &r in region {
-                    out.extend_from_slice(&r.to_le_bytes());
+            Command::RenderShape { shape, transform } => {
+                if let Some(shape_id) = extract_shape_id(shape) {
+                    emitted += 1;
+                    out.push(0);
+                    out.extend_from_slice(&shape_id.to_le_bytes());
+                    ProxyMatrix::from(transform.matrix).write_binary(out);
+                    ProxyColorTransform::from(transform.color_transform).write_binary(out);
                 }
             }
-            ProxyCommand::DrawRect { color, matrix } => {
+            Command::RenderBitmap {
+                bitmap,
+                transform,
+                smoothing,
+                pixel_snapping: _,
+                region,
+            } => {
+                if let Some(bitmap_id) = extract_bitmap_id(bitmap) {
+                    emitted += 1;
+                    out.push(1);
+                    out.extend_from_slice(&bitmap_id.to_le_bytes());
+                    ProxyMatrix::from(transform.matrix).write_binary(out);
+                    ProxyColorTransform::from(transform.color_transform).write_binary(out);
+                    out.push(u8::from(*smoothing));
+                    out.extend_from_slice(&region.x_min.to_le_bytes());
+                    out.extend_from_slice(&region.y_min.to_le_bytes());
+                    out.extend_from_slice(&region.x_max.to_le_bytes());
+                    out.extend_from_slice(&region.y_max.to_le_bytes());
+                }
+            }
+            Command::RenderStage3D { bitmap, transform } => {
+                if let Some(bitmap_id) = extract_bitmap_id(bitmap) {
+                    emitted += 1;
+                    out.push(1);
+                    out.extend_from_slice(&bitmap_id.to_le_bytes());
+                    ProxyMatrix::from(transform.matrix).write_binary(out);
+                    ProxyColorTransform::from(transform.color_transform).write_binary(out);
+                    out.push(0u8);
+                    out.extend_from_slice(&[0u8; 16]);
+                }
+            }
+            Command::DrawRect { color, matrix } => {
+                emitted += 1;
                 out.push(2);
-                color.write_binary(out);
-                matrix.write_binary(out);
+                ProxyColor::from(*color).write_binary(out);
+                ProxyMatrix::from(*matrix).write_binary(out);
             }
-            ProxyCommand::DrawLine { color, matrix } => {
+            Command::DrawLine { color, matrix } => {
+                emitted += 1;
                 out.push(3);
-                color.write_binary(out);
-                matrix.write_binary(out);
+                ProxyColor::from(*color).write_binary(out);
+                ProxyMatrix::from(*matrix).write_binary(out);
             }
-            ProxyCommand::DrawLineRect { color, matrix } => {
+            Command::DrawLineRect { color, matrix } => {
+                emitted += 1;
                 out.push(4);
-                color.write_binary(out);
-                matrix.write_binary(out);
+                ProxyColor::from(*color).write_binary(out);
+                ProxyMatrix::from(*matrix).write_binary(out);
             }
-            ProxyCommand::PushMask => out.push(5),
-            ProxyCommand::ActivateMask => out.push(6),
-            ProxyCommand::DeactivateMask => out.push(7),
-            ProxyCommand::PopMask => out.push(8),
-            ProxyCommand::Blend { mode, commands } => {
+            Command::PushMask => {
+                emitted += 1;
+                out.push(5);
+            }
+            Command::ActivateMask => {
+                emitted += 1;
+                out.push(6);
+            }
+            Command::DeactivateMask => {
+                emitted += 1;
+                out.push(7);
+            }
+            Command::PopMask => {
+                emitted += 1;
+                out.push(8);
+            }
+            Command::Blend(inner, mode) => {
+                emitted += 1;
+                let mode_u8 = match mode {
+                    RenderBlendMode::Builtin(b) => *b as u8,
+                    RenderBlendMode::Shader(_) => BlendMode::Normal as u8,
+                };
                 out.push(9);
-                out.push(*mode);
-                encode_commands_binary(commands, out);
+                out.push(mode_u8);
+                encode_command_list_binary(inner, out);
             }
-            ProxyCommand::RenderAlphaMask { maskee, mask } => {
+            Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            } => {
+                emitted += 1;
                 out.push(10);
-                encode_commands_binary(maskee, out);
-                encode_commands_binary(mask, out);
+                encode_command_list_binary(maskee_commands, out);
+                encode_command_list_binary(mask_commands, out);
             }
         }
     }
+    out[count_pos..count_pos + 4].copy_from_slice(&emitted.to_le_bytes());
 }
 
 pub struct ProxyRenderState {
@@ -911,8 +954,13 @@ impl ProxyRenderHandle {
 
         // PCM interleaved stereo f32 samples
         out.extend_from_slice(&(pcm_interleaved.len() as u32).to_le_bytes());
-        for &sample in pcm_interleaved {
-            out.extend_from_slice(&sample.to_le_bytes());
+        let pcm_start = out.len();
+        out.resize(pcm_start + pcm_interleaved.len() * 4, 0);
+        for (&sample, dst) in pcm_interleaved
+            .iter()
+            .zip(out[pcm_start..].chunks_exact_mut(4))
+        {
+            dst.copy_from_slice(&sample.to_le_bytes());
         }
 
         out
@@ -2530,9 +2578,9 @@ impl RenderBackend for ProxyRenderBackend {
             return;
         }
 
-        let converted = convert_command_list(&commands);
         let clear_proxy: ProxyColor = clear.into();
         if capturing_rgba {
+            let converted = convert_command_list(&commands);
             let mut st = self.state.lock().unwrap();
             st.captured_rgba_clear = Some(clear_proxy);
             st.captured_rgba_commands = converted;
@@ -2541,12 +2589,12 @@ impl RenderBackend for ProxyRenderBackend {
         let mut st = self.state.lock().unwrap();
         st.last_clear = clear_proxy;
         st.last_commands_bin.clear();
-        let min_cap = 4 + converted.len() * 48 + 4;
+        let min_cap = 4 + commands.commands.len() * 48 + 4;
         if st.last_commands_bin.capacity() < min_cap {
             st.last_commands_bin.reserve(min_cap);
         }
         clear_proxy.write_binary(&mut st.last_commands_bin);
-        encode_commands_binary(&converted, &mut st.last_commands_bin);
+        encode_command_list_binary(&commands, &mut st.last_commands_bin);
         let digest = xxhash64(&st.last_commands_bin, 0x5246_5244);
         st.last_render_digest = digest;
     }
@@ -2767,17 +2815,18 @@ impl SyncAudioHandle {
             self.proxy.mix(&mut self.scratch);
         }
 
-        // Hash PCM output deterministically (quantized to i16 to avoid subnormal float noise)
-        // Reuses `self.qbuf` to avoid per-frame allocator churn during headless fast-forward.
-        self.qbuf.clear();
+        // Hash PCM output deterministically (quantized to i16 to avoid subnormal float noise).
+        // Reuses `self.qbuf` to avoid per-frame allocator churn during headless fast-forward,
+        // and fast-paths silent frames without running 2,940 float clamp/round conversions.
         let needed = self.scratch.len() * 2;
-        if self.qbuf.capacity() < needed {
-            self.qbuf.reserve(needed - self.qbuf.len());
-        }
-        for &s in &self.scratch {
-            let clamped = s.clamp(-1.0, 1.0);
-            let q = (clamped * 32767.0).round() as i16;
-            self.qbuf.extend_from_slice(&q.to_le_bytes());
+        self.qbuf.clear();
+        self.qbuf.resize(needed, 0);
+        if !self.scratch.iter().all(|&s| s == 0.0) {
+            for (&s, dst) in self.scratch.iter().zip(self.qbuf.chunks_exact_mut(2)) {
+                let clamped = s.clamp(-1.0, 1.0);
+                let q = (clamped * 32767.0).round() as i16;
+                dst.copy_from_slice(&q.to_le_bytes());
+            }
         }
         self.last_audio_digest = xxhash64(&self.qbuf, self.last_audio_digest ^ 0x5246_4155);
 

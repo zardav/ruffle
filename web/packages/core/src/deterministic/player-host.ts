@@ -14,6 +14,7 @@ import { swfFileName } from "../swf-utils.js";
 import { DeterministicController } from "./controller.js";
 import type {
     DeterminismConfig,
+    ExportReplayOptions,
     DeterministicEventListener,
     DeterministicEventName,
     DeterministicMemoryStats,
@@ -402,8 +403,8 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
         return this.#requireController().getFrameIndex();
     }
 
-    async exportReplay(): Promise<Uint8Array> {
-        return this.#requireController().exportReplay();
+    async exportReplay(options?: ExportReplayOptions): Promise<Uint8Array> {
+        return this.#requireController().exportReplay(options);
     }
 
     async loadReplay(blob: Uint8Array): Promise<ReplayHeader> {
@@ -622,8 +623,8 @@ export abstract class DeterministicElementBase
         return this._detHost.getFrameIndex();
     }
 
-    exportReplay(): Promise<Uint8Array> {
-        return this._detHost.exportReplay();
+    exportReplay(options?: ExportReplayOptions): Promise<Uint8Array> {
+        return this._detHost.exportReplay(options);
     }
 
     loadReplay(blob: Uint8Array): Promise<ReplayHeader> {
@@ -828,8 +829,8 @@ export class DeterministicApiForwarder implements DeterministicPlayerAPI {
         return this.#apiTarget.getFrameIndex();
     }
 
-    exportReplay(): Promise<Uint8Array> {
-        return this.#apiTarget.exportReplay();
+    exportReplay(options?: ExportReplayOptions): Promise<Uint8Array> {
+        return this.#apiTarget.exportReplay(options);
     }
 
     loadReplay(blob: Uint8Array): Promise<ReplayHeader> {

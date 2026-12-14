@@ -305,6 +305,18 @@ impl WasmDeterministicVm {
             .map_err(|e| JsValue::from_str(&e))
     }
 
+    /// High-throughput headless batch step advancing `total_frames` frames in one WASM call.
+    pub fn step_frames_batch(
+        &mut self,
+        total_frames: u32,
+        packed_schedule: &[u8],
+        render_last: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .step_frames_batch(total_frames, packed_schedule, render_last)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     /// Backwards-compatible JSON frame step. Returns binary `RFD2` frame packet when `render` is true.
     pub fn step_frame(&mut self, inputs_json: &str, render: bool) -> Result<Vec<u8>, JsValue> {
         let inputs: Vec<ReplayInputEvent> = if inputs_json.is_empty() || inputs_json == "[]" {
@@ -319,6 +331,11 @@ impl WasmDeterministicVm {
     /// Flushes SharedObjects and runs full GC compaction before capturing WASM RAM pages.
     pub fn prepare_for_snapshot(&mut self) {
         self.inner.prepare_for_snapshot();
+    }
+
+    /// Flushes SharedObjects without running full GC compaction (instant quick-save path).
+    pub fn flush_shared_objects(&mut self) {
+        self.inner.flush_shared_objects();
     }
 
     /// Re-syncs proxy render/audio state immediately after restoring WASM RAM pages.

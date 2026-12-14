@@ -2561,6 +2561,334 @@ try {
         );
     }
 
+    // =========================================================================
+    // 7. REAL-BROWSER ALL-FEATURES PERFORMANCE GATE (Chromium)
+    //    Enforces immediate feel for Quick Save (including zero rAF frame-drop
+    //    spike while playing), Fast Load, Headless Batch Replay (240f), Instant
+    //    Replay Export/Load/Checkpoint-Seek/Forward-Scrub, Rewind, Rollback, and
+    //    State Hashing in a real browser environment.
+    // =========================================================================
+    console.log(
+        "\n--- Real-Browser All-Features Performance Gate (Chromium) ---",
+    );
+    const featurePerfSwfs = [
+        {
+            name: "acid-blend",
+            url: `${baseUrl}/swfs/from_shumway/acid/acid-blend/test.swf`,
+        },
+        {
+            name: "audio-stream",
+            url: `${baseUrl}/swfs/audio/stream_incomplete_loop/test.swf`,
+        },
+    ];
+    for (const swf of featurePerfSwfs) {
+        const res = await withBrowserPage("chromium", async (page) => {
+            await page.goto(`${baseUrl}/harness.html`, {
+                waitUntil: "networkidle",
+            });
+            return await page.evaluate(
+                async ({ swfUrl }) => {
+                    const median = (arr) => {
+                        const s = [...arr].sort((a, b) => a - b);
+                        return s[Math.floor(s.length / 2)] ?? 0;
+                    };
+                    const ruffle = window.RufflePlayer.newest();
+                    const mount = document.getElementById("mount");
+
+                    // 1. Live Quick Save smoothness + immediate latency test
+                    const p = ruffle.createPlayer();
+                    p.style.width = "550px";
+                    p.style.height = "400px";
+                    mount.innerHTML = "";
+                    mount.appendChild(p);
+                    p.configureDeterminism({
+                        seed: 0x1122334455667788n,
+                        startEpochMs: 1_715_000_000_000,
+                        fixedFps: 60,
+                        checkpointIntervalFrames: 60,
+                    });
+                    await p.load({
+                        url: swfUrl,
+                        autoplay: "on",
+                        unmuteOverlay: "hidden",
+                        splashScreen: false,
+                    });
+                    p.enableRollbackBuffer(90, 1);
+
+                    // Advance 180 frames (creates checkpoints at 60, 120, 180)
+                    const logHashes = {};
+                    for (let f = 0; f < 180; f++) {
+                        p.stepFrame([], { render: f === 179, playAudio: false });
+                        const cur = p.getFrameIndex();
+                        if (cur === 45 || cur === 135 || cur === 175 || cur === 180) {
+                            logHashes[cur] = p.getLogicalStateHash();
+                        }
+                    }
+
+                    // Warm up 1 quick save + load
+                    const warmSave = await p.saveStateDelta({
+                        compression: "none",
+                        skipGc: true,
+                        preserveLiveState: true,
+                    });
+                    await p.loadStateDelta(warmSave);
+
+                    // Measure Quick Save latency & observation purity
+                    const preSaveHash = p.getStateHash();
+                    const preSaveLogical = p.getLogicalStateHash();
+                    const quickSaveTimes = [];
+                    let quickBlob = null;
+                    let savePure = true;
+                    for (let i = 0; i < 3; i++) {
+                        const t0 = performance.now();
+                        quickBlob = await p.saveStateDelta({
+                            compression: "none",
+                            skipGc: true,
+                            preserveLiveState: true,
+                        });
+                        quickSaveTimes.push(performance.now() - t0);
+                        if (p.getStateHash() !== preSaveHash) {
+                            savePure = false;
+                        }
+                    }
+
+                    // Measure Fast Load latency & exactness
+                    const fastLoadTimes = [];
+                    let loadFastDelta = true;
+                    let loadExact = true;
+                    for (let i = 0; i < 3; i++) {
+                        p.stepFrame([], { render: false, playAudio: false });
+                        const t0 = performance.now();
+                        const lr = await p.loadStateDelta(quickBlob);
+                        fastLoadTimes.push(performance.now() - t0);
+                        if (lr.mode !== "fast-delta") loadFastDelta = false;
+                        if (
+                            p.getLogicalStateHash() !== preSaveLogical ||
+                            p.getStateHash() !== preSaveHash
+                        ) {
+                            loadExact = false;
+                        }
+                    }
+
+                    // Measure live rAF frame-delta while triggering Quick Save mid-play
+                    p.play();
+                    const rafDeltasDuringSave = [];
+                    const liveSaveMs = [];
+                    await new Promise((resolve) => {
+                        let last = performance.now();
+                        let count = 0;
+                        let savesTriggered = 0;
+                        const onRaf = (now) => {
+                            const dt = now - last;
+                            last = now;
+                            if (count > 5) rafDeltasDuringSave.push(dt);
+                            count++;
+                            if (
+                                (count === 18 || count === 32) &&
+                                savesTriggered < 2
+                            ) {
+                                savesTriggered++;
+                                const ts = performance.now();
+                                p.saveStateDelta({
+                                    compression: "none",
+                                    skipGc: true,
+                                    preserveLiveState: true,
+                                }).then(() => {
+                                    liveSaveMs.push(performance.now() - ts);
+                                });
+                            }
+                            if (count >= 50) {
+                                resolve();
+                                return;
+                            }
+                            requestAnimationFrame(onRaf);
+                        };
+                        requestAnimationFrame(onRaf);
+                    });
+                    p.pause();
+                    await p.loadStateDelta(quickBlob);
+
+                    // Measure Replay Export (fast), Load (T0 reuse), Checkpoint Seek, Forward Scrub, Backward Seek
+                    const tExp = performance.now();
+                    const fastReplay = await p.exportReplay({
+                        compression: "none",
+                    });
+                    const exportReplayMs = performance.now() - tExp;
+
+                    const tLoadRep = performance.now();
+                    await p.loadReplay(fastReplay);
+                    const loadReplayMs = performance.now() - tLoadRep;
+
+                    const tSeekCp = performance.now();
+                    await p.seekReplay(135);
+                    const seekCpMs = performance.now() - tSeekCp;
+                    const seekCpUsed =
+                        p.getReplayState().lastSeekUsedCheckpoint;
+                    const seekCpExact =
+                        p.getLogicalStateHash() === logHashes[135];
+
+                    const tSeekFwd = performance.now();
+                    await p.seekReplay(175);
+                    const seekFwdMs = performance.now() - tSeekFwd;
+                    const seekFwdExact =
+                        p.getLogicalStateHash() === logHashes[175];
+
+                    const tSeekBack = performance.now();
+                    await p.seekReplay(45);
+                    const seekBackMs = performance.now() - tSeekBack;
+                    const seekBackExact =
+                        p.getLogicalStateHash() === logHashes[45];
+
+                    // Rewind & Rollback+Resimulate
+                    p.takeOverReplay();
+                    for (let f = 45; f < 95; f++) {
+                        p.stepFrame([], { render: false, playAudio: false });
+                    }
+                    const tRew = performance.now();
+                    await p.rewindFrames(15);
+                    const rewindMs = performance.now() - tRew;
+                    for (let f = 80; f < 95; f++) {
+                        p.stepFrame([], { render: false, playAudio: false });
+                    }
+                    const tRb = performance.now();
+                    await p.rollbackAndResimulate(80, {
+                        80: [{ kind: "mouse_move", x: 120, y: 90 }],
+                    });
+                    const rollbackMs = performance.now() - tRb;
+                    p.remove();
+
+                    // Headless 240-frame batch stepping & hashing on fresh player
+                    const pHeadless = ruffle.createPlayer();
+                    pHeadless.style.width = "550px";
+                    pHeadless.style.height = "400px";
+                    mount.innerHTML = "";
+                    mount.appendChild(pHeadless);
+                    pHeadless.configureDeterminism({
+                        seed: 0x1122334455667788n,
+                        startEpochMs: 1_715_000_000_000,
+                        fixedFps: 60,
+                    });
+                    await pHeadless.load({
+                        url: swfUrl,
+                        autoplay: "on",
+                        unmuteOverlay: "hidden",
+                        splashScreen: false,
+                    });
+                    const tHeadless = performance.now();
+                    pHeadless.stepFrames(240, { renderLastOnly: true });
+                    const headless240Ms = performance.now() - tHeadless;
+
+                    const hashTimes = [];
+                    for (let i = 0; i < 5; i++) {
+                        const th = performance.now();
+                        pHeadless.getStateHash();
+                        hashTimes.push(performance.now() - th);
+                    }
+                    const tLogH = performance.now();
+                    for (let i = 0; i < 20; i++) {
+                        pHeadless.getLogicalStateHash();
+                    }
+                    const logicalHashAvgMs = (performance.now() - tLogH) / 20;
+                    pHeadless.remove();
+
+                    return {
+                        quickSaveMedMs: median(quickSaveTimes),
+                        savePure,
+                        fastLoadMedMs: median(fastLoadTimes),
+                        loadFastDelta,
+                        loadExact,
+                        maxRafDuringLiveSaveMs: Math.max(
+                            0,
+                            ...rafDeltasDuringSave,
+                        ),
+                        liveSaveMs,
+                        exportReplayMs,
+                        loadReplayMs,
+                        seekCpMs,
+                        seekCpUsed,
+                        seekCpExact,
+                        seekFwdMs,
+                        seekFwdExact,
+                        seekBackMs,
+                        seekBackExact,
+                        rewindMs,
+                        rollbackMs,
+                        headless240Ms,
+                        stateHashMedMs: median(hashTimes),
+                        logicalHashAvgMs,
+                    };
+                },
+                { swfUrl: swf.url },
+            );
+        });
+
+        console.log(
+            `  [${swf.name}] quickSave=${res.quickSaveMedMs.toFixed(1)}ms (liveMaxRaf=${res.maxRafDuringLiveSaveMs.toFixed(1)}ms), fastLoad=${res.fastLoadMedMs.toFixed(1)}ms, headless240f=${res.headless240Ms.toFixed(1)}ms, exportRep=${res.exportReplayMs.toFixed(1)}ms, loadRep=${res.loadReplayMs.toFixed(1)}ms, seekCp=${res.seekCpMs.toFixed(1)}ms, seekFwd=${res.seekFwdMs.toFixed(1)}ms, seekBack=${res.seekBackMs.toFixed(1)}ms, rewind=${res.rewindMs.toFixed(1)}ms, rollback15f=${res.rollbackMs.toFixed(1)}ms, hash=${res.stateHashMedMs.toFixed(1)}ms`,
+        );
+
+        assert.strictEqual(res.savePure, true, `${swf.name}: Quick save perturbed getStateHash()`);
+        assert.strictEqual(res.loadFastDelta, true, `${swf.name}: Fast load fell back from fast-delta`);
+        assert.strictEqual(res.loadExact, true, `${swf.name}: Fast load diverged from saved state`);
+        assert.strictEqual(res.seekCpUsed, true, `${swf.name}: seekReplay(135) did not use checkpoint`);
+        assert.strictEqual(res.seekCpExact, true, `${swf.name}: seekReplay(135) hash mismatch`);
+        assert.strictEqual(res.seekFwdExact, true, `${swf.name}: forward seekReplay(175) hash mismatch`);
+        assert.strictEqual(res.seekBackExact, true, `${swf.name}: backward seekReplay(45) hash mismatch`);
+
+        // Strict real-browser all-feature latency budgets (fail CI immediately on regression!)
+        assert.ok(
+            res.quickSaveMedMs < 55,
+            `${swf.name}: Quick save took ${res.quickSaveMedMs.toFixed(1)}ms (budget < 55ms)`,
+        );
+        assert.ok(
+            res.fastLoadMedMs < 55,
+            `${swf.name}: Fast load took ${res.fastLoadMedMs.toFixed(1)}ms (budget < 55ms)`,
+        );
+        assert.ok(
+            res.maxRafDuringLiveSaveMs < 130,
+            `${swf.name}: Live Quick Save caused rAF hitch of ${res.maxRafDuringLiveSaveMs.toFixed(1)}ms (budget < 130ms)`,
+        );
+        assert.ok(
+            res.headless240Ms < 450,
+            `${swf.name}: 240-frame headless replay took ${res.headless240Ms.toFixed(1)}ms (budget < 450ms)`,
+        );
+        assert.ok(
+            res.exportReplayMs < 75,
+            `${swf.name}: exportReplay({ compression: "none" }) took ${res.exportReplayMs.toFixed(1)}ms (budget < 75ms)`,
+        );
+        assert.ok(
+            res.loadReplayMs < 70,
+            `${swf.name}: loadReplay (T0 reuse) took ${res.loadReplayMs.toFixed(1)}ms (budget < 70ms)`,
+        );
+        assert.ok(
+            res.seekCpMs < 95,
+            `${swf.name}: checkpoint seekReplay took ${res.seekCpMs.toFixed(1)}ms (budget < 95ms)`,
+        );
+        assert.ok(
+            res.seekFwdMs < 85,
+            `${swf.name}: forward seekReplay took ${res.seekFwdMs.toFixed(1)}ms (budget < 85ms)`,
+        );
+        assert.ok(
+            res.seekBackMs < 110,
+            `${swf.name}: backward seekReplay took ${res.seekBackMs.toFixed(1)}ms (budget < 110ms)`,
+        );
+        assert.ok(
+            res.rewindMs < 60,
+            `${swf.name}: rewindFrames(15) took ${res.rewindMs.toFixed(1)}ms (budget < 60ms)`,
+        );
+        assert.ok(
+            res.rollbackMs < 95,
+            `${swf.name}: rollbackAndResimulate(15f) took ${res.rollbackMs.toFixed(1)}ms (budget < 95ms)`,
+        );
+        assert.ok(
+            res.stateHashMedMs < 25,
+            `${swf.name}: getStateHash() median took ${res.stateHashMedMs.toFixed(1)}ms (budget < 25ms)`,
+        );
+        assert.ok(
+            res.logicalHashAvgMs < 2,
+            `${swf.name}: getLogicalStateHash() avg took ${res.logicalHashAvgMs.toFixed(3)}ms (budget < 2ms)`,
+        );
+    }
+
     console.log(
         `\nALL MULTI-BROWSER & CROSS-SESSION PLAYWRIGHT E2E TESTS PASSED (${BROWSERS.join(", ")})!`,
     );

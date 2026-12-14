@@ -3,14 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 import {
     DeterministicController,
     computeWasmBuildIdFromBytes,
+    crc32,
     decodeFramePacket,
+    encodeInputBatch,
     encodePageDeltaRaw,
     findDirtyPageIndices,
+    gzipDecompress,
+    gzipStore,
     hashBaselineT0,
     hashDirtyPages,
+    inspectReplay,
+    inspectSaveState,
     xxHash64,
 } from "../src/deterministic/index.js";
 import type {
@@ -539,6 +546,531 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 assert.strictEqual(skipDec.commands.length, 0);
             } finally {
                 vm.free();
+            }
+        } finally {
+            ctrl.destroy();
+            truth.destroy();
+        }
+    });
+    it("WASM CRC32 + RFC 1952 gzipStore + fast stored-gzip gzipDecompress match node:zlib bit-for-bit and meet throughput budgets", async function () {
+        const crc32Ref = (bytes: Uint8Array): number => {
+            let c = 0xffff_ffff;
+            for (let i = 0; i < bytes.length; i++) {
+                c ^= bytes[i]!;
+                for (let b = 0; b < 8; b++) {
+                    c = (c & 1) !== 0 ? (c >>> 1) ^ 0xedb8_8320 : c >>> 1;
+                }
+            }
+            return (c ^ 0xffff_ffff) >>> 0;
+        };
+        const edgeLengths = [
+            0, 1, 2, 3, 4, 7, 15, 31, 64, 4096, 65534, 65535, 65536, 131070,
+            131071, 131072, 200000,
+        ];
+        for (const len of edgeLengths) {
+            const data = new Uint8Array(len);
+            let s = (0x9e3779b9 ^ len) >>> 0;
+            for (let i = 0; i < len; i++) {
+                s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+                data[i] = (s >>> 24) & 0xff;
+            }
+            // Bit-exact IEEE CRC-32 vs independent canonical reference
+            assert.strictEqual(
+                crc32(data),
+                crc32Ref(data),
+                `crc32 mismatch at length ${len}`,
+            );
+            // Bit-exact RFC 1952 stored-gzip interoperability with node:zlib.gunzipSync
+            const stored = gzipStore(data);
+            const nodeUnzipped = new Uint8Array(zlib.gunzipSync(stored));
+            assert.deepStrictEqual(
+                nodeUnzipped,
+                data,
+                `node:zlib.gunzipSync(gzipStore) mismatch at length ${len}`,
+            );
+            // Bit-exact fast stored-gzip decoder round-trip
+            const fastUnzipped = await gzipDecompress(stored);
+            assert.deepStrictEqual(
+                fastUnzipped,
+                data,
+                `gzipDecompress(gzipStore) mismatch at length ${len}`,
+            );
+            // Fallback compressed DEFLATE stream (from node:zlib.gzipSync) still decodes bit-for-bit
+            const compressed = new Uint8Array(zlib.gzipSync(data));
+            const fallbackUnzipped = await gzipDecompress(compressed);
+            assert.deepStrictEqual(
+                fallbackUnzipped,
+                data,
+                `gzipDecompress(zlib.gzipSync) mismatch at length ${len}`,
+            );
+        }
+
+        // Strict throughput budgets on 10 MiB buffer (catches any regression to pure-JS CRC32 or CompressionStream)
+        const tenMib = new Uint8Array(10 * 1024 * 1024);
+        for (let i = 0; i < tenMib.length; i += 4) {
+            tenMib[i] = (i * 13) & 0xff;
+            tenMib[i + 1] = ((i >>> 8) * 37) & 0xff;
+            tenMib[i + 2] = ((i >>> 16) * 71) & 0xff;
+            tenMib[i + 3] = 0xa5;
+        }
+        // Warm up once
+        crc32(tenMib.subarray(0, 65536));
+        const tCrc = performance.now();
+        const c = crc32(tenMib);
+        const crcMs = performance.now() - tCrc;
+        assert.strictEqual(
+            c,
+            typeof zlib.crc32 === "function" ? zlib.crc32(tenMib) : crc32Ref(tenMib),
+        );
+
+        const tStore = performance.now();
+        const stored10 = gzipStore(tenMib);
+        const storeMs = performance.now() - tStore;
+
+        const tDecomp = performance.now();
+        const back10 = await gzipDecompress(stored10);
+        const decompMs = performance.now() - tDecomp;
+        assert.strictEqual(back10.byteLength, tenMib.byteLength);
+        assert.strictEqual(xxHash64(back10, 0n), xxHash64(tenMib, 0n));
+
+        assert.ok(
+            crcMs < 45,
+            `crc32(10MiB) too slow: ${crcMs.toFixed(2)}ms (budget < 45ms)`,
+        );
+        assert.ok(
+            storeMs < 75,
+            `gzipStore(10MiB) too slow: ${storeMs.toFixed(2)}ms (budget < 75ms)`,
+        );
+        assert.ok(
+            decompMs < 75,
+            `gzipDecompress(stored 10MiB) too slow: ${decompMs.toFixed(2)}ms (budget < 75ms)`,
+        );
+    });
+
+    it("strict all-features performance & bit-exact parity gate (quick save, fast load, batch headless replay, replay seek, rewind, rollback, hashing)", async function () {
+        if (!fs.existsSync(detVmWasmPath)) {
+            this.skip();
+            return;
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests",
+            "tests",
+            "swfs",
+            "avm1",
+            "mouse_events",
+            "test.swf",
+        );
+        if (!fs.existsSync(swfPath)) {
+            this.skip();
+            return;
+        }
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const wasmLoader = makeWasmLoader();
+        const median = (vals: number[]): number => {
+            const s = [...vals].sort((a, b) => a - b);
+            return s[Math.floor(s.length / 2)] ?? 0;
+        };
+
+        const cfg: DeterminismConfig = {
+            seed: 0x0a1b_2c3d_4e5f_6789n,
+            startEpochMs: 1_715_000_000_000,
+            fixedFps: 60,
+            timezoneOffsetSecs: 0,
+            checkpointIntervalFrames: 60,
+            wasmLoader,
+        };
+
+        const scheduledInputs = new Map<number, ReplayInputEvent[]>([
+            [0, [{ kind: "mouse_move", x: 40, y: 40 }]],
+            [15, [{ kind: "mouse_down", x: 40, y: 40, button: 0 }]],
+            [18, [{ kind: "mouse_up", x: 40, y: 40, button: 0 }]],
+            [65, [{ kind: "mouse_move", x: 160, y: 110 }]],
+            [90, [{ kind: "mouse_down", x: 160, y: 110, button: 0 }]],
+            [95, [{ kind: "mouse_up", x: 160, y: 110, button: 0 }]],
+            [140, [{ kind: "mouse_move", x: 220, y: 150 }]],
+            [150, [{ kind: "mouse_down", x: 220, y: 150, button: 0 }]],
+            [155, [{ kind: "mouse_up", x: 220, y: 150, button: 0 }]],
+        ]);
+
+        // 1. Direct `step_frames_batch` vs single-frame `step_frame_bin` bit-exactness & validation
+        const rawBinding = await wasmLoader();
+        const makeRawVm = () =>
+            new rawBinding.WasmDeterministicVm(
+                swfBytes,
+                "https://ruffle.rs/batch-parity.swf",
+                0x4e5f6789,
+                0x0a1b2c3d,
+                1_715_000_000_000,
+                60,
+                rawBinding.wasmBuildId ?? rawBinding.default_wasm_build_id(),
+                "perf-test",
+                "[]",
+            );
+        const vmBatch = makeRawVm();
+        const vmSingle = makeRawVm();
+        try {
+            assert.strictEqual(
+                typeof vmBatch.step_frames_batch,
+                "function",
+                "WasmDeterministicVm must export step_frames_batch",
+            );
+            assert.strictEqual(
+                typeof vmBatch.flush_shared_objects,
+                "function",
+                "WasmDeterministicVm must export flush_shared_objects",
+            );
+
+            // Pack schedule for 120 frames with 6 non-empty frames
+            const entries: Array<{ rel: number; bytes: Uint8Array }> = [];
+            let totalBytes = 4;
+            for (const [f, evs] of scheduledInputs.entries()) {
+                if (f < 120) {
+                    const b = encodeInputBatch(evs);
+                    entries.push({ rel: f, bytes: b });
+                    totalBytes += 8 + b.byteLength;
+                }
+            }
+            const sched = new Uint8Array(totalBytes);
+            const dv = new DataView(sched.buffer);
+            dv.setUint32(0, entries.length, true);
+            let off = 4;
+            for (const e of entries) {
+                dv.setUint32(off, e.rel, true);
+                dv.setUint32(off + 4, e.bytes.byteLength, true);
+                sched.set(e.bytes, off + 8);
+                off += 8 + e.bytes.byteLength;
+            }
+
+            // Invalid schedule must throw without advancing frame_index
+            const badSched = new Uint8Array(12);
+            const badDv = new DataView(badSched.buffer);
+            badDv.setUint32(0, 1, true);
+            badDv.setUint32(4, 120, true); // rel_frame >= total_frames
+            badDv.setUint32(8, 0, true);
+            assert.throws(
+                () => vmBatch.step_frames_batch!(120, badSched, true),
+                /out of range/,
+            );
+            assert.strictEqual(vmBatch.frame_index(), 0);
+
+            const pktBatch = vmBatch.step_frames_batch!(120, sched, true);
+            let pktSingle: Uint8Array = new Uint8Array(0);
+            for (let f = 0; f < 120; f++) {
+                const evs = scheduledInputs.get(f);
+                const render = f === 119;
+                if (evs && evs.length > 0) {
+                    pktSingle = vmSingle.step_frame_bin!(
+                        encodeInputBatch(evs),
+                        render,
+                    );
+                } else {
+                    pktSingle = vmSingle.step_frame_empty!(render);
+                }
+            }
+            assert.strictEqual(vmBatch.frame_index(), 120);
+            assert.strictEqual(
+                vmBatch.logical_state_hash_u64!(),
+                vmSingle.logical_state_hash_u64!(),
+                "step_frames_batch logical hash diverged from frame-by-frame stepping",
+            );
+            assert.deepStrictEqual(
+                pktBatch,
+                pktSingle,
+                "step_frames_batch final frame packet diverged from frame-by-frame stepping",
+            );
+        } finally {
+            vmBatch.free();
+            vmSingle.free();
+        }
+
+        // 2. Full controller all-feature latency & parity checks
+        const ctrl = new DeterministicController();
+        const truth = new DeterministicController();
+        try {
+            ctrl.configureDeterminism(cfg);
+            ctrl.enableRollbackBuffer(90, 1);
+            await ctrl.loadSwf(swfBytes);
+
+            // Advance 180 frames with scheduled inputs & checkpoints at 60, 120, 180
+            const frameLogHashes = new Map<number, string>();
+            for (let f = 0; f < 180; f++) {
+                ctrl.stepFrame(scheduledInputs.get(f) ?? [], {
+                    render: f === 179,
+                    playAudio: false,
+                });
+                const cur = ctrl.getFrameIndex();
+                if (cur === 45 || cur === 135 || cur === 175 || cur === 180) {
+                    frameLogHashes.set(cur, ctrl.getLogicalStateHash());
+                }
+            }
+            assert.strictEqual(ctrl.getFrameIndex(), 180);
+
+            // 2a. Instant Quick Save (compression: "none", skipGc: true, preserveLiveState: true)
+            // Warm up 1 save + load before measuring
+            const warmBlob = await ctrl.saveStateDelta({
+                compression: "none",
+                skipGc: true,
+                preserveLiveState: true,
+            });
+            await ctrl.loadStateDelta(warmBlob);
+
+            const preSaveRawHash = ctrl.getStateHash();
+            const preSaveLogicalHash = ctrl.getLogicalStateHash();
+            const quickSaveTimes: number[] = [];
+            let quickBlob!: Uint8Array;
+            for (let i = 0; i < 3; i++) {
+                const t0 = performance.now();
+                quickBlob = await ctrl.saveStateDelta({
+                    compression: "none",
+                    skipGc: true,
+                    preserveLiveState: true,
+                });
+                quickSaveTimes.push(performance.now() - t0);
+                assert.strictEqual(
+                    ctrl.getStateHash(),
+                    preSaveRawHash,
+                    "Quick save with preserveLiveState:true must remain 100% observation-pure",
+                );
+            }
+            const quickSaveMedMs = median(quickSaveTimes);
+            assert.ok(
+                quickSaveMedMs < 40,
+                `Quick save too slow: median ${quickSaveMedMs.toFixed(2)}ms (budget < 40ms)`,
+            );
+
+            // Verify Rust interoperability on stored-gzip RFSS envelope
+            const inspectedQuick = await inspectSaveState(quickBlob);
+            assert.strictEqual(inspectedQuick.header.frame_index, 180);
+            if (typeof rawBinding.decode_save_state_header === "function") {
+                const rustHeaderJson =
+                    rawBinding.decode_save_state_header(quickBlob);
+                const rustHeader = JSON.parse(rustHeaderJson) as {
+                    frame_index: number;
+                };
+                assert.strictEqual(rustHeader.frame_index, 180);
+            }
+            if (
+                typeof rawBinding.extract_save_state_page_delta === "function"
+            ) {
+                const rustDelta =
+                    rawBinding.extract_save_state_page_delta(quickBlob);
+                assert.ok(rustDelta.byteLength >= 8);
+            }
+
+            // 2b. Fast Load (stored-gzip RFSS)
+            const fastLoadTimes: number[] = [];
+            for (let i = 0; i < 3; i++) {
+                ctrl.stepFrame([], { render: false, playAudio: false });
+                const t0 = performance.now();
+                const res = await ctrl.loadStateDelta(quickBlob);
+                fastLoadTimes.push(performance.now() - t0);
+                assert.strictEqual(res.mode, "fast-delta");
+                assert.strictEqual(ctrl.getFrameIndex(), 180);
+                assert.strictEqual(
+                    ctrl.getLogicalStateHash(),
+                    preSaveLogicalHash,
+                );
+                assert.strictEqual(ctrl.getStateHash(), preSaveRawHash);
+            }
+            const fastLoadMedMs = median(fastLoadTimes);
+            assert.ok(
+                fastLoadMedMs < 40,
+                `Fast loadStateDelta too slow: median ${fastLoadMedMs.toFixed(2)}ms (budget < 40ms)`,
+            );
+
+            // 2c. Portable compressed save ("gzip") is smaller and round-trips cleanly
+            const gzipBlob = await ctrl.saveStateDelta({
+                compression: "gzip",
+                preserveLiveState: true,
+            });
+            assert.ok(
+                gzipBlob.byteLength < quickBlob.byteLength,
+                `Expected gzip save (${gzipBlob.byteLength}B) to be smaller than stored quick save (${quickBlob.byteLength}B)`,
+            );
+            const gzRes = await ctrl.loadStateDelta(gzipBlob);
+            assert.strictEqual(gzRes.mode, "fast-delta");
+            assert.strictEqual(ctrl.getLogicalStateHash(), preSaveLogicalHash);
+
+            // 2d. Fast Replay Export (compression: "none") + Instant LoadReplay (T0 reuse) + Seek
+            const tExp = performance.now();
+            const fastReplay = await ctrl.exportReplay({ compression: "none" });
+            const exportReplayMs = performance.now() - tExp;
+            const repInfo = await inspectReplay(fastReplay);
+            assert.strictEqual(repInfo.header.total_frames, 180);
+            assert.ok(
+                repInfo.header.checkpoint_count >= 2,
+                `Expected >= 2 checkpoints, got ${repInfo.header.checkpoint_count}`,
+            );
+            assert.ok(
+                exportReplayMs < 45,
+                `exportReplay({ compression: "none" }) too slow: ${exportReplayMs.toFixed(2)}ms (budget < 45ms)`,
+            );
+
+            const tLoadRep = performance.now();
+            await ctrl.loadReplay(fastReplay);
+            const loadReplayMs = performance.now() - tLoadRep;
+            assert.strictEqual(ctrl.getFrameIndex(), 0);
+            assert.ok(
+                loadReplayMs < 40,
+                `loadReplay (T0 reuse) too slow: ${loadReplayMs.toFixed(2)}ms (budget < 40ms)`,
+            );
+
+            // Checkpoint seek (120 -> 135)
+            const tSeekCp = performance.now();
+            await ctrl.seekReplay(135);
+            const seekCpMs = performance.now() - tSeekCp;
+            assert.strictEqual(ctrl.getFrameIndex(), 135);
+            assert.strictEqual(
+                ctrl.getReplayState().lastSeekUsedCheckpoint,
+                true,
+            );
+            assert.strictEqual(
+                ctrl.getLogicalStateHash(),
+                frameLogHashes.get(135),
+            );
+            assert.ok(
+                seekCpMs < 60,
+                `Checkpoint seekReplay(135) too slow: ${seekCpMs.toFixed(2)}ms (budget < 60ms)`,
+            );
+
+            // Forward in-place scrub (135 -> 175, zero reboot!)
+            const tSeekFwd = performance.now();
+            await ctrl.seekReplay(175);
+            const seekFwdMs = performance.now() - tSeekFwd;
+            assert.strictEqual(ctrl.getFrameIndex(), 175);
+            assert.strictEqual(
+                ctrl.getLogicalStateHash(),
+                frameLogHashes.get(175),
+            );
+            assert.ok(
+                seekFwdMs < 55,
+                `Forward seekReplay(175) too slow: ${seekFwdMs.toFixed(2)}ms (budget < 55ms)`,
+            );
+
+            // Same-frame seek no-op
+            const tSeekSame = performance.now();
+            await ctrl.seekReplay(175);
+            const seekSameMs = performance.now() - tSeekSame;
+            assert.ok(
+                seekSameMs < 10,
+                `Same-frame seekReplay(175) too slow: ${seekSameMs.toFixed(2)}ms (budget < 10ms)`,
+            );
+
+            // Backward seek below first checkpoint (T0 reuse + batch step 0..45)
+            const tSeekBack = performance.now();
+            await ctrl.seekReplay(45);
+            const seekBackMs = performance.now() - tSeekBack;
+            assert.strictEqual(ctrl.getFrameIndex(), 45);
+            assert.strictEqual(
+                ctrl.getLogicalStateHash(),
+                frameLogHashes.get(45),
+            );
+            assert.ok(
+                seekBackMs < 75,
+                `Backward seekReplay(45) too slow: ${seekBackMs.toFixed(2)}ms (budget < 75ms)`,
+            );
+
+            // 2e. Take over replay, verify rewindFrames, rollbackAndResimulate, hashing, exportSols
+            ctrl.takeOverReplay();
+            for (let f = 45; f < 95; f++) {
+                ctrl.stepFrame(scheduledInputs.get(f) ?? [], {
+                    render: false,
+                    playAudio: false,
+                });
+            }
+            const tRewind = performance.now();
+            const rewound = await ctrl.rewindFrames(15);
+            const rewindMs = performance.now() - tRewind;
+            assert.strictEqual(rewound, 80);
+            assert.ok(
+                rewindMs < 40,
+                `rewindFrames(15) too slow: ${rewindMs.toFixed(2)}ms (budget < 40ms)`,
+            );
+
+            for (let f = 80; f < 95; f++) {
+                ctrl.stepFrame(scheduledInputs.get(f) ?? [], {
+                    render: false,
+                    playAudio: false,
+                });
+            }
+            const lateEvs: ReplayInputEvent[] = [
+                { kind: "mouse_move", x: 300, y: 180 },
+                { kind: "mouse_down", x: 300, y: 180, button: 0 },
+            ];
+            const tRb = performance.now();
+            await ctrl.rollbackAndResimulate(80, { 80: lateEvs });
+            const rbMs = performance.now() - tRb;
+            assert.strictEqual(ctrl.getFrameIndex(), 95);
+            assert.ok(
+                rbMs < 65,
+                `rollbackAndResimulate(15f) too slow: ${rbMs.toFixed(2)}ms (budget < 65ms)`,
+            );
+
+            // Verify rollback ground-truth parity
+            truth.configureDeterminism({ ...cfg, checkpointIntervalFrames: 0 });
+            await truth.loadSwf(swfBytes);
+            for (let f = 0; f < 95; f++) {
+                const evs = f === 80 ? lateEvs : (scheduledInputs.get(f) ?? []);
+                truth.stepFrame(evs, { render: f === 94, playAudio: false });
+            }
+            assert.strictEqual(
+                ctrl.getLogicalStateHash(),
+                truth.getLogicalStateHash(),
+                "Batch rollbackAndResimulate diverged from clean ground-truth run",
+            );
+
+            // 2f. High-throughput 300-frame headless stepping (batch path)
+            const headless = new DeterministicController();
+            try {
+                headless.configureDeterminism({
+                    ...cfg,
+                    checkpointIntervalFrames: 0,
+                });
+                await headless.loadSwf(swfBytes);
+                const t300 = performance.now();
+                const endFrame = headless.stepFrames(300, {
+                    renderLastOnly: true,
+                });
+                const step300Ms = performance.now() - t300;
+                assert.strictEqual(endFrame, 300);
+                assert.ok(
+                    step300Ms < 280,
+                    `300-frame headless stepFrames too slow: ${step300Ms.toFixed(2)}ms (budget < 280ms)`,
+                );
+
+                // Hashing & SOL export latency gates
+                const hashTimes: number[] = [];
+                for (let i = 0; i < 5; i++) {
+                    const th = performance.now();
+                    headless.getStateHash();
+                    hashTimes.push(performance.now() - th);
+                }
+                const hashMedMs = median(hashTimes);
+                assert.ok(
+                    hashMedMs < 20,
+                    `getStateHash() too slow: median ${hashMedMs.toFixed(2)}ms (budget < 20ms)`,
+                );
+
+                const tLog = performance.now();
+                for (let i = 0; i < 20; i++) {
+                    headless.getLogicalStateHash();
+                }
+                const logAvgMs = (performance.now() - tLog) / 20;
+                assert.ok(
+                    logAvgMs < 1,
+                    `getLogicalStateHash() too slow: avg ${logAvgMs.toFixed(3)}ms (budget < 1ms)`,
+                );
+
+                const tSol = performance.now();
+                headless.exportSols();
+                const solMs = performance.now() - tSol;
+                assert.ok(
+                    solMs < 10,
+                    `exportSols() too slow: ${solMs.toFixed(2)}ms (budget < 10ms)`,
+                );
+            } finally {
+                headless.destroy();
             }
         } finally {
             ctrl.destroy();
