@@ -958,9 +958,9 @@ impl ProxyRenderHandle {
         out.resize(pcm_start + pcm_interleaved.len() * 4, 0);
         for (&sample, dst) in pcm_interleaved
             .iter()
-            .zip(out[pcm_start..].chunks_exact_mut(4))
+            .zip(out[pcm_start..].as_chunks_mut::<4>().0)
         {
-            dst.copy_from_slice(&sample.to_le_bytes());
+            *dst = sample.to_le_bytes();
         }
 
         out
@@ -2822,10 +2822,10 @@ impl SyncAudioHandle {
         self.qbuf.clear();
         self.qbuf.resize(needed, 0);
         if !self.scratch.iter().all(|&s| s == 0.0) {
-            for (&s, dst) in self.scratch.iter().zip(self.qbuf.chunks_exact_mut(2)) {
+            for (&s, dst) in self.scratch.iter().zip(self.qbuf.as_chunks_mut::<2>().0) {
                 let clamped = s.clamp(-1.0, 1.0);
                 let q = (clamped * 32767.0).round() as i16;
-                dst.copy_from_slice(&q.to_le_bytes());
+                *dst = q.to_le_bytes();
             }
         }
         self.last_audio_digest = xxhash64(&self.qbuf, self.last_audio_digest ^ 0x5246_4155);
