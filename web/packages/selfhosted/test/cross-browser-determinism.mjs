@@ -2574,18 +2574,15 @@ try {
     const featurePerfSwfs = [
         {
             name: "acid-blend",
-            url: `${baseUrl}/swfs/from_shumway/acid/acid-blend/test.swf`,
+            url: "/swfs/from_shumway/acid/acid-blend/test.swf",
         },
         {
             name: "audio-stream",
-            url: `${baseUrl}/swfs/audio/stream_incomplete_loop/test.swf`,
+            url: "/swfs/audio/stream_incomplete_loop/test.swf",
         },
     ];
     for (const swf of featurePerfSwfs) {
-        const res = await withBrowserPage("chromium", async (page) => {
-            await page.goto(`${baseUrl}/harness.html`, {
-                waitUntil: "networkidle",
-            });
+        const res = await runInBrowser(primaryEngine, "/", async (page) => {
             return await page.evaluate(
                 async ({ swfUrl }) => {
                     const median = (arr) => {
