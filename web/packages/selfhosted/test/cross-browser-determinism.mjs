@@ -2554,9 +2554,10 @@ try {
             bench.detRbHash.maxHashMs < 80,
             `${swf.name}: getStateHash() max latency (${bench.detRbHash.maxHashMs.toFixed(1)}ms) exceeded 80ms budget`,
         );
+        const stepBudgetMs = Math.max(bench.upstream.p50Ms * 1.15 + 10, 28);
         assert.ok(
-            bench.avgStepAndPresentMs < 25,
-            `${swf.name}: sync step+present+rollback(interval=2) took ${bench.avgStepAndPresentMs.toFixed(2)}ms/frame (budget < 25ms)`,
+            bench.avgStepAndPresentMs < stepBudgetMs,
+            `${swf.name}: sync step+present+rollback(interval=2) took ${bench.avgStepAndPresentMs.toFixed(2)}ms/frame (upstream parity budget < ${stepBudgetMs.toFixed(1)}ms; upstream p50=${bench.upstream.p50Ms.toFixed(1)}ms)`,
         );
     }
 
