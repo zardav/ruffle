@@ -2797,11 +2797,10 @@ fn apply_glow_like_filter_cpu(
 
             let (out_r, out_g, out_b, out_a) = if inner {
                 let alpha = c_a * ((1.0 - blur_val) * strength).clamp(0.0, 1.0);
+                let f = alpha * dest_a;
                 if knockout || !composite_source {
-                    let f = alpha * dest_a;
                     (c_r * f, c_g * f, c_b * f, f)
                 } else {
-                    let f = alpha * dest_a;
                     let inv = 1.0 - alpha;
                     (
                         c_r * f + dest_r * inv,
@@ -4184,17 +4183,9 @@ mod tests {
             "cache-only render_no_draw pass must preserve last_render_digest"
         );
 
-        {
-            let st = backend.state.lock().unwrap();
-            assert!(
-                st.dirty_bitmaps.contains(&cache_id),
-                "cache bitmap must be marked dirty after submit_frame"
-            );
-            let stored = st.bitmaps.get(&cache_id).unwrap();
-            // Pixel (2, 2) should be opaque green (r=0, g=255, b=0, a=255)
-            let off = (2 * 8 + 2) * 4;
-            assert_eq!(&stored.rgba[off..off + 4], &[0, 255, 0, 255]);
-        }
+        // During suppressed (render=false) frames, cacheAsBitmap rasterization is lazily deferred
+        // to avoid burning CPU time on Run-Ahead / headless fast-forward frames.
+        assert_eq!(backend.pending_cache_entries.len(), 1);
         assert_eq!(extract_bitmap_id(&cache_bmp), Some(cache_id));
 
         // Also ensure moving the sole remaining handle into `cache_entries` does not deadlock on Drop
@@ -4215,22 +4206,27 @@ mod tests {
         handle.set_suppress_frame_submit(false);
         assert_eq!(handle.last_render_digest(), real_digest);
 
-        // Conversely, a real render: true empty-stage frame with cache_entries MUST clear & update digest
-        backend.submit_frame(
-            Color::WHITE,
-            CommandList::new(),
-            vec![BitmapCacheEntry {
-                handle: cache_bmp,
-                commands: cache_cmds,
-                clear: Color::from_rgba(0),
-                filters: Vec::new(),
-            }],
-        );
+        // Next rendered submit_frame MUST flush the deferred cache_bmp (even with empty new cache_entries),
+        // rasterizing opaque green pixels and marking it dirty, while updating last_render_digest!
+        backend.submit_frame(Color::WHITE, CommandList::new(), Vec::new());
+        {
+            let st = backend.state.lock().unwrap();
+            assert!(
+                st.dirty_bitmaps.contains(&cache_id),
+                "deferred cache bitmap must be marked dirty after rendered submit_frame"
+            );
+            let stored = st.bitmaps.get(&cache_id).unwrap();
+            // Pixel (2, 2) should be opaque green (r=0, g=255, b=0, a=255)
+            let off = (2 * 8 + 2) * 4;
+            assert_eq!(&stored.rgba[off..off + 4], &[0, 255, 0, 255]);
+        }
         assert_ne!(
             handle.last_render_digest(),
             real_digest,
-            "real render: true empty-stage frame with cache_entries must update last_render_digest"
+            "real render: true empty-stage frame must update last_render_digest"
         );
+        drop(cache_bmp);
+        drop(cache_cmds);
     }
 
     #[test]
