@@ -2959,6 +2959,82 @@ impl RenderBackend for ProxyRenderBackend {
         true
     }
 
+    fn is_filter_supported(&self, filter: &Filter) -> bool {
+        matches!(
+            filter,
+            Filter::BlurFilter(_)
+                | Filter::GlowFilter(_)
+                | Filter::DropShadowFilter(_)
+                | Filter::ColorMatrixFilter(_)
+        )
+    }
+
+    fn apply_filter(
+        &mut self,
+        source: BitmapHandle,
+        source_point: (u32, u32),
+        source_size: (u32, u32),
+        destination: BitmapHandle,
+        dest_point: (i32, i32),
+        filter: Filter,
+    ) -> Option<Box<dyn SyncHandle>> {
+        self.flush_pending_cache_entries();
+        let src_id = extract_bitmap_id(&source)?;
+        let dst_id = extract_bitmap_id(&destination)?;
+        let (sw, sh) = source_size;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+
+        let mut st = self.state.lock().unwrap();
+        let mut filtered = vec![0u8; (sw as usize).saturating_mul(sh as usize).saturating_mul(4)];
+        {
+            let src_bmp = st.bitmaps.get(&src_id)?;
+            let (sx, sy) = source_point;
+            let copy_w = sw.min(src_bmp.width.saturating_sub(sx));
+            let copy_h = sh.min(src_bmp.height.saturating_sub(sy));
+            for y in 0..copy_h {
+                let s_off = (((sy + y) * src_bmp.width + sx) as usize) * 4;
+                let d_off = ((y * sw) as usize) * 4;
+                let len = (copy_w as usize) * 4;
+                filtered[d_off..d_off + len].copy_from_slice(&src_bmp.rgba[s_off..s_off + len]);
+            }
+        }
+
+        apply_filters_to_premul_rgba(sw, sh, &mut filtered, std::slice::from_ref(&filter));
+
+        let (dest_x, dest_y) = dest_point;
+        let src_offset_x = dest_x.min(0).unsigned_abs();
+        let src_offset_y = dest_y.min(0).unsigned_abs();
+        let final_dest_x = dest_x.max(0) as u32;
+        let final_dest_y = dest_y.max(0) as u32;
+
+        let dst_bmp = st.bitmaps.get_mut(&dst_id)?;
+        let copy_w = sw
+            .saturating_sub(src_offset_x)
+            .min(dst_bmp.width.saturating_sub(final_dest_x));
+        let copy_h = sh
+            .saturating_sub(src_offset_y)
+            .min(dst_bmp.height.saturating_sub(final_dest_y));
+        if copy_w == 0 || copy_h == 0 {
+            return None;
+        }
+
+        for y in 0..copy_h {
+            let s_off = (((src_offset_y + y) * sw + src_offset_x) as usize) * 4;
+            let d_off = (((final_dest_y + y) * dst_bmp.width + final_dest_x) as usize) * 4;
+            let len = (copy_w as usize) * 4;
+            dst_bmp.rgba[d_off..d_off + len].copy_from_slice(&filtered[s_off..s_off + len]);
+        }
+
+        let sync = ProxySyncHandle {
+            rgba: dst_bmp.rgba.clone(),
+            stride_bytes: dst_bmp.width * 4,
+        };
+        st.dirty_bitmaps.insert(dst_id);
+        Some(Box::new(sync))
+    }
+
     fn render_offscreen(
         &mut self,
         handle: BitmapHandle,

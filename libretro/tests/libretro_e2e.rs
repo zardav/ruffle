@@ -1181,7 +1181,6 @@ fn test_8_vulkan_hw_renderer_negotiation_and_context_reset() {
         lock_queue: Some(mock_vk_lock_queue),
         unlock_queue: Some(mock_vk_unlock_queue),
         set_signal_semaphore: None,
-        get_device_proc_addr_unused: ptr::null_mut(),
     };
 
     let swf_bytes = std::fs::read(swf_path("avm2/graphics_bitmap_fill/test.swf")).unwrap();
