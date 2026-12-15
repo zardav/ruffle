@@ -26,7 +26,8 @@ pub mod wasm_host;
 
 use crate::content::{load_content, save_persisted_sols};
 use crate::ffi::{
-    RETRO_API_VERSION, RETRO_AV_ENABLE_AUDIO, RETRO_AV_ENABLE_VIDEO,
+    RETRO_API_VERSION, RETRO_AV_ENABLE_AUDIO, RETRO_AV_ENABLE_FAST_SAVESTATES,
+    RETRO_AV_ENABLE_VIDEO,
     RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE,
     RETRO_ENVIRONMENT_GET_LOG_INTERFACE, RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY,
     RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE,
@@ -52,13 +53,14 @@ use crate::renderer::{
 use crate::rfd2::decode_rfd2_packet;
 use crate::wasm_host::WasmVmHost;
 use ruffle_det_vm::backends::AUDIO_SAMPLE_RATE;
+use ruffle_det_vm::format::xxhash64;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
-const SAVE_RAM_CAPACITY: usize = 256 * 1024;
+const SAVE_RAM_CAPACITY: usize = 1024 * 1024;
 const SAVE_RAM_MAGIC: [u8; 4] = *b"RSOL";
 
 #[derive(Default)]
@@ -82,9 +84,9 @@ struct CoreState {
     hw_context_type: c_uint,
     save_file_path: Option<PathBuf>,
     save_ram_buf: Vec<u8>,
-    last_sol_count: u32,
+    last_sol_digest: u64,
+    last_save_ram_hash: u64,
     last_geometry: (u32, u32),
-    last_save_ram_synced: bool,
 }
 
 // Safety: Libretro core calls are serialized by the global Mutex and run on the frontend thread.
@@ -102,9 +104,9 @@ impl Default for CoreState {
             hw_context_type: RETRO_HW_CONTEXT_NONE,
             save_file_path: None,
             save_ram_buf: vec![0u8; SAVE_RAM_CAPACITY],
-            last_sol_count: 0,
+            last_sol_digest: 0,
+            last_save_ram_hash: 0,
             last_geometry: (550, 400),
-            last_save_ram_synced: false,
         }
     }
 }
@@ -326,16 +328,28 @@ impl CoreState {
         let Some(vm) = self.vm.as_mut() else { return };
         vm.flush_shared_objects();
         let Ok(sols) = vm.export_sols() else { return };
-        self.last_sol_count = sols.len() as u32;
+        self.last_sol_digest = vm.sol_digest();
 
         // Encode into RETRO_MEMORY_SAVE_RAM shadow buffer ([RSOL][len:u32][json...])
-        if let Ok(json) = serde_json::to_vec(&sols)
-            && 8 + json.len() <= self.save_ram_buf.len()
-        {
-            self.save_ram_buf.fill(0);
-            self.save_ram_buf[0..4].copy_from_slice(&SAVE_RAM_MAGIC);
-            self.save_ram_buf[4..8].copy_from_slice(&(json.len() as u32).to_le_bytes());
-            self.save_ram_buf[8..8 + json.len()].copy_from_slice(&json);
+        match serde_json::to_vec(&sols) {
+            Ok(json) if 8 + json.len() <= self.save_ram_buf.len() => {
+                self.save_ram_buf.fill(0);
+                self.save_ram_buf[0..4].copy_from_slice(&SAVE_RAM_MAGIC);
+                self.save_ram_buf[4..8].copy_from_slice(&(json.len() as u32).to_le_bytes());
+                self.save_ram_buf[8..8 + json.len()].copy_from_slice(&json);
+                self.last_save_ram_hash = xxhash64(&self.save_ram_buf, 0);
+            }
+            Ok(json) => {
+                self.log_msg(
+                    RETRO_LOG_WARN,
+                    &format!(
+                        "SharedObject data ({} bytes) exceeds RETRO_MEMORY_SAVE_RAM capacity ({} bytes); persisted to disk .sols.json only",
+                        8 + json.len(),
+                        self.save_ram_buf.len()
+                    ),
+                );
+            }
+            Err(_) => {}
         }
 
         if write_disk
@@ -346,10 +360,11 @@ impl CoreState {
     }
 
     fn maybe_import_save_ram(&mut self) {
-        if self.last_save_ram_synced {
+        let cur_hash = xxhash64(&self.save_ram_buf, 0);
+        if cur_hash == self.last_save_ram_hash {
             return;
         }
-        self.last_save_ram_synced = true;
+        self.last_save_ram_hash = cur_hash;
         if self.save_ram_buf.len() < 8 || self.save_ram_buf[0..4] != SAVE_RAM_MAGIC {
             return;
         }
@@ -357,12 +372,13 @@ impl CoreState {
         if len == 0 || 8 + len > self.save_ram_buf.len() {
             return;
         }
-        if let Ok(sols) = serde_json::from_slice::<Vec<(String, Vec<u8>)>>(&self.save_ram_buf[8..8 + len])
+        if let Ok(sols) =
+            serde_json::from_slice::<Vec<(String, Vec<u8>)>>(&self.save_ram_buf[8..8 + len])
             && !sols.is_empty()
             && let Some(vm) = self.vm.as_mut()
+            && vm.import_sols(&sols).is_ok()
         {
-            let _ = vm.import_sols(&sols);
-            self.last_sol_count = sols.len() as u32;
+            self.last_sol_digest = vm.sol_digest();
         }
     }
 
@@ -396,8 +412,9 @@ unsafe extern "C" fn hw_context_reset() {
         if let Ok(mut state) = core_mutex().lock() {
             state.init_hw_context_after_reset();
             if let Some(vm) = state.vm.as_mut() {
-                // Force full shape/bitmap re-upload on fresh GPU context
-                let _ = vm.render_current_frame();
+                // Mark every live shape and bitmap dirty so the fresh GPU renderer
+                // uploads them all on the very next rendered frame (do NOT drain them!).
+                let _ = vm.post_restore_sync();
             }
         }
     }));
@@ -415,11 +432,13 @@ unsafe extern "C" fn keyboard_event_cb(
     down: bool,
     keycode: c_uint,
     character: u32,
-    _key_modifiers: u16,
+    key_modifiers: u16,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Ok(mut state) = core_mutex().lock() {
-            state.input.push_keyboard_event(down, keycode, character);
+            state
+                .input
+                .push_keyboard_event(down, keycode, character, key_modifiers);
         }
     }));
 }
@@ -458,7 +477,9 @@ pub unsafe extern "C" fn retro_get_system_av_info(info: *mut RetroSystemAvInfo) 
             Some(vm) => (vm.stage_width(), vm.stage_height(), vm.effective_fps()),
             None => (550, 400, 60.0),
         };
-        let scale = if state.renderer.is_hardware() {
+        let scale = if state.renderer.is_hardware()
+            || state.hw_context_type != RETRO_HW_CONTEXT_NONE
+        {
             state.options.internal_scale.clamp(1, 4)
         } else {
             1
@@ -581,7 +602,8 @@ pub extern "C" fn retro_init() {
         let mut state = core_mutex().lock().unwrap();
         state.options = unsafe { read_core_options(state.callbacks.env) };
         state.save_ram_buf.fill(0);
-        state.last_save_ram_synced = false;
+        state.last_save_ram_hash = xxhash64(&state.save_ram_buf, 0);
+        state.last_sol_digest = 0;
     }));
 }
 
@@ -672,10 +694,10 @@ pub unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
         let w = vm.stage_width();
         let h = vm.stage_height();
         state.save_file_path = loaded.save_file_path;
-        state.last_sol_count = loaded.boot_config.initial_sols.len() as u32;
+        state.last_sol_digest = 0;
         state.last_geometry = (w, h);
-        state.last_save_ram_synced = false;
         state.save_ram_buf.fill(0);
+        state.last_save_ram_hash = xxhash64(&state.save_ram_buf, 0);
         state.input = InputManager::new(w, h);
         state.vm = Some(vm);
         state.renderer = ActiveRenderer::Software(SoftwareFramebuffer::default());
@@ -728,7 +750,9 @@ pub extern "C" fn retro_reset() {
                 state.log_msg(RETRO_LOG_ERROR, &format!("retro_reset failed: {e}"));
                 return;
             }
+            state.renderer.clear_resources();
             state.input.reset(w, h);
+            state.last_sol_digest = state.vm.as_mut().map_or(0, WasmVmHost::sol_digest);
         }
     }));
 }
@@ -759,8 +783,14 @@ pub extern "C" fn retro_run() {
         let is_hw = state.renderer.is_hardware();
 
         // Advance simulation by one deterministic frame.
-        // Skip vector command encoding inside the VM when RetroArch Run-Ahead disables video!
-        let packet_bytes = match state.vm.as_mut().unwrap().step_frame(&events, video_enabled) {
+        // Skip vector rendering & `cacheAsBitmap` rasterization when Run-Ahead disables video,
+        // while still emitting exact 44.1 kHz stereo PCM audio whenever `audio_enabled` is true!
+        let packet_bytes = match state
+            .vm
+            .as_mut()
+            .unwrap()
+            .step_frame_ex(&events, video_enabled, audio_enabled)
+        {
             Ok(pkt) => pkt,
             Err(e) => {
                 state.log_msg(RETRO_LOG_ERROR, &format!("VM step_frame error: {e}"));
@@ -879,9 +909,10 @@ pub extern "C" fn retro_run() {
             unsafe { vcb(ptr::null(), 0, 0, 0) };
         }
 
-        // 3. Periodically sync .sol save count into RETRO_MEMORY_SAVE_RAM when saves mutate
-        let cur_sol_count = state.vm.as_mut().unwrap().sol_count();
-        if cur_sol_count != state.last_sol_count {
+        // 3. Sync .sol saves to RETRO_MEMORY_SAVE_RAM & disk whenever any SharedObject mutates
+        // (tracks content digest, not just count, so in-place value edits persist immediately).
+        let cur_sol_digest = state.vm.as_mut().unwrap().sol_digest();
+        if cur_sol_digest != state.last_sol_digest {
             state.sync_sols_to_save_ram_and_disk(true);
         }
     }));
@@ -906,13 +937,16 @@ pub unsafe extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool
             return false;
         }
         let mut state = core_mutex().lock().unwrap();
-        let compress = state.options.compress_savestates;
+        let av_mask = state.audio_video_enable_mask();
+        let fast_hint = (av_mask & RETRO_AV_ENABLE_FAST_SAVESTATES) != 0;
+        let compress = state.options.compress_savestates && !fast_hint;
+        let fast_savestate = fast_hint || !compress;
         let input_snap = state.input.snapshot();
         let Some(vm) = state.vm.as_mut() else {
             return false;
         };
         let dst = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), size) };
-        match vm.serialize_into(dst, input_snap, compress) {
+        match vm.serialize_into(dst, input_snap, compress, fast_savestate) {
             Ok(_written) => true,
             Err(e) => {
                 state.log_msg(RETRO_LOG_ERROR, &format!("retro_serialize failed: {e}"));
@@ -936,7 +970,9 @@ pub unsafe extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> 
         let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
         match vm.unserialize(src) {
             Ok(input_snap) => {
+                state.renderer.clear_resources();
                 state.input.restore_snapshot(input_snap);
+                state.last_sol_digest = state.vm.as_mut().map_or(0, WasmVmHost::sol_digest);
                 true
             }
             Err(e) => {
@@ -966,7 +1002,17 @@ pub extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
             return ptr::null_mut();
         }
         let mut state = core_mutex().lock().unwrap();
-        state.sync_sols_to_save_ram_and_disk(false);
+        // Do NOT clobber `save_ram_buf` here: frontends call `retro_get_memory_data()`
+        // both to write loaded `.srm` bytes after `retro_load_game()` and to read saves.
+        // Only refresh from the VM if the frontend has not overwritten the buffer and
+        // SharedObjects mutated since the last sync.
+        let cur_buf_hash = xxhash64(&state.save_ram_buf, 0);
+        if cur_buf_hash == state.last_save_ram_hash {
+            let cur_sol_digest = state.vm.as_mut().map_or(0, WasmVmHost::sol_digest);
+            if cur_sol_digest != state.last_sol_digest {
+                state.sync_sols_to_save_ram_and_disk(false);
+            }
+        }
         state.save_ram_buf.as_mut_ptr().cast::<c_void>()
     }))
     .unwrap_or(ptr::null_mut())

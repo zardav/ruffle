@@ -74,6 +74,48 @@ const VISUAL_CASES: &[VisualCase] = &[
         min_psnr_db: 14.0,
         max_mae: 10.0,
     },
+    VisualCase {
+        rel_dir: "avm2/graphics_bitmap_fill",
+        ticks: 1,
+        min_psnr_db: 20.0,
+        max_mae: 6.0,
+    },
+    VisualCase {
+        rel_dir: "visual/filters/blur_quality",
+        ticks: 1,
+        min_psnr_db: 20.0,
+        max_mae: 6.0,
+    },
+    VisualCase {
+        rel_dir: "visual/filters/color_matrix",
+        ticks: 1,
+        min_psnr_db: 28.0,
+        max_mae: 3.0,
+    },
+    VisualCase {
+        rel_dir: "visual/filters/glow",
+        ticks: 1,
+        min_psnr_db: 14.0,
+        max_mae: 12.0,
+    },
+    VisualCase {
+        rel_dir: "visual/filters/glow_without_composite_source",
+        ticks: 1,
+        min_psnr_db: 14.0,
+        max_mae: 12.0,
+    },
+    VisualCase {
+        rel_dir: "visual/filters/drop_shadow",
+        ticks: 1,
+        min_psnr_db: 14.0,
+        max_mae: 12.0,
+    },
+    VisualCase {
+        rel_dir: "visual/cache_as_bitmap/cab_mask_filters",
+        ticks: 1,
+        min_psnr_db: 18.0,
+        max_mae: 8.0,
+    },
 ];
 
 fn swf_root() -> PathBuf {
@@ -201,5 +243,109 @@ fn softcanvas_visual_oracle_against_upstream_goldens() {
         failures.is_empty(),
         "SoftCanvas visual oracle regressions:\n{}",
         failures.join("\n")
+    );
+}
+
+
+#[test]
+fn deferred_cache_as_bitmap_render_false_matches_render_true() {
+    let root = swf_root();
+    let cfg = DeterministicConfig::new(0x5649_5355_0002, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    for rel_dir in [
+        "visual/cache_as_bitmap/cab_mask_filters",
+        "visual/filters/drop_shadow",
+        "visual/filters/glow_without_composite_source",
+    ] {
+        let swf_bytes = std::fs::read(root.join(rel_dir).join("test.swf")).expect("read swf");
+
+        let mut vm_rendered = DeterministicVm::new(
+            &swf_bytes,
+            "",
+            cfg,
+            Vec::new(),
+            DEFAULT_WASM_BUILD_ID.into(),
+            "cab-parity".into(),
+        )
+        .expect("init vm_rendered");
+        for _ in 0..4 {
+            vm_rendered.step_frame(&[], true);
+        }
+        let (w1, h1, rgba1) = vm_rendered.render_frame_rgba();
+
+        let mut vm_deferred = DeterministicVm::new(
+            &swf_bytes,
+            "",
+            cfg,
+            Vec::new(),
+            DEFAULT_WASM_BUILD_ID.into(),
+            "cab-parity".into(),
+        )
+        .expect("init vm_deferred");
+        // Headless/Run-Ahead frames must defer cacheAsBitmap CPU rasterization & filters
+        // yet produce 100% bit-exact output once rendered on frame 4!
+        for _ in 0..3 {
+            let pkt = vm_deferred.step_frame(&[], false);
+            assert!(pkt.is_empty(), "render=false must emit empty packet");
+        }
+        vm_deferred.step_frame(&[], true);
+        let (w2, h2, rgba2) = vm_deferred.render_frame_rgba();
+
+        assert_eq!((w1, h1), (w2, h2), "[{rel_dir}] dimensions mismatch");
+        assert_eq!(
+            rgba1, rgba2,
+            "[{rel_dir}] deferred cacheAsBitmap RGBA diverged from render=true"
+        );
+        assert_eq!(
+            vm_rendered.logical_state_hash(),
+            vm_deferred.logical_state_hash(),
+            "[{rel_dir}] logical_state_hash diverged"
+        );
+    }
+}
+
+#[test]
+fn step_frame_video_disabled_audio_enabled_preserves_pcm_and_dirty_resources() {
+    let root = swf_root();
+    let swf_bytes = std::fs::read(root.join("avm2/graphics_bitmap_fill/test.swf")).expect("read swf");
+    let cfg = DeterministicConfig::new(0x5649_5355_0003, 1_700_000_000_000).with_fixed_fps(Some(60.0));
+
+    let mut vm = DeterministicVm::new(
+        &swf_bytes,
+        "",
+        cfg,
+        Vec::new(),
+        DEFAULT_WASM_BUILD_ID.into(),
+        "audio-only".into(),
+    )
+    .expect("init vm");
+
+    // Step 1 with render_video=false, render_audio=true: must emit valid RFD2 with stereo PCM
+    // and ZERO drained dirty shapes/bitmaps/commands!
+    let pkt = vm.step_frame_with_flags(&[], false, true);
+    assert!(pkt.len() >= 68, "audio-only RFD2 packet too short: {}", pkt.len());
+    assert_eq!(&pkt[0..4], b"RFD2");
+    let freed_shapes = u32::from_le_bytes(pkt[36..40].try_into().unwrap());
+    let freed_bitmaps = u32::from_le_bytes(pkt[40..44].try_into().unwrap());
+    let dirty_shapes = u32::from_le_bytes(pkt[44..48].try_into().unwrap());
+    let dirty_bitmaps = u32::from_le_bytes(pkt[48..52].try_into().unwrap());
+    let cmd_len = u32::from_le_bytes(pkt[52..56].try_into().unwrap());
+    let pcm_count = u32::from_le_bytes(pkt[56..60].try_into().unwrap());
+    assert_eq!(freed_shapes, 0);
+    assert_eq!(freed_bitmaps, 0);
+    assert_eq!(dirty_shapes, 0, "audio-only step must not drain dirty shapes");
+    assert_eq!(dirty_bitmaps, 0, "audio-only step must not drain dirty bitmaps");
+    assert_eq!(cmd_len, 0, "audio-only step must not emit draw commands");
+    assert!(pcm_count > 0, "audio-only step must emit 44.1 kHz stereo PCM samples");
+    assert_eq!(pkt.len(), 60 + (pcm_count as usize) * 4);
+
+    // Next step with render_video=true MUST still deliver the pending dirty shapes & bitmaps!
+    let full_pkt = vm.step_frame_with_flags(&[], true, true);
+    assert_eq!(&full_pkt[0..4], b"RFD2");
+    let (_, _, rgba) = vm.render_frame_rgba();
+    let first = &rgba[0..4];
+    assert!(
+        rgba.as_chunks::<4>().0.iter().any(|px| px != first),
+        "Rendered frame after audio-only step must contain drawn graphics"
     );
 }

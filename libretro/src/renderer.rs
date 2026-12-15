@@ -19,7 +19,7 @@ use crate::ffi::{
     RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN,
     RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN_VERSION,
     RetroHwRenderContextNegotiationInterfaceVulkan, RetroHwRenderInterfaceVulkan,
-    RetroVulkanImage,
+    RetroVulkanContext, RetroVulkanCreateDeviceWrapperT, RetroVulkanImage,
 };
 use crate::rfd2::{
     Rfd2Command, Rfd2DrawOp, Rfd2DrawPath, Rfd2FillStyle, Rfd2Frame, Rfd2Shape,
@@ -36,9 +36,10 @@ use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame, TextureTarget};
 use std::collections::HashMap;
 #[cfg(not(target_os = "macos"))]
-use std::ffi::{CString, c_void};
+use std::ffi::CString;
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use swf::{
     Color, FillStyle, Fixed8, Fixed16, Gradient, GradientInterpolation, GradientRecord,
     GradientSpread, LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle, Twips,
@@ -77,10 +78,43 @@ fn to_swf_matrix(m: Matrix) -> swf::Matrix {
     }
 }
 
+/// Converts a pixel-space bitmap fill matrix from RFD2 (`a = 1.0` for 1:1 pixel scale)
+/// back into SWF twips-per-pixel space (`a = 20.0` for 1:1) expected by `ruffle_render_wgpu`.
+fn to_swf_bitmap_matrix(m: Matrix) -> swf::Matrix {
+    swf::Matrix {
+        a: Fixed16::from_f32(m.a * 20.0),
+        b: Fixed16::from_f32(m.b * 20.0),
+        c: Fixed16::from_f32(m.c * 20.0),
+        d: Fixed16::from_f32(m.d * 20.0),
+        tx: m.tx,
+        ty: m.ty,
+    }
+}
+
+fn decode_gradient_spread(spread: u8) -> GradientSpread {
+    match spread {
+        1 => GradientSpread::Reflect,
+        2 => GradientSpread::Repeat,
+        _ => GradientSpread::Pad,
+    }
+}
+
+fn decode_gradient_interpolation(interpolation: u8) -> GradientInterpolation {
+    match interpolation {
+        1 => GradientInterpolation::LinearRgb,
+        _ => GradientInterpolation::Rgb,
+    }
+}
+
 fn convert_fill_style(style: &Rfd2FillStyle, local_bitmaps: &mut Vec<u32>) -> FillStyle {
     match style {
         Rfd2FillStyle::Color(c) => FillStyle::Color(*c),
-        Rfd2FillStyle::LinearGradient { matrix, stops } => {
+        Rfd2FillStyle::LinearGradient {
+            matrix,
+            spread,
+            interpolation,
+            stops,
+        } => {
             let records = stops
                 .iter()
                 .map(|s| GradientRecord {
@@ -90,14 +124,16 @@ fn convert_fill_style(style: &Rfd2FillStyle, local_bitmaps: &mut Vec<u32>) -> Fi
                 .collect();
             FillStyle::LinearGradient(Gradient {
                 matrix: to_swf_matrix(*matrix),
-                spread: GradientSpread::Pad,
-                interpolation: GradientInterpolation::Rgb,
+                spread: decode_gradient_spread(*spread),
+                interpolation: decode_gradient_interpolation(*interpolation),
                 records,
             })
         }
         Rfd2FillStyle::RadialGradient {
             matrix,
             focal_point,
+            spread,
+            interpolation,
             stops,
         } => {
             let records = stops
@@ -109,8 +145,8 @@ fn convert_fill_style(style: &Rfd2FillStyle, local_bitmaps: &mut Vec<u32>) -> Fi
                 .collect();
             let grad = Gradient {
                 matrix: to_swf_matrix(*matrix),
-                spread: GradientSpread::Pad,
-                interpolation: GradientInterpolation::Rgb,
+                spread: decode_gradient_spread(*spread),
+                interpolation: decode_gradient_interpolation(*interpolation),
                 records,
             };
             if focal_point.abs() > 1e-4 {
@@ -137,7 +173,7 @@ fn convert_fill_style(style: &Rfd2FillStyle, local_bitmaps: &mut Vec<u32>) -> Fi
             };
             FillStyle::Bitmap {
                 id: local_id,
-                matrix: to_swf_matrix(*matrix),
+                matrix: to_swf_bitmap_matrix(*matrix),
                 is_smoothed: *is_smoothed,
                 is_repeating: *is_repeating,
             }
@@ -514,6 +550,13 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         &self.backend
     }
 
+    /// Drops all cached GPU shapes and bitmaps (invoked on `retro_unserialize` / `retro_reset`
+    /// so resources from a discarded timeline are never leaked in VRAM).
+    pub fn clear_resources(&mut self) {
+        self.shapes.clear();
+        self.bitmaps.clear();
+    }
+
     /// Evicts freed resources, uploads dirty bitmaps/shapes, resizes target if needed,
     /// and submits the full vector+bitmap frame to the GPU via `WgpuRenderBackend`.
     pub fn render_rfd2(
@@ -531,6 +574,26 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         for bmp in &frame.dirty_bitmaps {
             if bmp.width == 0 || bmp.height == 0 {
                 continue;
+            }
+            // Reuse existing GPU texture allocation via `update_texture` when dimensions match
+            // to eliminate VRAM churn on animated `cacheAsBitmap` / `BitmapData` updates.
+            if let Some((existing, ew, eh)) = self.bitmaps.get(&bmp.id)
+                && *ew == bmp.width
+                && *eh == bmp.height
+            {
+                let handle = existing.clone();
+                let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
+                if self
+                    .backend
+                    .update_texture(
+                        &handle,
+                        r_bmp,
+                        PixelRegion::for_whole_size(bmp.width, bmp.height),
+                    )
+                    .is_ok()
+                {
+                    continue;
+                }
             }
             let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
             if let Ok(handle) = self.backend.register_bitmap(r_bmp) {
@@ -598,6 +661,182 @@ unsafe extern "C" fn vk_get_application_info() -> *const vk::ApplicationInfo<'st
     &raw const VK_APP_INFO
 }
 
+static NEGOTIATED_VK_EXTENSIONS: Mutex<Vec<&'static CStr>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn vk_create_device2(
+    context: *mut RetroVulkanContext,
+    instance: vk::Instance,
+    gpu: vk::PhysicalDevice,
+    surface: vk::SurfaceKHR,
+    get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
+    create_device_wrapper: RetroVulkanCreateDeviceWrapperT,
+    opaque: *mut c_void,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        if context.is_null() {
+            return false;
+        }
+        let Some(wrapper) = create_device_wrapper else {
+            return false;
+        };
+
+        let entry = ash::Entry::from_static_fn(ash::StaticFn {
+            get_instance_proc_addr,
+        });
+        let raw_instance = ash::Instance::load(entry.static_fn(), instance);
+
+        let chosen_gpu = if gpu != vk::PhysicalDevice::null() {
+            gpu
+        } else {
+            let Ok(devices) = raw_instance.enumerate_physical_devices() else {
+                return false;
+            };
+            let mut best: Option<(u8, vk::PhysicalDevice)> = None;
+            for dev in devices {
+                let qprops = raw_instance.get_physical_device_queue_family_properties(dev);
+                let has_gfx_compute = qprops.iter().any(|q| {
+                    q.queue_count > 0
+                        && q.queue_flags
+                            .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                });
+                if !has_gfx_compute {
+                    continue;
+                }
+                let p = raw_instance.get_physical_device_properties(dev);
+                let score = match p.device_type {
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+                    vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+                    _ => 0,
+                };
+                if best.is_none_or(|(s, _)| score > s) {
+                    best = Some((score, dev));
+                }
+            }
+            match best {
+                Some((_, dev)) => dev,
+                None => return false,
+            }
+        };
+
+        let qprops = raw_instance.get_physical_device_queue_family_properties(chosen_gpu);
+        let Some(queue_family_index) = qprops.iter().enumerate().find_map(|(idx, q)| {
+            (q.queue_count > 0
+                && q.queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .then_some(idx as u32)
+        }) else {
+            return false;
+        };
+
+        let presentation_queue_family_index = if surface != vk::SurfaceKHR::null() {
+            let surf_loader = ash::khr::surface::Instance::new(&entry, &raw_instance);
+            if surf_loader
+                .get_physical_device_surface_support(chosen_gpu, queue_family_index, surface)
+                .unwrap_or(false)
+            {
+                queue_family_index
+            } else {
+                qprops
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, q)| {
+                        (q.queue_count > 0
+                            && surf_loader
+                                .get_physical_device_surface_support(
+                                    chosen_gpu,
+                                    idx as u32,
+                                    surface,
+                                )
+                                .unwrap_or(false))
+                        .then_some(idx as u32)
+                    })
+                    .unwrap_or(queue_family_index)
+            }
+        } else {
+            queue_family_index
+        };
+
+        let props = raw_instance.get_physical_device_properties(chosen_gpu);
+        let api_version = props.api_version.min(vk::API_VERSION_1_3);
+
+        let instance_for_device = raw_instance.clone();
+        let Ok(hal_instance) = wgpu_hal::vulkan::Instance::from_raw(
+            entry,
+            raw_instance,
+            api_version,
+            0,
+            None,
+            Vec::new(),
+            wgpu::InstanceFlags::empty(),
+            wgpu::MemoryBudgetThresholds::default(),
+            false,
+            Some(Box::new(|| {})),
+        ) else {
+            return false;
+        };
+
+        let Some(exposed) = hal_instance.expose_adapter(chosen_gpu) else {
+            return false;
+        };
+
+        let features = wgpu::Features::empty();
+        let enabled_exts = exposed.adapter.required_device_extensions(features);
+        let mut enabled_phd_features = exposed
+            .adapter
+            .physical_device_features(&enabled_exts, features);
+
+        let queue_priorities = [1.0f32];
+        let mut queue_create_infos = vec![
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(queue_family_index)
+                .queue_priorities(&queue_priorities),
+        ];
+        if presentation_queue_family_index != queue_family_index {
+            queue_create_infos.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(presentation_queue_family_index)
+                    .queue_priorities(&queue_priorities),
+            );
+        }
+
+        let ext_ptrs: Vec<*const c_char> = enabled_exts.iter().map(|s| s.as_ptr()).collect();
+        let mut device_create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_create_infos)
+            .enabled_extension_names(&ext_ptrs);
+        device_create_info = enabled_phd_features.add_to_device_create(device_create_info);
+
+        let vk_device = wrapper(
+            chosen_gpu,
+            opaque,
+            (&raw const device_create_info).cast::<vk::DeviceCreateInfo<'static>>(),
+        );
+        if vk_device == vk::Device::null() {
+            return false;
+        }
+
+        let ash_dev = ash::Device::load(instance_for_device.fp_v1_0(), vk_device);
+        let queue = ash_dev.get_device_queue(queue_family_index, 0);
+        let presentation_queue = ash_dev.get_device_queue(presentation_queue_family_index, 0);
+
+        *context = RetroVulkanContext {
+            gpu: chosen_gpu,
+            device: vk_device,
+            queue,
+            queue_family_index,
+            presentation_queue,
+            presentation_queue_family_index,
+        };
+
+        if let Ok(mut guard) = NEGOTIATED_VK_EXTENSIONS.lock() {
+            *guard = enabled_exts;
+        }
+
+        true
+    }))
+    .unwrap_or(false)
+}
+
 pub static VULKAN_NEGOTIATION_V2: RetroHwRenderContextNegotiationInterfaceVulkan =
     RetroHwRenderContextNegotiationInterfaceVulkan {
         interface_type: RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN,
@@ -606,7 +845,7 @@ pub static VULKAN_NEGOTIATION_V2: RetroHwRenderContextNegotiationInterfaceVulkan
         create_device: None,
         destroy_device: None,
         create_instance: None,
-        create_device2: None,
+        create_device2: Some(vk_create_device2),
     };
 
 struct VulkanSlot {
@@ -768,9 +1007,16 @@ impl RenderTarget for LibretroVulkanTarget {
         if self.width == w && self.height == h {
             return;
         }
+        let iface = unsafe { &*self.vk_iface };
+        if let Some(lock) = iface.lock_queue {
+            unsafe { lock(iface.handle) };
+        }
         let _ = unsafe { self.ash_device.device_wait_idle() };
         let count = self.slots.len().max(2);
         self.destroy_slot_views();
+        if let Some(unlock) = iface.unlock_queue {
+            unsafe { unlock(iface.handle) };
+        }
         if let Ok(slots) = Self::build_slots(
             device,
             &self.ash_device,
@@ -926,11 +1172,16 @@ pub unsafe fn create_vulkan_renderer(
     let features = wgpu::Features::empty();
     let limits = wgpu::Limits::downlevel_defaults().using_resolution(exposed.capabilities.limits.clone());
 
+    let negotiated_exts: Vec<&'static CStr> = NEGOTIATED_VK_EXTENSIONS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     let open_device = unsafe {
         exposed.adapter.device_from_raw(
             raw_device,
             Some(Box::new(|| {})),
-            &[],
+            &negotiated_exts,
             features,
             &limits,
             &wgpu::MemoryHints::default(),
@@ -1154,6 +1405,17 @@ impl RenderTarget for LibretroGlTarget {
             let w = self.width as i32;
             let h = self.height as i32;
             unsafe {
+                // Save prior GL bindings & scissor state so wgpu-hal's GLES state cache stays valid.
+                let prev_scissor = self.gl.is_enabled(glow::SCISSOR_TEST);
+                let prev_read_fbo = std::num::NonZeroU32::new(
+                    self.gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) as u32,
+                )
+                .map(glow::NativeFramebuffer);
+                let prev_draw_fbo = std::num::NonZeroU32::new(
+                    self.gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32,
+                )
+                .map(glow::NativeFramebuffer);
+
                 self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.read_fbo));
                 self.gl.framebuffer_texture_2d(
                     glow::READ_FRAMEBUFFER,
@@ -1177,8 +1439,12 @@ impl RenderTarget for LibretroGlTarget {
                     glow::COLOR_BUFFER_BIT,
                     glow::NEAREST,
                 );
-                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-                self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+
+                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read_fbo);
+                self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo);
+                if prev_scissor {
+                    self.gl.enable(glow::SCISSOR_TEST);
+                }
             }
         }
 
@@ -1396,6 +1662,15 @@ impl ActiveRenderer {
             Self::Vulkan(r) => r.set_quality_and_scale(quality, scale),
             #[cfg(not(target_os = "macos"))]
             Self::OpenGl(r) => r.set_quality_and_scale(quality, scale),
+            Self::Software(_) => {}
+        }
+    }
+
+    pub fn clear_resources(&mut self) {
+        match self {
+            Self::Vulkan(r) => r.clear_resources(),
+            #[cfg(not(target_os = "macos"))]
+            Self::OpenGl(r) => r.clear_resources(),
             Self::Software(_) => {}
         }
     }

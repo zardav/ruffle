@@ -288,6 +288,22 @@ static DEFINITIONS: &[RetroCoreOptionV2Definition] = &[
         default_value: c"raw".as_ptr(),
     },
     RetroCoreOptionV2Definition {
+        key: c"ruffle_seed".as_ptr(),
+        desc: c"Deterministic PRNG Seed".as_ptr(),
+        desc_categorized: c"PRNG Seed".as_ptr(),
+        info: c"Initial deterministic PRNG seed used when launching SWF content (requires reload).".as_ptr(),
+        info_categorized: c"Initial deterministic PRNG seed used when launching SWF content (requires reload).".as_ptr(),
+        category_key: c"system".as_ptr(),
+        values: make_values([
+            (c"0", c"0 (Default Deterministic Seed)"),
+            (c"1", c"1"),
+            (c"42", c"42"),
+            (c"1337", c"1337"),
+            (c"2026", c"2026"),
+        ]),
+        default_value: c"0".as_ptr(),
+    },
+    RetroCoreOptionV2Definition {
         key: ptr::null(),
         desc: ptr::null(),
         desc_categorized: ptr::null(),
@@ -349,6 +365,10 @@ static LEGACY_VARIABLES: &[RetroVariable] = &[
     RetroVariable {
         key: c"ruffle_savestate_compression".as_ptr(),
         value: c"Save State Encoding; raw|gzip".as_ptr(),
+    },
+    RetroVariable {
+        key: c"ruffle_seed".as_ptr(),
+        value: c"Deterministic PRNG Seed; 0|1|42|1337|2026".as_ptr(),
     },
     RetroVariable {
         key: ptr::null(),
@@ -487,6 +507,18 @@ pub unsafe fn read_core_options(env: RetroEnvironmentT) -> CoreOptions {
 
     if let Some(v) = unsafe { get_var(env, c"ruffle_savestate_compression") } {
         opts.compress_savestates = v == "gzip";
+    }
+
+    if let Some(v) = unsafe { get_var(env, c"ruffle_seed") } {
+        let trimmed = v.trim();
+        let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            trimmed.parse::<u64>().ok()
+        };
+        if let Some(seed) = parsed {
+            opts.seed = seed;
+        }
     }
 
     opts

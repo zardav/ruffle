@@ -47,12 +47,16 @@ export type ProxyFillStyle =
           type: "linear_gradient";
           matrix: ProxyMatrix;
           stops: ProxyGradientStop[];
+          spread: number;
+          interpolation: number;
       }
     | {
           type: "radial_gradient";
           matrix: ProxyMatrix;
           stops: ProxyGradientStop[];
           focal_point: number;
+          spread: number;
+          interpolation: number;
       }
     | {
           type: "bitmap";
@@ -256,22 +260,41 @@ export function decodeFramePacket(
                 return { type: "color", color: readColor() };
             case 1: {
                 const matrix = readMatrix();
+                const flags = readU8();
+                const spread = flags & 0x03;
+                const interpolation = (flags >> 2) & 0x03;
                 const stopCount = readU16();
                 const stops: ProxyGradientStop[] = [];
                 for (let i = 0; i < stopCount; i++) {
                     stops.push({ ratio: readF32(), color: readColor() });
                 }
-                return { type: "linear_gradient", matrix, stops };
+                return {
+                    type: "linear_gradient",
+                    matrix,
+                    stops,
+                    spread,
+                    interpolation,
+                };
             }
             case 2: {
                 const matrix = readMatrix();
                 const focal_point = readF32();
+                const flags = readU8();
+                const spread = flags & 0x03;
+                const interpolation = (flags >> 2) & 0x03;
                 const stopCount = readU16();
                 const stops: ProxyGradientStop[] = [];
                 for (let i = 0; i < stopCount; i++) {
                     stops.push({ ratio: readF32(), color: readColor() });
                 }
-                return { type: "radial_gradient", matrix, stops, focal_point };
+                return {
+                    type: "radial_gradient",
+                    matrix,
+                    stops,
+                    focal_point,
+                    spread,
+                    interpolation,
+                };
             }
             case 3: {
                 const bitmap_id = readU32();
@@ -642,6 +665,168 @@ function getOrBuildPath2D(path: ProxyDrawPath): Path2D | null {
     return cached;
 }
 
+function srgbChannelToLinear(u: number): number {
+    const c = u / 255;
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function linearChannelToSrgb(l: number): number {
+    const c = Math.max(0, Math.min(1, l));
+    const s = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(1, s)) * 255);
+}
+
+function expandGradientStops(
+    stops: ProxyGradientStop[],
+    interpolation: number,
+    ct?: ProxyColorTransform,
+): Array<[number, string]> {
+    if (stops.length === 0) {
+        return [];
+    }
+    if (interpolation !== 1 || stops.length === 1) {
+        return stops.map((s) => [
+            Math.max(0, Math.min(1, s.ratio)),
+            rgbaCss(s.color, ct),
+        ]);
+    }
+    const out: Array<[number, string]> = [];
+    const SUBSTEPS = 4;
+    for (let i = 0; i < stops.length; i++) {
+        const a = stops[i]!;
+        const rA = Math.max(0, Math.min(1, a.ratio));
+        out.push([rA, rgbaCss(a.color, ct)]);
+        if (i + 1 < stops.length) {
+            const b = stops[i + 1]!;
+            const rB = Math.max(0, Math.min(1, b.ratio));
+            if (rB > rA + 1e-4) {
+                const ar = srgbChannelToLinear(a.color.r);
+                const ag = srgbChannelToLinear(a.color.g);
+                const ab = srgbChannelToLinear(a.color.b);
+                const br = srgbChannelToLinear(b.color.r);
+                const bg = srgbChannelToLinear(b.color.g);
+                const bb = srgbChannelToLinear(b.color.b);
+                for (let k = 1; k < SUBSTEPS; k++) {
+                    const t = k / SUBSTEPS;
+                    const mid: ProxyColor = {
+                        r: linearChannelToSrgb(ar + (br - ar) * t),
+                        g: linearChannelToSrgb(ag + (bg - ag) * t),
+                        b: linearChannelToSrgb(ab + (bb - ab) * t),
+                        a: Math.round(a.color.a + (b.color.a - a.color.a) * t),
+                    };
+                    out.push([rA + (rB - rA) * t, rgbaCss(mid, ct)]);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+function populateGradientStops(
+    grad: CanvasGradient,
+    stops: Array<[number, string]>,
+    spread: number,
+    isLinear: boolean,
+    cycles: number,
+): void {
+    if (stops.length === 0) {
+        return;
+    }
+    if (spread === 0 || cycles <= 1) {
+        for (const [ratio, css] of stops) {
+            grad.addColorStop(ratio, css);
+        }
+        return;
+    }
+    const totalCycles = isLinear ? cycles * 2 - 1 : cycles;
+    const step = 1 / totalCycles;
+    const firstCss = stops[0]![1];
+    const lastCss = stops[stops.length - 1]![1];
+    const startCycle = isLinear ? -(cycles - 1) : 0;
+
+    for (let idx = 0; idx < totalCycles; idx++) {
+        const cycleNum = startCycle + idx;
+        const base = idx * step;
+        if (spread === 1) {
+            const reversed = (cycleNum & 1) !== 0;
+            if (!reversed) {
+                for (const [ratio, css] of stops) {
+                    grad.addColorStop(Math.max(0, Math.min(1, base + ratio * step)), css);
+                }
+            } else {
+                for (let j = stops.length - 1; j >= 0; j--) {
+                    const [ratio, css] = stops[j]!;
+                    grad.addColorStop(
+                        Math.max(0, Math.min(1, base + (1 - ratio) * step)),
+                        css,
+                    );
+                }
+            }
+        } else {
+            grad.addColorStop(Math.max(0, Math.min(1, base)), firstCss);
+            for (const [ratio, css] of stops) {
+                grad.addColorStop(Math.max(0, Math.min(1, base + ratio * step)), css);
+            }
+            grad.addColorStop(Math.max(0, Math.min(1, base + step)), lastCss);
+        }
+    }
+}
+
+function buildCanvasGradient(
+    ctx: CanvasRenderingContext2D,
+    style: Extract<ProxyFillStyle, { type: "linear_gradient" | "radial_gradient" }>,
+    localSpace: boolean,
+    ct?: ProxyColorTransform,
+): CanvasGradient {
+    const spread = style.spread ?? 0;
+    const interpolation = style.interpolation ?? 0;
+    const isLinear = style.type === "linear_gradient";
+    const cycles = spread === 0 ? 1 : 12;
+    const scale = isLinear ? 2 * cycles - 1 : cycles;
+
+    let grad: CanvasGradient;
+    if (localSpace) {
+        if (!isLinear) {
+            const f = Math.max(-0.999, Math.min(0.999, style.focal_point));
+            grad = ctx.createRadialGradient(
+                f * 819.2,
+                0,
+                0,
+                0,
+                0,
+                819.2 * scale,
+            );
+        } else {
+            const extent = 819.2 * scale;
+            grad = ctx.createLinearGradient(-extent, 0, extent, 0);
+        }
+    } else if (isLinear) {
+        const m = style.matrix;
+        const extent = 819.2 * scale;
+        grad = ctx.createLinearGradient(
+            -extent * m.a + m.tx,
+            -extent * m.b + m.ty,
+            extent * m.a + m.tx,
+            extent * m.b + m.ty,
+        );
+    } else {
+        const m = style.matrix;
+        const r = Math.max(1, Math.hypot(819.2 * m.a, 819.2 * m.b)) * scale;
+        grad = ctx.createRadialGradient(
+            m.tx + style.focal_point * 819.2 * m.a,
+            m.ty + style.focal_point * 819.2 * m.b,
+            0,
+            m.tx,
+            m.ty,
+            r,
+        );
+    }
+
+    const expanded = expandGradientStops(style.stops, interpolation, ct);
+    populateGradientStops(grad, expanded, spread, isLinear, cycles);
+    return grad;
+}
+
 function getCachedIdentityGradient(
     ctx: CanvasRenderingContext2D,
     style: Extract<ProxyFillStyle, { type: "linear_gradient" | "radial_gradient" }>,
@@ -652,49 +837,46 @@ function getCachedIdentityGradient(
         ctxMap = new WeakMap();
         IDENTITY_GRAD_CACHE.set(ctx, ctxMap);
     }
-    // Only cache local-space gradients (used by fill paths) in ctxMap; stroke gradients
-    // are rare and use transformed endpoints.
     if (localSpace) {
         const existing = ctxMap.get(style);
         if (existing) {
             return existing;
         }
     }
-    let grad: CanvasGradient;
-    if (localSpace) {
-        if (style.type === "radial_gradient") {
-            const f = Math.max(-0.999, Math.min(0.999, style.focal_point));
-            grad = ctx.createRadialGradient(f * 819.2, 0, 0, 0, 0, 819.2);
-        } else {
-            grad = ctx.createLinearGradient(-819.2, 0, 819.2, 0);
-        }
-    } else if (style.type === "linear_gradient") {
-        const m = style.matrix;
-        grad = ctx.createLinearGradient(
-            -819.2 * m.a + m.tx,
-            -819.2 * m.b + m.ty,
-            819.2 * m.a + m.tx,
-            819.2 * m.b + m.ty,
-        );
-    } else {
-        const m = style.matrix;
-        const r = Math.max(1, Math.hypot(819.2 * m.a, 819.2 * m.b));
-        grad = ctx.createRadialGradient(
-            m.tx + style.focal_point * 819.2 * m.a,
-            m.ty + style.focal_point * 819.2 * m.b,
-            0,
-            m.tx,
-            m.ty,
-            r,
-        );
-    }
-    for (const s of style.stops) {
-        grad.addColorStop(Math.max(0, Math.min(1, s.ratio)), rgbaCss(s.color));
-    }
+    const grad = buildCanvasGradient(ctx, style, localSpace);
     if (localSpace) {
         ctxMap.set(style, grad);
     }
     return grad;
+}
+
+function buildEdgeClampedCanvas(
+    source: HTMLCanvasElement,
+): { canvas: HTMLCanvasElement; pad: number } | null {
+    if (typeof document === "undefined" || source.width <= 0 || source.height <= 0) {
+        return null;
+    }
+    const w = source.width;
+    const h = source.height;
+    const pad = 16;
+    const out = document.createElement("canvas");
+    out.width = w + pad * 2;
+    out.height = h + pad * 2;
+    const octx = out.getContext("2d");
+    if (!octx) {
+        return null;
+    }
+    octx.imageSmoothingEnabled = false;
+    octx.drawImage(source, pad, pad);
+    octx.drawImage(source, 0, 0, w, 1, pad, 0, w, pad);
+    octx.drawImage(source, 0, h - 1, w, 1, pad, pad + h, w, pad);
+    octx.drawImage(source, 0, 0, 1, h, 0, pad, pad, h);
+    octx.drawImage(source, w - 1, 0, 1, h, pad + w, pad, pad, h);
+    octx.drawImage(source, 0, 0, 1, 1, 0, 0, pad, pad);
+    octx.drawImage(source, w - 1, 0, 1, 1, pad + w, 0, pad, pad);
+    octx.drawImage(source, 0, h - 1, 1, 1, 0, pad + h, pad, pad);
+    octx.drawImage(source, w - 1, h - 1, 1, 1, pad + w, pad + h, pad, pad);
+    return { canvas: out, pad };
 }
 
 function hasRgbOrAdditiveTransform(ct: ProxyColorTransform): boolean {
@@ -748,6 +930,7 @@ export class CanvasAudioBridge {
     #ctx: CanvasRenderingContext2D | null = null;
     #shapes: Map<number, StoredShape> = new Map();
     #bitmaps: Map<number, HTMLCanvasElement> = new Map();
+    #clampedBitmaps: Map<number, { canvas: HTMLCanvasElement; pad: number }> = new Map();
     #shapesSnapshotCache: Map<number, StoredShape> | null = null;
     #bitmapsSnapshotCache: Map<number, HTMLCanvasElement> | null = null;
     #tintCache: Map<string, HTMLCanvasElement> = new Map();
@@ -1201,6 +1384,7 @@ export class CanvasAudioBridge {
     }
 
     #invalidateTintCacheForBitmap(bitmapId: number): void {
+        this.#clampedBitmaps.delete(bitmapId);
         if (this.#tintCache.size === 0) {
             return;
         }
@@ -1215,6 +1399,7 @@ export class CanvasAudioBridge {
     clearResources(): void {
         this.#shapes.clear();
         this.#bitmaps.clear();
+        this.#clampedBitmaps.clear();
         this.#shapesSnapshotCache = null;
         this.#bitmapsSnapshotCache = null;
         this.#tintCache.clear();
@@ -1248,6 +1433,7 @@ export class CanvasAudioBridge {
     restoreResources(snapshot: BridgeResourceSnapshot): void {
         this.#shapes = new Map(snapshot.shapes);
         this.#bitmaps = new Map(snapshot.bitmaps);
+        this.#clampedBitmaps.clear();
         this.#shapesSnapshotCache = snapshot.shapes;
         this.#bitmapsSnapshotCache = snapshot.bitmaps;
         this.#tintCache.clear();
@@ -1654,36 +1840,12 @@ export class CanvasAudioBridge {
                                         true,
                                     );
                                 } else {
-                                    if (path.style.type === "radial_gradient") {
-                                        const f = Math.max(
-                                            -0.999,
-                                            Math.min(
-                                                0.999,
-                                                path.style.focal_point,
-                                            ),
-                                        );
-                                        grad = ctx.createRadialGradient(
-                                            f * 819.2,
-                                            0,
-                                            0,
-                                            0,
-                                            0,
-                                            819.2,
-                                        );
-                                    } else {
-                                        grad = ctx.createLinearGradient(
-                                            -819.2,
-                                            0,
-                                            819.2,
-                                            0,
-                                        );
-                                    }
-                                    for (const s of path.style.stops) {
-                                        grad.addColorStop(
-                                            Math.max(0, Math.min(1, s.ratio)),
-                                            rgbaCss(s.color, cmd.color_transform),
-                                        );
-                                    }
+                                    grad = buildCanvasGradient(
+                                        ctx,
+                                        path.style,
+                                        true,
+                                        cmd.color_transform,
+                                    );
                                 }
                                 ctx.fillStyle = grad;
                                 ctx.fill(rule);
@@ -1931,6 +2093,21 @@ export class CanvasAudioBridge {
         }
     }
 
+    #getOrCreateClampedCanvas(
+        bitmapId: number,
+        source: HTMLCanvasElement,
+    ): { canvas: HTMLCanvasElement; pad: number } | null {
+        const cached = this.#clampedBitmaps.get(bitmapId);
+        if (cached) {
+            return cached;
+        }
+        const built = buildEdgeClampedCanvas(source);
+        if (built) {
+            this.#clampedBitmaps.set(bitmapId, built);
+        }
+        return built;
+    }
+
     #resolveStyle(
         ctx: CanvasRenderingContext2D,
         style: ProxyFillStyle,
@@ -1949,40 +2126,12 @@ export class CanvasAudioBridge {
                 }
                 return rgbaCss(style.color, ct);
             }
-            case "linear_gradient": {
-                if (identityCt) {
-                    return getCachedIdentityGradient(ctx, style, false);
-                }
-                const m = style.matrix;
-                const x0 = -819.2 * m.a + m.tx;
-                const y0 = -819.2 * m.b + m.ty;
-                const x1 = 819.2 * m.a + m.tx;
-                const y1 = 819.2 * m.b + m.ty;
-                const grad = ctx.createLinearGradient(x0, y0, x1, y1);
-                for (const s of style.stops) {
-                    grad.addColorStop(
-                        Math.max(0, Math.min(1, s.ratio)),
-                        rgbaCss(s.color, ct),
-                    );
-                }
-                return grad;
-            }
+            case "linear_gradient":
             case "radial_gradient": {
                 if (identityCt) {
                     return getCachedIdentityGradient(ctx, style, false);
                 }
-                const m = style.matrix;
-                const r = Math.max(1, Math.hypot(819.2 * m.a, 819.2 * m.b));
-                const fx = m.tx + style.focal_point * 819.2 * m.a;
-                const fy = m.ty + style.focal_point * 819.2 * m.b;
-                const grad = ctx.createRadialGradient(fx, fy, 0, m.tx, m.ty, r);
-                for (const s of style.stops) {
-                    grad.addColorStop(
-                        Math.max(0, Math.min(1, s.ratio)),
-                        rgbaCss(s.color, ct),
-                    );
-                }
-                return grad;
+                return buildCanvasGradient(ctx, style, false, ct);
             }
             case "bitmap": {
                 const bmp = this.#bitmaps.get(style.bitmap_id);
@@ -2013,15 +2162,38 @@ export class CanvasAudioBridge {
                         patSource = tinted;
                     }
                 }
+                let pad = 0;
+                if (
+                    !style.is_repeating &&
+                    typeof document !== "undefined" &&
+                    patSource.width > 0 &&
+                    patSource.height > 0
+                ) {
+                    if (patSource === bmp) {
+                        const clamped = this.#getOrCreateClampedCanvas(
+                            style.bitmap_id,
+                            bmp,
+                        );
+                        if (clamped) {
+                            patSource = clamped.canvas;
+                            pad = clamped.pad;
+                        }
+                    } else {
+                        const clamped = buildEdgeClampedCanvas(patSource);
+                        if (clamped) {
+                            patSource = clamped.canvas;
+                            pad = clamped.pad;
+                        }
+                    }
+                }
                 const pat = ctx.createPattern(
                     patSource,
                     style.is_repeating ? "repeat" : "no-repeat",
                 );
                 if (pat && typeof DOMMatrix !== "undefined") {
                     const m = style.matrix;
-                    pat.setTransform(
-                        new DOMMatrix([m.a, m.b, m.c, m.d, m.tx, m.ty]),
-                    );
+                    const dm = new DOMMatrix([m.a, m.b, m.c, m.d, m.tx, m.ty]);
+                    pat.setTransform(pad > 0 ? dm.translate(-pad, -pad) : dm);
                 }
                 return pat;
             }

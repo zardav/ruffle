@@ -39,6 +39,7 @@ use ruffle_render::bitmap::{
 };
 use ruffle_render::commands::{Command, CommandList, RenderBlendMode};
 use ruffle_render::error::Error;
+use ruffle_render::filters::Filter;
 use ruffle_render::matrix::Matrix;
 use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle, PixelBenderShaderImpl};
 use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
@@ -202,6 +203,23 @@ impl From<swf::Matrix> for ProxyMatrix {
             b: m.b.to_f32(),
             c: m.c.to_f32(),
             d: m.d.to_f32(),
+            tx: m.tx.to_pixels() as f32,
+            ty: m.ty.to_pixels() as f32,
+        }
+    }
+}
+
+impl ProxyMatrix {
+    /// Converts an SWF `FillStyle::Bitmap` matrix (which maps bitmap pixels to twips,
+    /// so 1:1 scale has `a = 20.0, d = 20.0`) into pixel-to-pixel space (`a / 20.0 .. d / 20.0`,
+    /// `tx / 20.0, ty / 20.0`), matching upstream `render/canvas/src/lib.rs`.
+    #[inline]
+    fn from_swf_bitmap_matrix(m: swf::Matrix) -> Self {
+        Self {
+            a: m.a.to_f32() / 20.0,
+            b: m.b.to_f32() / 20.0,
+            c: m.c.to_f32() / 20.0,
+            d: m.d.to_f32() / 20.0,
             tx: m.tx.to_pixels() as f32,
             ty: m.ty.to_pixels() as f32,
         }
@@ -403,9 +421,16 @@ impl ProxyFillStyle {
                 out.push(0);
                 color.write_binary(out);
             }
-            Self::LinearGradient { matrix, stops, .. } => {
+            Self::LinearGradient {
+                matrix,
+                stops,
+                spread,
+                interpolation,
+            } => {
                 out.push(1);
                 matrix.write_binary(out);
+                let flags = (*spread & 0x03) | ((*interpolation & 0x03) << 2);
+                out.push(flags);
                 let count = stops.len().min(u16::MAX as usize) as u16;
                 out.extend_from_slice(&count.to_le_bytes());
                 for stop in &stops[..count as usize] {
@@ -417,11 +442,14 @@ impl ProxyFillStyle {
                 matrix,
                 stops,
                 focal_point,
-                ..
+                spread,
+                interpolation,
             } => {
                 out.push(2);
                 matrix.write_binary(out);
                 out.extend_from_slice(&focal_point.to_le_bytes());
+                let flags = (*spread & 0x03) | ((*interpolation & 0x03) << 2);
+                out.push(flags);
                 let count = stops.len().min(u16::MAX as usize) as u16;
                 out.extend_from_slice(&count.to_le_bytes());
                 for stop in &stops[..count as usize] {
@@ -965,6 +993,41 @@ impl ProxyRenderHandle {
 
         out
     }
+
+    /// Encodes a lightweight audio-only `RFD2` packet (header + 0 shapes/bitmaps/commands + PCM)
+    /// without draining dirty GPU resources when video rendering is disabled but audio is enabled.
+    pub fn encode_audio_only_packet(
+        &self,
+        frame_index: u32,
+        pcm_interleaved: &[f32],
+        audio_digest: u64,
+    ) -> Vec<u8> {
+        let st = self.state.lock().unwrap();
+        let mut out = Vec::with_capacity(64 + pcm_interleaved.len() * 4);
+        out.extend_from_slice(&FRAME_PACKET_MAGIC);
+        out.extend_from_slice(&st.dimensions.width.to_le_bytes());
+        out.extend_from_slice(&st.dimensions.height.to_le_bytes());
+        st.last_clear.write_binary(&mut out);
+        out.extend_from_slice(&frame_index.to_le_bytes());
+        out.extend_from_slice(&st.last_render_digest.to_le_bytes());
+        out.extend_from_slice(&audio_digest.to_le_bytes());
+        // 0 freed shapes, 0 freed bitmaps, 0 dirty shapes, 0 dirty bitmaps, 0 command bytes
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(pcm_interleaved.len() as u32).to_le_bytes());
+        let pcm_start = out.len();
+        out.resize(pcm_start + pcm_interleaved.len() * 4, 0);
+        for (&sample, dst) in pcm_interleaved
+            .iter()
+            .zip(out[pcm_start..].as_chunks_mut::<4>().0)
+        {
+            *dst = sample.to_le_bytes();
+        }
+        out
+    }
 }
 
 /// Maximum texture width/height (pixels) accepted by `ProxyRenderBackend` (matches Flash Player 11+).
@@ -990,6 +1053,7 @@ fn validate_texture_rgba_len(width: u32, height: u32) -> Result<usize, Error> {
 
 pub struct ProxyRenderBackend {
     state: Arc<Mutex<ProxyRenderState>>,
+    pending_cache_entries: Vec<(u32, BitmapCacheEntry)>,
 }
 
 impl ProxyRenderBackend {
@@ -998,7 +1062,82 @@ impl ProxyRenderBackend {
         let handle = ProxyRenderHandle {
             state: Arc::clone(&state),
         };
-        (Self { state }, handle)
+        (
+            Self {
+                state,
+                pending_cache_entries: Vec::new(),
+            },
+            handle,
+        )
+    }
+
+    fn rasterize_cache_entries_locked(
+        st: &mut ProxyRenderState,
+        entries: &[BitmapCacheEntry],
+    ) {
+        for entry in entries {
+            // Skip dead cache bitmaps whose only remaining owner was the deferred queue.
+            if Arc::strong_count(&entry.handle.0) == 1 {
+                continue;
+            }
+            let Some(id) = extract_bitmap_id(&entry.handle) else {
+                continue;
+            };
+            let (width, height) = match st.bitmaps.get(&id) {
+                Some(bmp) if bmp.width > 0 && bmp.height > 0 => (bmp.width, bmp.height),
+                _ => continue,
+            };
+            let converted_cache = convert_command_list(&entry.commands);
+            let pixel_count = (width as usize) * (height as usize);
+            let mut dst_rgba = vec![0u8; pixel_count * 4];
+            if entry.clear.a > 0 {
+                let a = u16::from(entry.clear.a);
+                let pr = ((u16::from(entry.clear.r) * a + 127) / 255) as u8;
+                let pg = ((u16::from(entry.clear.g) * a + 127) / 255) as u8;
+                let pb = ((u16::from(entry.clear.b) * a + 127) / 255) as u8;
+                let px = [pr, pg, pb, entry.clear.a];
+                for chunk in dst_rgba.as_chunks_mut::<4>().0 {
+                    chunk.copy_from_slice(&px);
+                }
+            }
+            let bounds = PixelRegion::for_whole_size(width, height);
+            {
+                let mut canvas = SoftCanvas::new(width, height, bounds, &mut dst_rgba);
+                rasterize_commands(
+                    &mut canvas,
+                    &converted_cache,
+                    &st.shapes,
+                    &st.bitmaps,
+                    ProxyMatrix::identity(),
+                    BlendMode::Normal as u8,
+                );
+            }
+            if !entry.filters.is_empty() {
+                apply_filters_to_premul_rgba(width, height, &mut dst_rgba, &entry.filters);
+            }
+            if let Some(bmp) = st.bitmaps.get_mut(&id) {
+                bmp.rgba = dst_rgba;
+                st.dirty_bitmaps.insert(id);
+            }
+        }
+    }
+
+    fn flush_pending_cache_entries(&mut self) {
+        if self.pending_cache_entries.is_empty() {
+            return;
+        }
+        // Take ownership before locking `self.state` so dropping the `BitmapCacheEntry`
+        // handles happens AFTER unlocking `self.state` (avoiding re-entrant deadlock).
+        let pending = std::mem::take(&mut self.pending_cache_entries);
+        let live: Vec<BitmapCacheEntry> = pending
+            .into_iter()
+            .filter_map(|(_, entry)| (Arc::strong_count(&entry.handle.0) > 1).then_some(entry))
+            .collect();
+        if !live.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            Self::rasterize_cache_entries_locked(&mut st, &live);
+        }
+        drop(live);
     }
 
     fn convert_fill_style(
@@ -1087,7 +1226,7 @@ impl ProxyRenderBackend {
                     .unwrap_or(0);
                 ProxyFillStyle::Bitmap {
                     bitmap_id: bmp_id,
-                    matrix: (*matrix).into(),
+                    matrix: ProxyMatrix::from_swf_bitmap_matrix(*matrix),
                     is_smoothed: *is_smoothed,
                     is_repeating: *is_repeating,
                 }
@@ -2385,6 +2524,368 @@ fn rasterize_commands_inner(
     }
 }
 
+
+// ============================================================================
+// Deterministic CPU Flash 8 Filters (Blur, Glow, DropShadow, ColorMatrix)
+// ============================================================================
+
+/// Fast O(W*H) separable 1D box blur pass on an RGBA f32 buffer (values in 0..=255),
+/// supporting fractional Flash blur widths with zero out-of-bounds padding.
+fn box_blur_rgba_1d(
+    src: &[f32],
+    dst: &mut [f32],
+    width: usize,
+    height: usize,
+    blur_size: f32,
+    horizontal: bool,
+) {
+    if blur_size <= 1.0 || width == 0 || height == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let half = (blur_size - 1.0) * 0.5;
+    let r = half.floor().max(0.0) as isize;
+    let frac = (half - (r as f32)).clamp(0.0, 1.0);
+    let inv_w = 1.0 / blur_size;
+
+    let (outer, inner) = if horizontal {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut p0 = vec![0.0f32; inner + 1];
+    let mut p1 = vec![0.0f32; inner + 1];
+    let mut p2 = vec![0.0f32; inner + 1];
+    let mut p3 = vec![0.0f32; inner + 1];
+
+    for o in 0..outer {
+        p0[0] = 0.0;
+        p1[0] = 0.0;
+        p2[0] = 0.0;
+        p3[0] = 0.0;
+        for i in 0..inner {
+            let idx = if horizontal {
+                (o * width + i) * 4
+            } else {
+                (i * width + o) * 4
+            };
+            p0[i + 1] = p0[i] + src[idx];
+            p1[i + 1] = p1[i] + src[idx + 1];
+            p2[i + 1] = p2[i] + src[idx + 2];
+            p3[i + 1] = p3[i] + src[idx + 3];
+        }
+        let max_i = (inner as isize) - 1;
+        for i in 0..inner {
+            let ii = i as isize;
+            let lo = (ii - r).max(0) as usize;
+            let hi = (ii + r).min(max_i) as usize;
+            let mut s0 = p0[hi + 1] - p0[lo];
+            let mut s1 = p1[hi + 1] - p1[lo];
+            let mut s2 = p2[hi + 1] - p2[lo];
+            let mut s3 = p3[hi + 1] - p3[lo];
+            if frac > 0.0 {
+                let left = ii - r - 1;
+                if left >= 0 {
+                    let li = left as usize;
+                    let lidx = if horizontal {
+                        (o * width + li) * 4
+                    } else {
+                        (li * width + o) * 4
+                    };
+                    s0 += src[lidx] * frac;
+                    s1 += src[lidx + 1] * frac;
+                    s2 += src[lidx + 2] * frac;
+                    s3 += src[lidx + 3] * frac;
+                }
+                let right = ii + r + 1;
+                if right <= max_i {
+                    let ri = right as usize;
+                    let ridx = if horizontal {
+                        (o * width + ri) * 4
+                    } else {
+                        (ri * width + o) * 4
+                    };
+                    s0 += src[ridx] * frac;
+                    s1 += src[ridx + 1] * frac;
+                    s2 += src[ridx + 2] * frac;
+                    s3 += src[ridx + 3] * frac;
+                }
+            }
+            let didx = if horizontal {
+                (o * width + i) * 4
+            } else {
+                (i * width + o) * 4
+            };
+            dst[didx] = s0 * inv_w;
+            dst[didx + 1] = s1 * inv_w;
+            dst[didx + 2] = s2 * inv_w;
+            dst[didx + 3] = s3 * inv_w;
+        }
+    }
+}
+
+/// Fast O(W*H) separable 1D box blur pass on a single-channel alpha f32 buffer (values in 0..=1).
+fn box_blur_alpha_1d(
+    src: &[f32],
+    dst: &mut [f32],
+    width: usize,
+    height: usize,
+    blur_size: f32,
+    horizontal: bool,
+) {
+    if blur_size <= 1.0 || width == 0 || height == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let half = (blur_size - 1.0) * 0.5;
+    let r = half.floor().max(0.0) as isize;
+    let frac = (half - (r as f32)).clamp(0.0, 1.0);
+    let inv_w = 1.0 / blur_size;
+
+    let (outer, inner) = if horizontal {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut prefix = vec![0.0f32; inner + 1];
+
+    for o in 0..outer {
+        prefix[0] = 0.0;
+        for i in 0..inner {
+            let idx = if horizontal {
+                o * width + i
+            } else {
+                i * width + o
+            };
+            prefix[i + 1] = prefix[i] + src[idx];
+        }
+        let max_i = (inner as isize) - 1;
+        for i in 0..inner {
+            let ii = i as isize;
+            let lo = (ii - r).max(0) as usize;
+            let hi = (ii + r).min(max_i) as usize;
+            let mut sum = prefix[hi + 1] - prefix[lo];
+            if frac > 0.0 {
+                let left = ii - r - 1;
+                if left >= 0 {
+                    let li = left as usize;
+                    let lidx = if horizontal {
+                        o * width + li
+                    } else {
+                        li * width + o
+                    };
+                    sum += src[lidx] * frac;
+                }
+                let right = ii + r + 1;
+                if right <= max_i {
+                    let ri = right as usize;
+                    let ridx = if horizontal {
+                        o * width + ri
+                    } else {
+                        ri * width + o
+                    };
+                    sum += src[ridx] * frac;
+                }
+            }
+            let didx = if horizontal {
+                o * width + i
+            } else {
+                i * width + o
+            };
+            dst[didx] = sum * inv_w;
+        }
+    }
+}
+
+#[inline]
+fn sample_alpha_bilinear(alpha: &[f32], width: usize, height: usize, x: f32, y: f32) -> f32 {
+    if x < 0.0 || y < 0.0 || x > (width.saturating_sub(1) as f32) || y > (height.saturating_sub(1) as f32) {
+        return 0.0;
+    }
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - (x0 as f32);
+    let fy = y - (y0 as f32);
+    let a00 = alpha[y0 * width + x0];
+    let a10 = alpha[y0 * width + x1];
+    let a01 = alpha[y1 * width + x0];
+    let a11 = alpha[y1 * width + x1];
+    let top = a00 + (a10 - a00) * fx;
+    let bot = a01 + (a11 - a01) * fx;
+    top + (bot - top) * fy
+}
+
+fn apply_blur_filter_cpu(width: usize, height: usize, rgba: &mut [u8], blur: &swf::BlurFilter) {
+    let passes = blur.num_passes().min(15) as usize;
+    let bx = blur.blur_x.to_f32().clamp(0.0, 255.0);
+    let by = blur.blur_y.to_f32().clamp(0.0, 255.0);
+    if passes == 0 || (bx <= 1.0 && by <= 1.0) {
+        return;
+    }
+    let mut a: Vec<f32> = rgba.iter().map(|&b| f32::from(b)).collect();
+    let mut b = vec![0.0f32; a.len()];
+    for _ in 0..passes {
+        if bx > 1.0 {
+            box_blur_rgba_1d(&a, &mut b, width, height, bx, true);
+            std::mem::swap(&mut a, &mut b);
+        }
+        if by > 1.0 {
+            box_blur_rgba_1d(&a, &mut b, width, height, by, false);
+            std::mem::swap(&mut a, &mut b);
+        }
+    }
+    for (dst, &val) in rgba.iter_mut().zip(a.iter()) {
+        *dst = val.clamp(0.0, 255.0).round() as u8;
+    }
+}
+
+fn apply_glow_like_filter_cpu(
+    width: usize,
+    height: usize,
+    rgba: &mut [u8],
+    glow: &swf::GlowFilter,
+    offset_x: f32,
+    offset_y: f32,
+) {
+    let passes = glow.num_passes().min(15) as usize;
+    let bx = glow.blur_x.to_f32().clamp(0.0, 255.0);
+    let by = glow.blur_y.to_f32().clamp(0.0, 255.0);
+    let px_count = width * height;
+    let mut alpha_a = vec![0.0f32; px_count];
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        alpha_a[i] = f32::from(px[3]) / 255.0;
+    }
+    if passes > 0 && (bx > 1.0 || by > 1.0) {
+        let mut alpha_b = vec![0.0f32; px_count];
+        for _ in 0..passes {
+            if bx > 1.0 {
+                box_blur_alpha_1d(&alpha_a, &mut alpha_b, width, height, bx, true);
+                std::mem::swap(&mut alpha_a, &mut alpha_b);
+            }
+            if by > 1.0 {
+                box_blur_alpha_1d(&alpha_a, &mut alpha_b, width, height, by, false);
+                std::mem::swap(&mut alpha_a, &mut alpha_b);
+            }
+        }
+    }
+
+    let c_r = f32::from(glow.color.r) / 255.0;
+    let c_g = f32::from(glow.color.g) / 255.0;
+    let c_b = f32::from(glow.color.b) / 255.0;
+    let c_a = f32::from(glow.color.a) / 255.0;
+    let strength = glow.strength.to_f32().max(0.0);
+    let inner = glow.is_inner();
+    let knockout = glow.is_knockout();
+    let composite_source = glow.composite_source();
+    let has_offset = offset_x.abs() > 1e-4 || offset_y.abs() > 1e-4;
+
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            let blur_val = if has_offset {
+                sample_alpha_bilinear(&alpha_a, width, height, (x as f32) + offset_x, (y as f32) + offset_y)
+            } else {
+                alpha_a[idx]
+            };
+            let off = idx * 4;
+            let dest_r = f32::from(rgba[off]) / 255.0;
+            let dest_g = f32::from(rgba[off + 1]) / 255.0;
+            let dest_b = f32::from(rgba[off + 2]) / 255.0;
+            let dest_a = f32::from(rgba[off + 3]) / 255.0;
+
+            let (out_r, out_g, out_b, out_a) = if inner {
+                let alpha = c_a * ((1.0 - blur_val) * strength).clamp(0.0, 1.0);
+                if knockout || !composite_source {
+                    let f = alpha * dest_a;
+                    (c_r * f, c_g * f, c_b * f, f)
+                } else {
+                    let f = alpha * dest_a;
+                    let inv = 1.0 - alpha;
+                    (
+                        c_r * f + dest_r * inv,
+                        c_g * f + dest_g * inv,
+                        c_b * f + dest_b * inv,
+                        f + dest_a * inv,
+                    )
+                }
+            } else {
+                let alpha = c_a * (blur_val * strength).clamp(0.0, 1.0);
+                if knockout {
+                    let f = alpha * (1.0 - dest_a);
+                    (c_r * f, c_g * f, c_b * f, f)
+                } else if composite_source {
+                    let f = alpha * (1.0 - dest_a);
+                    (
+                        c_r * f + dest_r,
+                        c_g * f + dest_g,
+                        c_b * f + dest_b,
+                        f + dest_a,
+                    )
+                } else {
+                    (c_r * alpha, c_g * alpha, c_b * alpha, alpha)
+                }
+            };
+
+            rgba[off] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[off + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[off + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[off + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn apply_color_matrix_filter_cpu(rgba: &mut [u8], cm: &swf::ColorMatrixFilter) {
+    if cm.impotent() {
+        return;
+    }
+    let m = &cm.matrix;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let sa = f32::from(px[3]) / 255.0;
+        let (sr, sg, sb) = if sa > 0.0 {
+            (
+                (f32::from(px[0]) / 255.0) / sa,
+                (f32::from(px[1]) / 255.0) / sa,
+                (f32::from(px[2]) / 255.0) / sa,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let nr = (m[0] * sr + m[1] * sg + m[2] * sb + m[3] * sa + m[4] / 255.0).clamp(0.0, 1.0);
+        let ng = (m[5] * sr + m[6] * sg + m[7] * sb + m[8] * sa + m[9] / 255.0).clamp(0.0, 1.0);
+        let nb = (m[10] * sr + m[11] * sg + m[12] * sb + m[13] * sa + m[14] / 255.0).clamp(0.0, 1.0);
+        let na = (m[15] * sr + m[16] * sg + m[17] * sb + m[18] * sa + m[19] / 255.0).clamp(0.0, 1.0);
+        px[0] = (nr * na * 255.0).round() as u8;
+        px[1] = (ng * na * 255.0).round() as u8;
+        px[2] = (nb * na * 255.0).round() as u8;
+        px[3] = (na * 255.0).round() as u8;
+    }
+}
+
+fn apply_filters_to_premul_rgba(width: u32, height: u32, rgba: &mut [u8], filters: &[Filter]) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return;
+    }
+    for filter in filters {
+        match filter {
+            Filter::BlurFilter(blur) => apply_blur_filter_cpu(w, h, rgba, blur),
+            Filter::GlowFilter(glow) => apply_glow_like_filter_cpu(w, h, rgba, glow, 0.0, 0.0),
+            Filter::DropShadowFilter(ds) => {
+                let distance = ds.distance.to_f32();
+                let angle = ds.angle.to_f32();
+                let ox = -libm::cosf(angle) * distance;
+                let oy = -libm::sinf(angle) * distance;
+                apply_glow_like_filter_cpu(w, h, rgba, &ds.inner_glow_filter(), ox, oy);
+            }
+            Filter::ColorMatrixFilter(cm) => apply_color_matrix_filter_cpu(rgba, cm),
+            _ => {}
+        }
+    }
+}
+
 impl RenderBackend for ProxyRenderBackend {
     fn viewport_dimensions(&self) -> ViewportDimensions {
         self.state.lock().unwrap().dimensions
@@ -2466,6 +2967,7 @@ impl RenderBackend for ProxyRenderBackend {
         _quality: StageQuality,
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        self.flush_pending_cache_entries();
         let id = extract_bitmap_id(&handle)?;
         let converted = convert_command_list(&commands);
 
@@ -2521,61 +3023,37 @@ impl RenderBackend for ProxyRenderBackend {
         commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) {
-        if !cache_entries.is_empty() {
-            // Borrow `&cache_entries` while holding `st` so dropping `BitmapHandle` / `ShapeHandle`
-            // inside `cache_entries` happens AFTER releasing `self.state` (avoiding re-entrant deadlock).
-            // NOTE: `entry.filters` (BlurFilter, GlowFilter, DropShadowFilter, ColorMatrixFilter,
-            // BevelFilter) are intentionally deferred in the software rasterizer — shapes with
-            // `cacheAsBitmap` rasterize deterministically across all browsers, rendered unfiltered.
-            let mut st = self.state.lock().unwrap();
-            for entry in &cache_entries {
-                let Some(id) = extract_bitmap_id(&entry.handle) else {
-                    continue;
-                };
-                let (width, height) = match st.bitmaps.get(&id) {
-                    Some(bmp) if bmp.width > 0 && bmp.height > 0 => (bmp.width, bmp.height),
-                    _ => continue,
-                };
-                let converted_cache = convert_command_list(&entry.commands);
-                let pixel_count = (width as usize) * (height as usize);
-                let mut dst_rgba = vec![0u8; pixel_count * 4];
-                if entry.clear.a > 0 {
-                    let a = u16::from(entry.clear.a);
-                    let pr = ((u16::from(entry.clear.r) * a + 127) / 255) as u8;
-                    let pg = ((u16::from(entry.clear.g) * a + 127) / 255) as u8;
-                    let pb = ((u16::from(entry.clear.b) * a + 127) / 255) as u8;
-                    let px = [pr, pg, pb, entry.clear.a];
-                    for chunk in dst_rgba.as_chunks_mut::<4>().0 {
-                        chunk.copy_from_slice(&px);
-                    }
-                }
-                let bounds = PixelRegion::for_whole_size(width, height);
-                {
-                    let mut canvas = SoftCanvas::new(width, height, bounds, &mut dst_rgba);
-                    rasterize_commands(
-                        &mut canvas,
-                        &converted_cache,
-                        &st.shapes,
-                        &st.bitmaps,
-                        ProxyMatrix::identity(),
-                        BlendMode::Normal as u8,
-                    );
-                }
-                if let Some(bmp) = st.bitmaps.get_mut(&id) {
-                    bmp.rgba = dst_rgba;
-                    st.dirty_bitmaps.insert(id);
-                }
-            }
-        }
-
         // On-demand `render_frame_rgba()` capture runs before the `render_no_draw` short-circuit
         // so even an empty stage with `cacheAsBitmap` updates still captures its clear color.
         let (capturing_rgba, suppress_submit) = {
             let st = self.state.lock().unwrap();
             (st.capture_rgba_commands, st.suppress_frame_submit)
         };
+
+        // On headless fast-forward / Run-Ahead / rollback frames (`render == false`), defer
+        // `cacheAsBitmap` CPU rasterization and Flash 8 filter passes until a frame is actually
+        // rendered or read via `render_offscreen` (`BitmapData.draw`). Preserves 100% bit-exact
+        // pixels while eliminating CPU rasterization overhead on skipped frames.
         if !capturing_rgba && suppress_submit {
+            for entry in cache_entries {
+                if let Some(id) = extract_bitmap_id(&entry.handle) {
+                    self.pending_cache_entries.retain(|(eid, _)| *eid != id);
+                    self.pending_cache_entries.push((id, entry));
+                }
+            }
+            if self.pending_cache_entries.len() > 64 {
+                self.pending_cache_entries
+                    .retain(|(_, entry)| Arc::strong_count(&entry.handle.0) > 1);
+            }
             return;
+        }
+
+        self.flush_pending_cache_entries();
+        if !cache_entries.is_empty() {
+            // Borrow `&cache_entries` while holding `st` so dropping `BitmapHandle` / `ShapeHandle`
+            // inside `cache_entries` happens AFTER releasing `self.state` (avoiding re-entrant deadlock).
+            let mut st = self.state.lock().unwrap();
+            Self::rasterize_cache_entries_locked(&mut st, &cache_entries);
         }
 
         let clear_proxy: ProxyColor = clear.into();
@@ -2663,6 +3141,7 @@ impl RenderBackend for ProxyRenderBackend {
         let Some(id) = extract_bitmap_id(handle) else {
             return Ok(());
         };
+        self.pending_cache_entries.retain(|(eid, _)| *eid != id);
         let rgba_bmp = bitmap.to_rgba();
         let src_w = rgba_bmp.width() as usize;
         let src = rgba_bmp.data();

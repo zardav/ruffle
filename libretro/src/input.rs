@@ -24,7 +24,8 @@ use crate::ffi::{
     RETRO_DEVICE_ID_POINTER_X, RETRO_DEVICE_ID_POINTER_Y, RETRO_DEVICE_INDEX_ANALOG_LEFT,
     RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD_ARROWS,
     RETRO_DEVICE_JOYPAD_MOUSE_CURSOR, RETRO_DEVICE_JOYPAD_WASD, RETRO_DEVICE_MOUSE,
-    RETRO_DEVICE_NONE, RETRO_DEVICE_POINTER, RetroControllerDescription, RetroControllerInfo,
+    RETRO_DEVICE_NONE, RETRO_DEVICE_POINTER, RETROKMOD_ALT, RETROKMOD_CTRL, RETROKMOD_META,
+    RETROKMOD_SHIFT, RetroControllerDescription, RetroControllerInfo,
     RetroInputDescriptor, RetroInputStateT,
 };
 use crate::options::{CoreOptions, P2PadPreset, PadPreset, VirtualCursorMode};
@@ -410,7 +411,13 @@ impl InputManager {
     }
 
     /// Enqueues a physical keyboard event from `RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK`.
-    pub fn push_keyboard_event(&mut self, down: bool, keycode: c_uint, character: u32) {
+    pub fn push_keyboard_event(
+        &mut self,
+        down: bool,
+        keycode: c_uint,
+        character: u32,
+        key_modifiers: u16,
+    ) {
         if let Some((code, key, location)) = map_retro_key(keycode) {
             if down {
                 self.queued_keyboard.push(ReplayInputEvent::KeyDown {
@@ -426,7 +433,59 @@ impl InputManager {
                 });
             }
         }
-        if down && character >= 0x20 && character != 0x7f && char::from_u32(character).is_some() {
+        if !down {
+            return;
+        }
+        let ctrl = (key_modifiers & (RETROKMOD_CTRL | RETROKMOD_META)) != 0;
+        let shift = (key_modifiers & RETROKMOD_SHIFT) != 0;
+        let alt = (key_modifiers & RETROKMOD_ALT) != 0;
+
+        let text_control: Option<u8> = match keycode {
+            8 => Some(if ctrl { 21 } else { 20 }), // Backspace / BackspaceWord
+            13 | 271 => Some(22),                  // Enter / NumpadEnter
+            127 => Some(if ctrl { 24 } else { 23 }), // Delete / DeleteWord
+            276 => Some(match (shift, ctrl) {
+                (false, false) => 0,  // MoveLeft
+                (false, true) => 1,   // MoveLeftWord
+                (true, false) => 8,   // SelectLeft
+                (true, true) => 9,    // SelectLeftWord
+            }),
+            275 => Some(match (shift, ctrl) {
+                (false, false) => 4,  // MoveRight
+                (false, true) => 5,   // MoveRightWord
+                (true, false) => 12,  // SelectRight
+                (true, true) => 13,   // SelectRightWord
+            }),
+            278 => Some(match (shift, ctrl) {
+                (false, false) => 2,  // MoveLeftLine (Home)
+                (false, true) => 3,   // MoveLeftDocument (Ctrl+Home)
+                (true, false) => 10,  // SelectLeftLine (Shift+Home)
+                (true, true) => 11,   // SelectLeftDocument (Ctrl+Shift+Home)
+            }),
+            279 => Some(match (shift, ctrl) {
+                (false, false) => 6,  // MoveRightLine (End)
+                (false, true) => 7,   // MoveRightDocument (Ctrl+End)
+                (true, false) => 14,  // SelectRightLine (Shift+End)
+                (true, true) => 15,   // SelectRightDocument (Ctrl+Shift+End)
+            }),
+            97 if ctrl && !alt => Some(16),  // Ctrl+A -> SelectAll
+            99 if ctrl && !alt => Some(17),  // Ctrl+C -> Copy
+            118 if ctrl && !alt => Some(18), // Ctrl+V -> Paste
+            120 if ctrl && !alt => Some(19), // Ctrl+X -> Cut
+            _ => None,
+        };
+
+        if let Some(code) = text_control {
+            self.queued_keyboard.push(ReplayInputEvent::TextControl { code });
+            return;
+        }
+
+        if !ctrl
+            && !alt
+            && character >= 0x20
+            && character != 0x7f
+            && char::from_u32(character).is_some()
+        {
             self.queued_keyboard.push(ReplayInputEvent::TextInput {
                 codepoint: character,
             });
@@ -505,8 +564,15 @@ impl InputManager {
             let ay_l = unsafe { poll(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y) };
             let ax_r = unsafe { poll(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X) };
             let ay_r = unsafe { poll(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y) };
-            let raw_x = if ax_l.abs() >= ax_r.abs() { ax_l } else { ax_r };
-            let raw_y = if ay_l.abs() >= ay_r.abs() { ay_l } else { ay_r };
+            // Pick the more deflected stick as a coherent (X, Y) pair so left-stick X
+            // never combines with right-stick Y.
+            let l_mag2 = i64::from(ax_l) * i64::from(ax_l) + i64::from(ay_l) * i64::from(ay_l);
+            let r_mag2 = i64::from(ax_r) * i64::from(ax_r) + i64::from(ay_r) * i64::from(ay_r);
+            let (raw_x, raw_y) = if l_mag2 >= r_mag2 {
+                (ax_l, ay_l)
+            } else {
+                (ax_r, ay_r)
+            };
             let fx = (f32::from(raw_x) / 32767.0).clamp(-1.0, 1.0);
             let fy = (f32::from(raw_y) / 32767.0).clamp(-1.0, 1.0);
             let dz = options.analog_deadzone;

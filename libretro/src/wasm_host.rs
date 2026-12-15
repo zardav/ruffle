@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use crate::input::InputSnapshot;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use wasmtime::{Config, Engine, Extern, ExternType, Func, Instance, Memory, Module, OptLevel, Store, TypedFunc, format_err};
 
 const SAVESTATE_MAGIC: [u8; 4] = *b"RLRS";
@@ -28,7 +28,7 @@ struct CompiledRuntime {
     module: Module,
 }
 
-static RUNTIME_CACHE: OnceLock<Result<Arc<CompiledRuntime>, String>> = OnceLock::new();
+static RUNTIME_CACHE: Mutex<Option<Arc<CompiledRuntime>>> = Mutex::new(None);
 
 #[cfg(has_embedded_det_vm_wasm)]
 const EMBEDDED_WASM_BYTES: &[u8] = include_bytes!(env!("EMBEDDED_DET_VM_WASM_PATH"));
@@ -62,26 +62,25 @@ fn load_wasm_bytes(system_dir: Option<&Path>) -> Result<Vec<u8>, String> {
 }
 
 fn get_or_compile_runtime(system_dir: Option<&Path>) -> Result<Arc<CompiledRuntime>, String> {
-    // If cached successfully, return immediately.
-    if let Some(Ok(rt)) = RUNTIME_CACHE.get() {
+    let mut guard = RUNTIME_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(ref rt) = *guard {
         return Ok(Arc::clone(rt));
     }
+    // Never cache transient errors (e.g. before system_dir is available); only store Ok.
     let wasm_bytes = load_wasm_bytes(system_dir)?;
-    let init_res = RUNTIME_CACHE.get_or_init(|| {
-        let mut config = Config::new();
-        config.cranelift_opt_level(OptLevel::Speed);
-        // Canonicalize IEEE-754 NaN bit patterns across x86_64 and ARM64 CPUs
-        // so raw WASM linear memory hashes stay bit-identical across architectures.
-        config.cranelift_nan_canonicalization(true);
-        let engine = Engine::new(&config).map_err(|e| format!("Wasmtime Engine init failed: {e}"))?;
-        let module = Module::from_binary(&engine, &wasm_bytes)
-            .map_err(|e| format!("Failed to compile ruffle_det_vm.wasm: {e}"))?;
-        Ok(Arc::new(CompiledRuntime { engine, module }))
-    });
-    match init_res {
-        Ok(rt) => Ok(Arc::clone(rt)),
-        Err(e) => Err(e.clone()),
-    }
+    let mut config = Config::new();
+    config.cranelift_opt_level(OptLevel::Speed);
+    // Canonicalize IEEE-754 NaN bit patterns across x86_64 and ARM64 CPUs
+    // so raw WASM linear memory hashes stay bit-identical across architectures.
+    config.cranelift_nan_canonicalization(true);
+    let engine = Engine::new(&config).map_err(|e| format!("Wasmtime Engine init failed: {e}"))?;
+    let module = Module::from_binary(&engine, &wasm_bytes)
+        .map_err(|e| format!("Failed to compile ruffle_det_vm.wasm: {e}"))?;
+    let rt = Arc::new(CompiledRuntime { engine, module });
+    *guard = Some(Arc::clone(&rt));
+    Ok(rt)
 }
 
 /// Configuration for booting a Flash movie inside the Wasmtime deterministic VM.
@@ -127,6 +126,7 @@ struct WasmExports {
     destroy: TypedFunc<(), ()>,
     step_frame_empty: TypedFunc<u32, i32>,
     step_frame_bin: TypedFunc<(u32, u32, u32), i32>,
+    step_frame_bin_ex: TypedFunc<(u32, u32, u32, u32), i32>,
     render_current_frame: TypedFunc<(), i32>,
     render_frame_rgba: TypedFunc<(), i32>,
     prepare_for_snapshot: TypedFunc<(), ()>,
@@ -140,6 +140,7 @@ struct WasmExports {
     stage_height: TypedFunc<(), u32>,
     logical_state_hash: TypedFunc<(), u64>,
     sol_count: TypedFunc<(), u32>,
+    sol_digest: TypedFunc<(), u64>,
     set_max_timeout_checks: TypedFunc<u32, ()>,
 }
 
@@ -161,6 +162,7 @@ impl WasmExports {
             destroy: instance.get_typed_func(&mut *store, "det_vm_destroy").map_err(|_| get("det_vm_destroy"))?,
             step_frame_empty: instance.get_typed_func(&mut *store, "det_vm_step_frame_empty").map_err(|_| get("det_vm_step_frame_empty"))?,
             step_frame_bin: instance.get_typed_func(&mut *store, "det_vm_step_frame_bin").map_err(|_| get("det_vm_step_frame_bin"))?,
+            step_frame_bin_ex: instance.get_typed_func(&mut *store, "det_vm_step_frame_bin_ex").map_err(|_| get("det_vm_step_frame_bin_ex"))?,
             render_current_frame: instance.get_typed_func(&mut *store, "det_vm_render_current_frame").map_err(|_| get("det_vm_render_current_frame"))?,
             render_frame_rgba: instance.get_typed_func(&mut *store, "det_vm_render_frame_rgba").map_err(|_| get("det_vm_render_frame_rgba"))?,
             prepare_for_snapshot: instance.get_typed_func(&mut *store, "det_vm_prepare_for_snapshot").map_err(|_| get("det_vm_prepare_for_snapshot"))?,
@@ -174,6 +176,7 @@ impl WasmExports {
             stage_height: instance.get_typed_func(&mut *store, "det_vm_stage_height").map_err(|_| get("det_vm_stage_height"))?,
             logical_state_hash: instance.get_typed_func(&mut *store, "det_vm_logical_state_hash").map_err(|_| get("det_vm_logical_state_hash"))?,
             sol_count: instance.get_typed_func(&mut *store, "det_vm_sol_count").map_err(|_| get("det_vm_sol_count"))?,
+            sol_digest: instance.get_typed_func(&mut *store, "det_vm_sol_digest").map_err(|_| get("det_vm_sol_digest"))?,
             set_max_timeout_checks: instance.get_typed_func(&mut *store, "det_vm_set_max_timeout_checks").map_err(|_| get("det_vm_set_max_timeout_checks"))?,
         })
     }
@@ -435,6 +438,19 @@ impl WasmVmHost {
         self.exports.sol_count.call(&mut self.store, ()).unwrap_or(0)
     }
 
+    pub fn sol_digest(&mut self) -> u64 {
+        self.exports.sol_digest.call(&mut self.store, ()).unwrap_or(0)
+    }
+
+    /// Marks all shapes and bitmaps dirty inside the VM so a freshly created/reset
+    /// hardware GPU renderer re-uploads every live resource on the next rendered frame.
+    pub fn post_restore_sync(&mut self) -> Result<(), String> {
+        self.exports
+            .post_restore_sync
+            .call(&mut self.store, ())
+            .map_err(|e| format!("WASM trap in post_restore_sync: {e}"))
+    }
+
     pub fn memory_len(&self) -> usize {
         self.exports.memory.data(&self.store).len()
     }
@@ -492,20 +508,45 @@ impl WasmVmHost {
         inputs: &[ReplayInputEvent],
         render: bool,
     ) -> Result<Vec<u8>, String> {
-        let render_flag = u32::from(render);
-        let ok = if inputs.is_empty() {
+        self.step_frame_ex(inputs, render, render)
+    }
+
+    /// Advances one deterministic frame with independent video and audio emission flags.
+    ///
+    /// When `render_video == false` and `render_audio == true`, skips vector rendering and
+    /// `cacheAsBitmap` rasterization while still emitting exact 44.1 kHz stereo PCM audio.
+    pub fn step_frame_ex(
+        &mut self,
+        inputs: &[ReplayInputEvent],
+        render_video: bool,
+        render_audio: bool,
+    ) -> Result<Vec<u8>, String> {
+        let rv = u32::from(render_video);
+        let ra = u32::from(render_audio);
+        let ok = if inputs.is_empty() && render_video == render_audio {
             self.exports
                 .step_frame_empty
-                .call(&mut self.store, render_flag)
+                .call(&mut self.store, rv)
                 .map_err(|e| format!("WASM trap in step_frame_empty: {e}"))?
+        } else if inputs.is_empty() {
+            self.exports
+                .step_frame_bin_ex
+                .call(&mut self.store, (0, 0, rv, ra))
+                .map_err(|e| format!("WASM trap in step_frame_bin_ex: {e}"))?
         } else {
             let batch = encode_input_batch(inputs);
             let ptr = Self::write_guest_buf(&mut self.store, &self.exports, &batch)?;
-            let res = self
-                .exports
-                .step_frame_bin
-                .call(&mut self.store, (ptr, batch.len() as u32, render_flag))
-                .map_err(|e| format!("WASM trap in step_frame_bin: {e}"))?;
+            let res = if render_video == render_audio {
+                self.exports
+                    .step_frame_bin
+                    .call(&mut self.store, (ptr, batch.len() as u32, rv))
+                    .map_err(|e| format!("WASM trap in step_frame_bin: {e}"))?
+            } else {
+                self.exports
+                    .step_frame_bin_ex
+                    .call(&mut self.store, (ptr, batch.len() as u32, rv, ra))
+                    .map_err(|e| format!("WASM trap in step_frame_bin_ex: {e}"))?
+            };
             Self::free_guest_buf(&mut self.store, &self.exports, ptr, batch.len() as u32);
             res
         };
@@ -562,23 +603,33 @@ impl WasmVmHost {
     pub fn serialize_size_bound(&self) -> usize {
         let cur = self.exports.memory.data(&self.store).len();
         let high_water = self.max_seen_mem_len.max(cur);
-        // Worst-case raw delta is ~current memory + 4 bytes per 4 KB page header + envelope.
-        let page_overhead = (high_water / 4096 + 16) * 8 + 4096;
-        (high_water + page_overhead + 1024 * 1024).max(8 * 1024 * 1024)
+        // RetroArch's Rewind ring buffer queries `retro_serialize_size()` once at startup
+        // and fixes its slot size for the entire session. Reserve generous headroom above
+        // initial linear memory (2x high-water + 16 MiB, floor 32 MiB) so mid-game heap
+        // growth (e.g. level/bitmap allocation) never overflows pre-allocated Rewind slots.
+        let grown_budget = high_water.saturating_mul(2).saturating_add(16 * 1024 * 1024);
+        let page_overhead = (grown_budget / 4096 + 16) * 8 + 4096;
+        grown_budget.saturating_add(page_overhead).max(32 * 1024 * 1024)
     }
 
     /// Serializes the complete deterministic VM state into a compact `RLRS` v1 T0 page-delta
     /// envelope directly into `dst`. Returns the exact number of bytes written.
+    ///
+    /// When `fast_savestate` is `true` (e.g. RetroArch Rewind, Run-Ahead, or Rollback Netplay),
+    /// skips full GC compaction (`prepare_for_snapshot`) to keep snapshotting sub-millisecond.
     pub fn serialize_into(
         &mut self,
         dst: &mut [u8],
         input_snapshot: InputSnapshot,
         compress: bool,
+        fast_savestate: bool,
     ) -> Result<usize, String> {
-        self.exports
-            .prepare_for_snapshot
-            .call(&mut self.store, ())
-            .map_err(|e| format!("WASM trap in prepare_for_snapshot: {e}"))?;
+        if !fast_savestate {
+            self.exports
+                .prepare_for_snapshot
+                .call(&mut self.store, ())
+                .map_err(|e| format!("WASM trap in prepare_for_snapshot: {e}"))?;
+        }
 
         let frame_index = self.frame_index();
         let mem = self.exports.memory.data(&self.store);

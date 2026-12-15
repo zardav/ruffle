@@ -293,6 +293,35 @@ pub unsafe extern "C" fn det_vm_step_frame_bin(
     }
 }
 
+/// Advances the VM by one deterministic frame with independent video and audio output flags.
+///
+/// # Safety
+/// `batch_ptr`..`batch_ptr + batch_len` must be valid readable WASM memory when `batch_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn det_vm_step_frame_bin_ex(
+    batch_ptr: *const u8,
+    batch_len: u32,
+    render_video: u32,
+    render_audio: u32,
+) -> i32 {
+    let batch = unsafe { slice_from_raw(batch_ptr, batch_len) };
+    let mut slot = SLOT.lock().unwrap();
+    let Some(vm) = slot.vm.as_mut() else {
+        slot.set_error("VM not initialized");
+        return 0;
+    };
+    match vm.step_frame_bin_with_flags(batch, render_video != 0, render_audio != 0) {
+        Ok(pkt) => {
+            slot.set_out(pkt);
+            1
+        }
+        Err(e) => {
+            slot.set_error(e);
+            0
+        }
+    }
+}
+
 /// Re-renders the current frame without advancing simulation time.
 /// Writes an `RFD2` frame packet (empty PCM) to `last_out`.
 #[unsafe(no_mangle)]
@@ -501,6 +530,16 @@ pub extern "C" fn det_vm_sol_count() -> u32 {
         .vm
         .as_ref()
         .map_or(0, |vm| vm.sol_count() as u32)
+}
+
+/// Returns a cached deterministic xxHash64 digest over all stored `.sol` files & payloads.
+#[unsafe(no_mangle)]
+pub extern "C" fn det_vm_sol_digest() -> u64 {
+    SLOT.lock()
+        .unwrap()
+        .vm
+        .as_ref()
+        .map_or(0, DeterministicVm::sol_digest)
 }
 
 #[unsafe(no_mangle)]

@@ -7,7 +7,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct RuffleManifest {
@@ -47,6 +51,45 @@ fn normalize_asset_path(raw: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
+}
+
+/// Resolves a manifest-referenced relative path strictly within `base_dir`,
+/// rejecting absolute paths, Windows drive prefixes, empty paths, and `..` traversal.
+fn resolve_safe_relative_path(base_dir: &Path, raw: &str) -> Result<(String, PathBuf), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Manifest path cannot be empty".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(format!("Manifest path must be relative: `{trimmed}`"));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut clean_parts: Vec<&str> = Vec::new();
+    let mut joined = base_dir.to_path_buf();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("Invalid UTF-8 in manifest path: `{trimmed}`"))?;
+                if s.is_empty() || s.contains(':') {
+                    return Err(format!("Unsafe manifest path segment `{s}` in `{trimmed}`"));
+                }
+                clean_parts.push(s);
+                joined.push(seg);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Path traversal or absolute component rejected in manifest path: `{trimmed}`"
+                ));
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        return Err(format!("Manifest path resolves to empty path: `{trimmed}`"));
+    }
+    Ok((clean_parts.join("/"), joined))
 }
 
 fn compute_save_path(
@@ -114,9 +157,17 @@ fn load_from_zip(
     let mut archive =
         zip::ZipArchive::new(cursor).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
 
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP archive exceeds maximum allowed entry count ({} > {MAX_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
+
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|e| format!("ZIP entry {i} error: {e}"))?;
         if file.is_dir() {
@@ -129,9 +180,18 @@ fn load_from_zip(
         if norm.is_empty() || norm.contains("..") {
             continue;
         }
-        let mut buf = Vec::with_capacity(file.size().min(64 * 1024 * 1024) as usize);
-        file.read_to_end(&mut buf)
+        let remaining_total = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_bytes);
+        let max_for_entry = MAX_ZIP_ENTRY_BYTES.min(remaining_total);
+        let mut buf = Vec::with_capacity(file.size().min(max_for_entry).min(1024 * 1024) as usize);
+        file.take(max_for_entry.saturating_add(1))
+            .read_to_end(&mut buf)
             .map_err(|e| format!("Failed reading ZIP entry {norm}: {e}"))?;
+        if (buf.len() as u64) > max_for_entry {
+            return Err(format!(
+                "ZIP entry `{norm}` exceeds safety decompression limit (entry max {MAX_ZIP_ENTRY_BYTES} B, total max {MAX_ZIP_TOTAL_BYTES} B)"
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
         entries.insert(norm, buf);
     }
 
@@ -240,17 +300,13 @@ fn load_from_manifest(
         .and_then(Path::parent)
         .ok_or_else(|| ".ruffle manifest requires a filesystem path to resolve assets".to_string())?;
 
-    let swf_path = base_dir.join(&manifest.swf);
+    let (_swf_key, swf_path) = resolve_safe_relative_path(base_dir, &manifest.swf)?;
     let swf_bytes = std::fs::read(&swf_path)
         .map_err(|e| format!("Failed to read SWF {}: {e}", swf_path.display()))?;
 
     let mut virtual_assets = BTreeMap::new();
     for rel in &manifest.assets {
-        let norm = normalize_asset_path(rel);
-        if norm.is_empty() || norm.contains("..") {
-            continue;
-        }
-        let asset_path = base_dir.join(&norm);
+        let (norm, asset_path) = resolve_safe_relative_path(base_dir, rel)?;
         if let Ok(bytes) = std::fs::read(&asset_path) {
             virtual_assets.insert(norm, bytes);
         }

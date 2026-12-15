@@ -22,11 +22,15 @@ pub enum Rfd2FillStyle {
     Color(Color),
     LinearGradient {
         matrix: Matrix,
+        spread: u8,
+        interpolation: u8,
         stops: Vec<Rfd2GradientStop>,
     },
     RadialGradient {
         matrix: Matrix,
         focal_point: f32,
+        spread: u8,
+        interpolation: u8,
         stops: Vec<Rfd2GradientStop>,
     },
     Bitmap {
@@ -251,20 +255,31 @@ impl<'a> Reader<'a> {
             0 => Ok(Rfd2FillStyle::Color(self.read_color()?)),
             1 => {
                 let matrix = self.read_matrix()?;
+                let flags = self.read_u8()?;
+                let spread = flags & 3;
+                let interpolation = (flags >> 2) & 3;
                 let count = self.read_u16()? as usize;
-                let mut stops = Vec::with_capacity(count);
+                let mut stops = Vec::with_capacity(count.min(256));
                 for _ in 0..count {
                     let ratio = self.read_f32()?;
                     let color = self.read_color()?;
                     stops.push(Rfd2GradientStop { ratio, color });
                 }
-                Ok(Rfd2FillStyle::LinearGradient { matrix, stops })
+                Ok(Rfd2FillStyle::LinearGradient {
+                    matrix,
+                    spread,
+                    interpolation,
+                    stops,
+                })
             }
             2 => {
                 let matrix = self.read_matrix()?;
                 let focal_point = self.read_f32()?;
+                let flags = self.read_u8()?;
+                let spread = flags & 3;
+                let interpolation = (flags >> 2) & 3;
                 let count = self.read_u16()? as usize;
-                let mut stops = Vec::with_capacity(count);
+                let mut stops = Vec::with_capacity(count.min(256));
                 for _ in 0..count {
                     let ratio = self.read_f32()?;
                     let color = self.read_color()?;
@@ -273,6 +288,8 @@ impl<'a> Reader<'a> {
                 Ok(Rfd2FillStyle::RadialGradient {
                     matrix,
                     focal_point,
+                    spread,
+                    interpolation,
                     stops,
                 })
             }
@@ -425,7 +442,7 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
     let audio_digest = r.read_u64()?;
 
     let freed_shape_count = r.read_u32()? as usize;
-    let mut freed_shapes = Vec::with_capacity(if decode_video { freed_shape_count } else { 0 });
+    let mut freed_shapes = Vec::with_capacity(if decode_video { freed_shape_count.min(4096) } else { 0 });
     for _ in 0..freed_shape_count {
         let id = r.read_u32()?;
         if decode_video {
@@ -434,7 +451,7 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
     }
 
     let freed_bitmap_count = r.read_u32()? as usize;
-    let mut freed_bitmaps = Vec::with_capacity(if decode_video { freed_bitmap_count } else { 0 });
+    let mut freed_bitmaps = Vec::with_capacity(if decode_video { freed_bitmap_count.min(4096) } else { 0 });
     for _ in 0..freed_bitmap_count {
         let id = r.read_u32()?;
         if decode_video {
@@ -443,11 +460,11 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
     }
 
     let dirty_shape_count = r.read_u32()? as usize;
-    let mut dirty_shapes = Vec::with_capacity(if decode_video { dirty_shape_count } else { 0 });
+    let mut dirty_shapes = Vec::with_capacity(if decode_video { dirty_shape_count.min(4096) } else { 0 });
     for _ in 0..dirty_shape_count {
         let id = r.read_u32()?;
         let path_count = r.read_u32()? as usize;
-        let mut paths = Vec::with_capacity(if decode_video { path_count } else { 0 });
+        let mut paths = Vec::with_capacity(if decode_video { path_count.min(4096) } else { 0 });
         for _ in 0..path_count {
             let tag = r.read_u8()?;
             match tag {
@@ -492,7 +509,7 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
     }
 
     let dirty_bitmap_count = r.read_u32()? as usize;
-    let mut dirty_bitmaps = Vec::with_capacity(if decode_video { dirty_bitmap_count } else { 0 });
+    let mut dirty_bitmaps = Vec::with_capacity(if decode_video { dirty_bitmap_count.min(4096) } else { 0 });
     for _ in 0..dirty_bitmap_count {
         let id = r.read_u32()?;
         let bw = r.read_u32()?;
@@ -519,7 +536,8 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
     };
 
     let pcm_count = r.read_u32()? as usize;
-    let pcm_bytes = r.read_bytes(pcm_count.saturating_mul(4))?;
+    let pcm_byte_len = pcm_count.checked_mul(4).ok_or_else(|| "RFD2 PCM sample count overflow".to_string())?;
+    let pcm_bytes = r.read_bytes(pcm_byte_len)?;
     let mut pcm_stereo_i16 = Vec::with_capacity(pcm_count);
     for chunk in pcm_bytes.as_chunks::<4>().0 {
         let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);

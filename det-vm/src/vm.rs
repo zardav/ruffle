@@ -311,6 +311,17 @@ impl DeterministicVm {
         Ok(self.step_frame(&inputs, render))
     }
 
+    /// Fast-path frame step with independent video and audio emission flags.
+    pub fn step_frame_bin_with_flags(
+        &mut self,
+        batch_bytes: &[u8],
+        render_video: bool,
+        render_audio: bool,
+    ) -> Result<Vec<u8>, String> {
+        let inputs = decode_input_batch(batch_bytes)?;
+        Ok(self.step_frame_with_flags(&inputs, render_video, render_audio))
+    }
+
     /// High-throughput headless batch step advancing `total_frames` logical frames in one call.
     /// `packed_schedule` format:
     /// `[entry_count: u32 LE]` followed by `entry_count` strictly-ascending entries of
@@ -458,6 +469,19 @@ impl DeterministicVm {
     /// When `render` is `true`, returns an encoded `RFD2` binary frame packet for the host
     /// canvas/WebAudio bridge; when `false`, skips draw & packet encoding for fast-forward/rollback.
     pub fn step_frame(&mut self, inputs: &[ReplayInputEvent], render: bool) -> Vec<u8> {
+        self.step_frame_with_flags(inputs, render, render)
+    }
+
+    /// Advances the VM by exactly 1 deterministic logical frame with independent video and
+    /// audio output flags. When `render_video == false && render_audio == true`, skips video
+    /// rendering and `cacheAsBitmap` rasterization while still returning an audio-only `RFD2`
+    /// packet containing exact stereo 44.1 kHz PCM samples.
+    pub fn step_frame_with_flags(
+        &mut self,
+        inputs: &[ReplayInputEvent],
+        render_video: bool,
+        render_audio: bool,
+    ) -> Vec<u8> {
         let dt_ms = 1000.0 / self.effective_fps;
 
         if self.record_events {
@@ -478,11 +502,11 @@ impl DeterministicVm {
                     lock.handle_event(player_ev);
                 }
             }
-            if !render {
+            if !render_video {
                 self.render_handle.set_suppress_frame_submit(true);
             }
-            lock.step_frame(dt_ms, render);
-            if !render {
+            lock.step_frame(dt_ms, render_video);
+            if !render_video {
                 self.render_handle.set_suppress_frame_submit(false);
             }
             self.last_frame_hit_op_limit = lock.deterministic_execution_timed_out();
@@ -498,13 +522,16 @@ impl DeterministicVm {
             self.navigator_handle.poll_tasks();
         }
 
-        let (pcm, audio_digest) = self.audio_handle.mix_frame(dt_ms, render);
+        let (pcm, audio_digest) = self.audio_handle.mix_frame(dt_ms, render_audio);
         self.frame_index = self.frame_index.saturating_add(1);
         self.prepared_snapshot_frame = None;
 
-        let packet = if render {
+        let packet = if render_video {
             self.render_handle
                 .encode_frame_packet(self.frame_index, pcm, audio_digest)
+        } else if render_audio {
+            self.render_handle
+                .encode_audio_only_packet(self.frame_index, pcm, audio_digest)
         } else {
             Vec::new()
         };
@@ -694,6 +721,11 @@ impl DeterministicVm {
 
     pub fn sol_count(&self) -> usize {
         self.last_sol_count
+    }
+
+    /// Returns a fast cached deterministic xxHash64 digest over all stored `.sol` keys & payloads.
+    pub fn sol_digest(&self) -> u64 {
+        self.storage_handle.hash_sols(self.config.seed).1
     }
 
     pub fn export_sols(&mut self) -> Vec<(String, Vec<u8>)> {
