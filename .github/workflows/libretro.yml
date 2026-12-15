@@ -46,43 +46,61 @@ jobs:
         run: >
           cargo build --release --target wasm32-unknown-unknown
           -p ruffle_det_vm --no-default-features --features wasm_c_abi
-      - name: Verify ruffle_det_vm.wasm has ZERO host imports
+      - name: Audit ruffle_det_vm.wasm imports (only dead-code __wbindgen_* allowed)
         run: |
           python3 - <<'PY'
           from pathlib import Path
           data = Path("target/wasm32-unknown-unknown/release/ruffle_det_vm.wasm").read_bytes()
           assert data[:4] == bytes([0, 97, 115, 109]), "Not a valid WASM binary"
+          def read_u32(buf, pos):
+              val = 0
+              shift = 0
+              while True:
+                  b = buf[pos]
+                  pos += 1
+                  val |= (b & 0x7f) << shift
+                  if (b & 0x80) == 0:
+                      return val, pos
+                  shift += 7
+          def read_str(buf, pos):
+              n, pos = read_u32(buf, pos)
+              return buf[pos:pos+n].decode("utf-8"), pos + n
           pos = 8
-          imports = 0
+          imports = []
           while pos < len(data):
               sec_id = data[pos]
               pos += 1
-              # LEB128 section size
-              size = 0
-              shift = 0
-              while True:
-                  b = data[pos]
-                  pos += 1
-                  size |= (b & 0x7f) << shift
-                  if (b & 0x80) == 0:
-                      break
-                  shift += 7
-              if sec_id == 2:  # Import section
-                  # Read import count
-                  cnt = 0
-                  s = 0
-                  p = pos
-                  while True:
-                      b = data[p]
+              size, pos = read_u32(data, pos)
+              sec_end = pos + size
+              if sec_id == 2:
+                  cnt, p = read_u32(data, pos)
+                  for _ in range(cnt):
+                      mod, p = read_str(data, p)
+                      name, p = read_str(data, p)
+                      kind = data[p]
                       p += 1
-                      cnt |= (b & 0x7f) << s
-                      if (b & 0x80) == 0:
-                          break
-                      s += 7
-                  imports = cnt
-              pos += size
-          print(f"ruffle_det_vm.wasm size={len(data)} bytes, import_count={imports}")
-          assert imports == 0, f"Expected 0 WASM host imports, found {imports}!"
+                      if kind == 0:  # func typeidx
+                          _, p = read_u32(data, p)
+                      elif kind == 1:  # table
+                          p += 1
+                          flags, p = read_u32(data, p)
+                          _, p = read_u32(data, p)
+                          if flags & 1:
+                              _, p = read_u32(data, p)
+                      elif kind == 2:  # mem
+                          flags, p = read_u32(data, p)
+                          _, p = read_u32(data, p)
+                          if flags & 1:
+                              _, p = read_u32(data, p)
+                      elif kind == 3:  # global
+                          p += 2
+                      imports.append((mod, name, kind))
+              pos = sec_end
+          print(f"ruffle_det_vm.wasm size={len(data)} bytes, import_count={len(imports)}")
+          for mod, name, kind in imports:
+              print(f"  import kind={kind}: {mod}::{name}")
+              assert mod.startswith("__wbindgen_"), f"Forbidden WASM import {mod}::{name}"
+              assert kind == 0, f"Unexpected non-func import {mod}::{name}"
           PY
       - name: Upload ruffle_det_vm.wasm artifact
         uses: actions/upload-artifact@v4

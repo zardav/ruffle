@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use crate::input::InputSnapshot;
 use std::sync::{Arc, OnceLock};
-use wasmtime::{Config, Engine, Instance, Memory, Module, OptLevel, Store, TypedFunc};
+use wasmtime::{Config, Engine, Extern, ExternType, Func, Instance, Memory, Module, OptLevel, Store, TypedFunc, format_err};
 
 const SAVESTATE_MAGIC: [u8; 4] = *b"RLRS";
 const SAVESTATE_VERSION: u8 = 1;
@@ -302,7 +302,36 @@ impl WasmVmHost {
 
     fn instantiate(runtime: &CompiledRuntime) -> Result<(Store<()>, WasmExports), String> {
         let mut store = Store::new(&runtime.engine, ());
-        let instance = Instance::new(&mut store, &runtime.module, &[])
+        // `ruffle_core` transitively references dead-code `wasm-bindgen` / `web-time`
+        // placeholders that are never invoked under `deterministic_strict`. Bind any
+        // such unreachable `__wbindgen_*` imports to loud deterministic trap stubs so
+        // zero upstream `ruffle_core` edits are required and any accidental call traps.
+        let mut imports: Vec<Extern> = Vec::new();
+        for imp in runtime.module.imports() {
+            let module_name = imp.module().to_string();
+            let field_name = imp.name().to_string();
+            if !module_name.starts_with("__wbindgen_") {
+                return Err(format!(
+                    "Unexpected non-wbindgen WASM import `{module_name}::{field_name}` in deterministic guest"
+                ));
+            }
+            match imp.ty() {
+                ExternType::Func(func_ty) => {
+                    let trap_fn = Func::new(&mut store, func_ty, move |_caller, _params, _results| {
+                        Err(format_err!(
+                            "Unreachable JS import `{module_name}::{field_name}` invoked inside deterministic WASM sandbox"
+                        ))
+                    });
+                    imports.push(Extern::Func(trap_fn));
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported WASM import kind for `{module_name}::{field_name}`: {other:?}"
+                    ));
+                }
+            }
+        }
+        let instance = Instance::new(&mut store, &runtime.module, &imports)
             .map_err(|e| format!("Failed to instantiate ruffle_det_vm.wasm: {e}"))?;
         let exports = WasmExports::resolve(&mut store, &instance)?;
         Ok((store, exports))
