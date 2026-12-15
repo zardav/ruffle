@@ -61,6 +61,7 @@ use std::sync::{Mutex, OnceLock};
 const SAVE_RAM_CAPACITY: usize = 256 * 1024;
 const SAVE_RAM_MAGIC: [u8; 4] = *b"RSOL";
 
+#[derive(Default)]
 struct Callbacks {
     env: RetroEnvironmentT,
     video: RetroVideoRefreshT,
@@ -69,20 +70,6 @@ struct Callbacks {
     input_poll: RetroInputPollT,
     input_state: RetroInputStateT,
     log: Option<unsafe extern "C" fn(level: c_uint, fmt: *const c_char, ...)>,
-}
-
-impl Default for Callbacks {
-    fn default() -> Self {
-        Self {
-            env: None,
-            video: None,
-            audio_sample: None,
-            audio_batch: None,
-            input_poll: None,
-            input_state: None,
-            log: None,
-        }
-    }
 }
 
 struct CoreState {
@@ -269,31 +256,31 @@ impl CoreState {
         let scale = self.options.internal_scale;
         let quality = self.options.quality;
 
-        if self.hw_context_type == RETRO_HW_CONTEXT_VULKAN {
-            if let Some(env) = self.callbacks.env {
-                let mut iface_ptr: *const RetroHwRenderInterfaceVulkan = ptr::null();
-                let ok = unsafe {
-                    env(
-                        RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE,
-                        (&raw mut iface_ptr).cast::<c_void>(),
-                    )
-                };
-                if ok && !iface_ptr.is_null() {
-                    match unsafe { create_vulkan_renderer(iface_ptr, w, h, scale, quality) } {
-                        Ok(vk_renderer) => {
-                            self.renderer = ActiveRenderer::Vulkan(vk_renderer);
-                            self.log_msg(
-                                RETRO_LOG_INFO,
-                                "Initialized wgpu Vulkan hardware renderer successfully",
-                            );
-                            return;
-                        }
-                        Err(e) => {
-                            self.log_msg(
-                                RETRO_LOG_WARN,
-                                &format!("Vulkan wgpu init failed ({e}); falling back to SoftCanvas CPU"),
-                            );
-                        }
+        if self.hw_context_type == RETRO_HW_CONTEXT_VULKAN
+            && let Some(env) = self.callbacks.env
+        {
+            let mut iface_ptr: *const RetroHwRenderInterfaceVulkan = ptr::null();
+            let ok = unsafe {
+                env(
+                    RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE,
+                    (&raw mut iface_ptr).cast::<c_void>(),
+                )
+            };
+            if ok && !iface_ptr.is_null() {
+                match unsafe { create_vulkan_renderer(iface_ptr, w, h, scale, quality) } {
+                    Ok(vk_renderer) => {
+                        self.renderer = ActiveRenderer::Vulkan(Box::new(vk_renderer));
+                        self.log_msg(
+                            RETRO_LOG_INFO,
+                            "Initialized wgpu Vulkan hardware renderer successfully",
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.log_msg(
+                            RETRO_LOG_WARN,
+                            &format!("Vulkan wgpu init failed ({e}); falling back to SoftCanvas CPU"),
+                        );
                     }
                 }
             }
@@ -316,7 +303,7 @@ impl CoreState {
                 )
             } {
                 Ok(gl_renderer) => {
-                    self.renderer = ActiveRenderer::OpenGl(gl_renderer);
+                    self.renderer = ActiveRenderer::OpenGl(Box::new(gl_renderer));
                     self.log_msg(
                         RETRO_LOG_INFO,
                         "Initialized wgpu OpenGL hardware renderer successfully",
@@ -476,8 +463,8 @@ pub unsafe extern "C" fn retro_get_system_av_info(info: *mut RetroSystemAvInfo) 
         } else {
             1
         };
-        let out_w = w.saturating_mul(scale).min(4096).max(1);
-        let out_h = h.saturating_mul(scale).min(4096).max(1);
+        let out_w = w.saturating_mul(scale).clamp(1, 4096);
+        let out_h = h.saturating_mul(scale).clamp(1, 4096);
         let aspect = (w as f32) / (h.max(1) as f32);
         unsafe {
             (*info) = RetroSystemAvInfo {
@@ -798,7 +785,7 @@ pub extern "C" fn retro_run() {
                     batch_cb(rfd2.pcm_stereo_i16.as_ptr(), frames);
                 }
             } else if let Some(sample_cb) = state.callbacks.audio_sample {
-                for pair in rfd2.pcm_stereo_i16.chunks_exact(2) {
+                for pair in rfd2.pcm_stereo_i16.as_chunks::<2>().0 {
                     unsafe { sample_cb(pair[0], pair[1]) };
                 }
             }

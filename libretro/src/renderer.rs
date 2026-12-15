@@ -325,7 +325,7 @@ fn register_rfd2_shape<T: RenderTarget>(
 
     let distilled = DistilledShape {
         paths: draw_paths,
-        shape_bounds: bounds.clone(),
+        shape_bounds: bounds,
         edge_bounds: bounds,
         id: (shape.id & 0xffff) as u16,
     };
@@ -1347,7 +1347,7 @@ impl SoftwareFramebuffer {
         self.width = width;
         self.height = height;
 
-        for (dst, src) in self.pixels.iter_mut().zip(rgba.chunks_exact(4)) {
+        for (dst, src) in self.pixels.iter_mut().zip(rgba.as_chunks::<4>().0) {
             *dst = (u32::from(src[0]) << 16) | (u32::from(src[1]) << 8) | u32::from(src[2]);
         }
 
@@ -1380,9 +1380,9 @@ impl SoftwareFramebuffer {
 
 /// Unified active video renderer (Hardware Vulkan, Hardware OpenGL, or Software CPU).
 pub enum ActiveRenderer {
-    Vulkan(WgpuPacketRenderer<LibretroVulkanTarget>),
+    Vulkan(Box<WgpuPacketRenderer<LibretroVulkanTarget>>),
     #[cfg(not(target_os = "macos"))]
-    OpenGl(WgpuPacketRenderer<LibretroGlTarget>),
+    OpenGl(Box<WgpuPacketRenderer<LibretroGlTarget>>),
     Software(SoftwareFramebuffer),
 }
 

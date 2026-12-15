@@ -174,12 +174,10 @@ unsafe extern "C" fn mock_video(
     let total_bytes = pitch * (height as usize);
     let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), total_bytes) };
     f.last_video_hash = xxhash64(slice, 0x5246_5649);
-    let first_px = if slice.len() >= 4 {
-        &slice[0..4]
-    } else {
-        &[]
-    };
-    f.last_video_non_uniform = slice.chunks_exact(4).any(|px| px != first_px);
+    let pixels = slice.as_chunks::<4>().0;
+    f.last_video_non_uniform = pixels
+        .first()
+        .is_some_and(|first| pixels.iter().any(|px| px != first));
 }
 
 unsafe extern "C" fn mock_audio_batch(data: *const i16, frames: usize) -> usize {

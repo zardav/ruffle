@@ -521,7 +521,7 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
     let pcm_count = r.read_u32()? as usize;
     let pcm_bytes = r.read_bytes(pcm_count.saturating_mul(4))?;
     let mut pcm_stereo_i16 = Vec::with_capacity(pcm_count);
-    for chunk in pcm_bytes.chunks_exact(4) {
+    for chunk in pcm_bytes.as_chunks::<4>().0 {
         let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let clamped = if sample.is_finite() {
             sample.clamp(-1.0, 1.0)

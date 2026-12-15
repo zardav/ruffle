@@ -45,7 +45,7 @@ fn load_wasm_bytes(system_dir: Option<&Path>) -> Result<Vec<u8>, String> {
     #[cfg(has_embedded_det_vm_wasm)]
     {
         let _ = system_dir;
-        return Ok(EMBEDDED_WASM_BYTES.to_vec());
+        Ok(EMBEDDED_WASM_BYTES.to_vec())
     }
 
     #[cfg(not(has_embedded_det_vm_wasm))]
