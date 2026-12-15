@@ -768,24 +768,31 @@ pub extern "C" fn retro_run() {
             }
         };
 
-        let decode_video = video_enabled && is_hw;
-        let rfd2 = match decode_rfd2_packet(&packet_bytes, decode_video) {
-            Ok(f) => f,
-            Err(e) => {
-                state.log_msg(RETRO_LOG_ERROR, &format!("RFD2 decode error: {e}"));
-                return;
+        let rfd2 = if !packet_bytes.is_empty() {
+            let decode_video = video_enabled && is_hw;
+            match decode_rfd2_packet(&packet_bytes, decode_video) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    state.log_msg(RETRO_LOG_ERROR, &format!("RFD2 decode error: {e}"));
+                    return;
+                }
             }
+        } else {
+            None
         };
 
         // 1. Submit deterministic 44.1 kHz stereo PCM audio
-        if audio_enabled && !rfd2.pcm_stereo_i16.is_empty() {
-            let frames = rfd2.pcm_stereo_i16.len() / 2;
+        if audio_enabled
+            && let Some(ref frame) = rfd2
+            && !frame.pcm_stereo_i16.is_empty()
+        {
+            let frames = frame.pcm_stereo_i16.len() / 2;
             if let Some(batch_cb) = state.callbacks.audio_batch {
                 unsafe {
-                    batch_cb(rfd2.pcm_stereo_i16.as_ptr(), frames);
+                    batch_cb(frame.pcm_stereo_i16.as_ptr(), frames);
                 }
             } else if let Some(sample_cb) = state.callbacks.audio_sample {
-                for pair in rfd2.pcm_stereo_i16.as_chunks::<2>().0 {
+                for pair in frame.pcm_stereo_i16.as_chunks::<2>().0 {
                     unsafe { sample_cb(pair[0], pair[1]) };
                 }
             }
@@ -804,7 +811,13 @@ pub extern "C" fn retro_run() {
             } = &mut *state;
             match renderer {
                 ActiveRenderer::Vulkan(vk_r) => {
-                    let (out_w, out_h) = vk_r.render_rfd2(&rfd2, cursor);
+                    let Some(ref frame) = rfd2 else {
+                        if let Some(vcb) = video_cb {
+                            unsafe { vcb(ptr::null(), 0, 0, 0) };
+                        }
+                        return;
+                    };
+                    let (out_w, out_h) = vk_r.render_rfd2(frame, cursor);
                     if *last_geometry != (out_w, out_h) {
                         *last_geometry = (out_w, out_h);
                         if let Some(env) = env_cb {
@@ -826,7 +839,13 @@ pub extern "C" fn retro_run() {
                 }
                 #[cfg(not(target_os = "macos"))]
                 ActiveRenderer::OpenGl(gl_r) => {
-                    let (out_w, out_h) = gl_r.render_rfd2(&rfd2, cursor);
+                    let Some(ref frame) = rfd2 else {
+                        if let Some(vcb) = video_cb {
+                            unsafe { vcb(ptr::null(), 0, 0, 0) };
+                        }
+                        return;
+                    };
+                    let (out_w, out_h) = gl_r.render_rfd2(frame, cursor);
                     if *last_geometry != (out_w, out_h) {
                         *last_geometry = (out_w, out_h);
                         if let Some(env) = env_cb {

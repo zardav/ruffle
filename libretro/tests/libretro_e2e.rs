@@ -220,7 +220,7 @@ unsafe extern "C" fn mock_input_state(
 
 fn setup_frontend(save_dir: Option<&Path>) {
     {
-        let mut f = fe().lock().unwrap();
+        let mut f = fe().lock().unwrap_or_else(|e| e.into_inner());
         *f = MockFrontend {
             save_dir: save_dir.map(|p| CString::new(p.to_str().unwrap()).unwrap()),
             av_mask: RETRO_AV_ENABLE_VIDEO | RETRO_AV_ENABLE_AUDIO,
@@ -661,9 +661,6 @@ fn test_6_strict_performance_gates() {
 #[test]
 fn test_7_cdylib_dynamic_loading_smoke() {
     // Locate the compiled cdylib next to the test binary (`target/release/libruffle_det_libretro.so`/`.dylib`/`.dll`)
-    let exe = std::env::current_exe().unwrap();
-    let deps_dir = exe.parent().unwrap();
-    let profile_dir = deps_dir.parent().unwrap();
     let lib_name = if cfg!(target_os = "windows") {
         "ruffle_det_libretro.dll"
     } else if cfg!(target_os = "macos") {
@@ -671,11 +668,23 @@ fn test_7_cdylib_dynamic_loading_smoke() {
     } else {
         "libruffle_det_libretro.so"
     };
-    let lib_path = profile_dir.join(lib_name);
-    if !lib_path.is_file() {
-        println!("[DYLIB SKIP] {} not built yet (build with `cargo build --release` first)", lib_path.display());
-        return;
+    let manifest_release = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("release")
+        .join(lib_name);
+    let exe = std::env::current_exe().unwrap();
+    let mut candidates = vec![manifest_release];
+    for anc in exe.ancestors().skip(1) {
+        candidates.push(anc.join(lib_name));
     }
+    let Some(lib_path) = candidates.into_iter().find(|p| p.is_file()) else {
+        assert!(
+            std::env::var("CI").is_err(),
+            "Expected compiled Libretro cdylib ({lib_name}) to exist in CI!"
+        );
+        println!("[DYLIB SKIP] {lib_name} not built yet (build with `cargo build --release` first)");
+        return;
+    };
 
     unsafe {
         let lib = libloading::Library::new(&lib_path).expect("dlopen libretro core");
