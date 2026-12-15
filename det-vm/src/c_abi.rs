@@ -42,6 +42,9 @@ impl HostSlot {
     }
 }
 
+// SAFETY: `c_abi` only compiles on single-threaded `wasm32-unknown-unknown`.
+unsafe impl Send for HostSlot {}
+
 static SLOT: Mutex<HostSlot> = Mutex::new(HostSlot::new());
 
 #[derive(Deserialize)]
@@ -194,9 +197,7 @@ pub unsafe extern "C" fn det_vm_create(
     let seed = u64::from(cfg.seed_lo) | (u64::from(cfg.seed_hi) << 32);
     crate::wasm_entropy::seed_det_entropy(seed);
 
-    let det_cfg = DeterministicConfig::new(
-        seed,
-        cfg.start_epoch_ms,
+    let det_cfg = DeterministicConfig::new(seed, cfg.start_epoch_ms).with_fixed_fps(
         if cfg.fixed_fps.is_finite() && cfg.fixed_fps > 0.0 {
             Some(cfg.fixed_fps)
         } else {
