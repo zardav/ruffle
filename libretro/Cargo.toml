@@ -1,0 +1,40 @@
+[workspace]
+
+[package]
+name = "ruffle_det_libretro"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Deterministic Ruffle Flash Player Libretro core with embedded Wasmtime VM, instant save states/rewind/netplay, and hardware Vulkan/OpenGL rendering via wgpu"
+publish = false
+
+[lib]
+name = "ruffle_det_libretro"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ruffle_det_vm = { path = "../det-vm", default-features = false }
+ruffle_render = { path = "../render", features = ["tessellator", "wgpu"] }
+ruffle_render_wgpu = { path = "../render/wgpu" }
+swf = { path = "../swf" }
+wgpu = { version = "30.0.2", features = ["naga-ir"] }
+wgpu-hal = "30.0.2"
+ash = "0.38.0"
+glow = "0.17.0"
+wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha2 = "0.10.9"
+bytemuck = "1.25.0"
+futures = "0.3.32"
+
+[dev-dependencies]
+libloading = "0.8"
+tempfile = "3.27.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "unwind"

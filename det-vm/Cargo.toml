@@ -31,10 +31,15 @@ async-channel = { workspace = true }
 encoding_rs = { workspace = true }
 indexmap = { workspace = true }
 
+[features]
+default = ["wasm_bindgen_api"]
+wasm_bindgen_api = ["dep:wasm-bindgen", "dep:console_error_panic_hook"]
+wasm_c_abi = []
+
 [target.'cfg(target_family = "wasm")'.dependencies]
-wasm-bindgen = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
 getrandom = "0.4"
-console_error_panic_hook = "0.1.7"
+console_error_panic_hook = { version = "0.1.7", optional = true }
 
 [dev-dependencies]
 png = { workspace = true }

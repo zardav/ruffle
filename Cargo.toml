@@ -40,6 +40,7 @@ members = [
     "tools/fuzzer",
     "tools/stub-report",
 ]
+exclude = ["libretro"]
 default-members = ["desktop"]
 resolver = "2"
 

@@ -1,0 +1,32 @@
+# Software Information
+display_name = "Adobe Flash (Ruffle Deterministic)"
+authors = "Ruffle Contributors"
+supported_extensions = "swf|zip|ruffle"
+corename = "Ruffle Deterministic"
+categories = "Game|Multimedia"
+license = "MIT / Apache-2.0"
+permissions = ""
+display_version = "0.8.0"
+
+# Hardware Information
+manufacturer = "Adobe / Macromedia"
+systemname = "Adobe Flash"
+systemid = "flash"
+
+# Libretro Features
+savestate = "true"
+savestate_features = "deterministic"
+cheats = "false"
+input_descriptors = "true"
+memory_descriptors = "false"
+libretro_saves = "true"
+core_options = "true"
+core_options_version = "2.0"
+load_subsystem = "false"
+supports_no_game = "false"
+single_purpose = "false"
+hw_render = "true"
+required_hw_api = "Vulkan >= 1.1 | OpenGL Core >= 3.3 | OpenGL ES >= 3.0"
+database = "Adobe - Flash"
+
+description = "Deterministic Adobe Flash Player powered by Ruffle inside an isolated Wasmtime sandbox. Supports hardware Vulkan and OpenGL rendering via wgpu with automatic CPU software fallback, instant save states, smooth rewind, run-ahead latency reduction, rollback netplay, persistent .sol saves, multi-asset .zip bundles, and full keyboard/mouse/touch/RetroPad input."

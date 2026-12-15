@@ -49,7 +49,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -3245,15 +3245,15 @@ impl NavigatorBackend for VirtualNavigatorBackend {
 /// On native targets, traces are buffered in memory only when explicitly enabled.
 #[derive(Clone)]
 pub struct CaptureLogHandle {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     enabled: Arc<AtomicBool>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     entries: Arc<Mutex<Vec<String>>>,
 }
 
 impl CaptureLogHandle {
     pub fn set_enabled(&self, #[allow(unused_variables)] enabled: bool) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             self.enabled.store(enabled, Ordering::Relaxed);
             if !enabled {
@@ -3263,12 +3263,12 @@ impl CaptureLogHandle {
     }
 
     pub fn drain(&self) -> Vec<String> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             let mut lock = self.entries.lock().unwrap();
             std::mem::take(&mut *lock)
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", feature = "wasm_bindgen_api"))]
         {
             Vec::new()
         }
@@ -3276,15 +3276,15 @@ impl CaptureLogHandle {
 }
 
 pub struct CaptureLogBackend {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     enabled: Arc<AtomicBool>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     entries: Arc<Mutex<Vec<String>>>,
 }
 
 impl CaptureLogBackend {
     pub fn new() -> (Self, CaptureLogHandle) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             let enabled = Arc::new(AtomicBool::new(false));
             let entries = Arc::new(Mutex::new(Vec::new()));
@@ -3296,7 +3296,7 @@ impl CaptureLogBackend {
                 CaptureLogHandle { enabled, entries },
             )
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", feature = "wasm_bindgen_api"))]
         {
             (Self {}, CaptureLogHandle {})
         }
@@ -3305,13 +3305,13 @@ impl CaptureLogBackend {
 
 impl LogBackend for CaptureLogBackend {
     fn avm_trace(&self, message: &str) {
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", feature = "wasm_bindgen_api"))]
         {
             if crate::wasm_api::det_has_trace_observer() {
                 crate::wasm_api::det_emit_trace(message);
             }
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             if self.enabled.load(Ordering::Relaxed) {
                 let mut lock = self.entries.lock().unwrap();
@@ -3332,15 +3332,15 @@ impl LogBackend for CaptureLogBackend {
 /// forwarded out-of-band directly to JS with zero WASM linear-memory mutations.
 #[derive(Clone)]
 pub struct CaptureFsCommandHandle {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     enabled: Arc<AtomicBool>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     entries: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl CaptureFsCommandHandle {
     pub fn set_enabled(&self, #[allow(unused_variables)] enabled: bool) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             self.enabled.store(enabled, Ordering::Relaxed);
             if !enabled {
@@ -3350,12 +3350,12 @@ impl CaptureFsCommandHandle {
     }
 
     pub fn drain(&self) -> Vec<(String, String)> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             let mut lock = self.entries.lock().unwrap();
             std::mem::take(&mut *lock)
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", feature = "wasm_bindgen_api"))]
         {
             Vec::new()
         }
@@ -3363,15 +3363,15 @@ impl CaptureFsCommandHandle {
 }
 
 pub struct CaptureFsCommandProvider {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     enabled: Arc<AtomicBool>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
     entries: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl CaptureFsCommandProvider {
     pub fn new() -> (Self, CaptureFsCommandHandle) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             let enabled = Arc::new(AtomicBool::new(false));
             let entries = Arc::new(Mutex::new(Vec::new()));
@@ -3383,7 +3383,7 @@ impl CaptureFsCommandProvider {
                 CaptureFsCommandHandle { enabled, entries },
             )
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", feature = "wasm_bindgen_api"))]
         {
             (Self {}, CaptureFsCommandHandle {})
         }
@@ -3392,13 +3392,13 @@ impl CaptureFsCommandProvider {
 
 impl FsCommandProvider for CaptureFsCommandProvider {
     fn on_fs_command(&self, command: &str, args: &str) -> bool {
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", feature = "wasm_bindgen_api"))]
         {
             if crate::wasm_api::det_has_fscommand_handler() {
                 crate::wasm_api::det_emit_fscommand(command, args);
             }
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", feature = "wasm_bindgen_api")))]
         {
             if self.enabled.load(Ordering::Relaxed) {
                 let mut lock = self.entries.lock().unwrap();

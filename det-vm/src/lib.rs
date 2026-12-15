@@ -10,4 +10,10 @@ pub mod format;
 pub mod vm;
 
 #[cfg(target_family = "wasm")]
+mod wasm_entropy;
+
+#[cfg(all(target_family = "wasm", feature = "wasm_bindgen_api"))]
 pub mod wasm_api;
+
+#[cfg(all(target_family = "wasm", feature = "wasm_c_abi"))]
+pub mod c_abi;
