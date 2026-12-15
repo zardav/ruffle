@@ -809,11 +809,17 @@ pub extern "C" fn retro_run() {
         if video_enabled {
             let video_cb = state.callbacks.video;
             let env_cb = state.callbacks.env;
-            match &mut state.renderer {
+            let CoreState {
+                renderer,
+                vm,
+                last_geometry,
+                ..
+            } = &mut *state;
+            match renderer {
                 ActiveRenderer::Vulkan(vk_r) => {
                     let (out_w, out_h) = vk_r.render_rfd2(&rfd2, cursor);
-                    if state.last_geometry != (out_w, out_h) {
-                        state.last_geometry = (out_w, out_h);
+                    if *last_geometry != (out_w, out_h) {
+                        *last_geometry = (out_w, out_h);
                         if let Some(env) = env_cb {
                             let mut geom = RetroGameGeometry {
                                 base_width: out_w,
@@ -834,8 +840,8 @@ pub extern "C" fn retro_run() {
                 #[cfg(not(target_os = "macos"))]
                 ActiveRenderer::OpenGl(gl_r) => {
                     let (out_w, out_h) = gl_r.render_rfd2(&rfd2, cursor);
-                    if state.last_geometry != (out_w, out_h) {
-                        state.last_geometry = (out_w, out_h);
+                    if *last_geometry != (out_w, out_h) {
+                        *last_geometry = (out_w, out_h);
                         if let Some(env) = env_cb {
                             let mut geom = RetroGameGeometry {
                                 base_width: out_w,
@@ -854,7 +860,7 @@ pub extern "C" fn retro_run() {
                     }
                 }
                 ActiveRenderer::Software(sw_fb) => {
-                    if let Ok((rw, rh, rgba)) = state.vm.as_mut().unwrap().render_frame_rgba() {
+                    if let Ok((rw, rh, rgba)) = vm.as_mut().unwrap().render_frame_rgba() {
                         let (pixels, w, h, pitch) = sw_fb.update_from_rgba(rw, rh, &rgba, cursor);
                         if let Some(vcb) = video_cb {
                             unsafe { vcb(pixels.as_ptr().cast::<c_void>(), w, h, pitch) };

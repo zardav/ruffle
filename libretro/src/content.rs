@@ -122,7 +122,10 @@ fn load_from_zip(
         if file.is_dir() {
             continue;
         }
-        let norm = normalize_asset_path(file.name());
+        let Ok(raw_name) = file.name() else {
+            continue;
+        };
+        let norm = normalize_asset_path(&raw_name);
         if norm.is_empty() || norm.contains("..") {
             continue;
         }

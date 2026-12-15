@@ -13,13 +13,11 @@
 //!    RGBA8 output into `RETRO_PIXEL_FORMAT_XRGB8888` when hardware contexts are disabled
 //!    or unavailable.
 
+#[cfg(not(target_os = "macos"))]
+use crate::ffi::{RetroHwGetCurrentFramebufferT, RetroHwGetProcAddressT};
 use crate::ffi::{
     RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN,
     RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN_VERSION,
-    #[cfg(not(target_os = "macos"))]
-    RetroHwGetCurrentFramebufferT,
-    #[cfg(not(target_os = "macos"))]
-    RetroHwGetProcAddressT,
     RetroHwRenderContextNegotiationInterfaceVulkan, RetroHwRenderInterfaceVulkan,
     RetroVulkanImage,
 };
@@ -1281,6 +1279,7 @@ impl OffscreenWgpuRenderer {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             },
         ))
         .map_err(|e| format!("No wgpu adapter available: {e}"))?;
