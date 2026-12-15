@@ -96,6 +96,9 @@ pub extern "C" fn det_vm_alloc(len: u32) -> *mut u8 {
 }
 
 /// Frees a buffer previously allocated by [`det_vm_alloc`].
+///
+/// # Safety
+/// `ptr` and `len` must originate from a prior [`det_vm_alloc`] call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn det_vm_free(ptr: *mut u8, len: u32) {
     if ptr.is_null() {
@@ -139,6 +142,9 @@ pub extern "C" fn det_vm_last_error_len() -> u32 {
 /// Initializes a new [`DeterministicVm`] inside WASM linear memory.
 ///
 /// Returns `1` on success, `0` on error (inspect `det_vm_last_error_*`).
+///
+/// # Safety
+/// Pointer/length pairs must reference valid initialized bytes in WASM linear memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn det_vm_create(
     config_json_ptr: *const u8,
@@ -260,6 +266,9 @@ pub extern "C" fn det_vm_step_frame_empty(render: u32) -> i32 {
 
 /// Advances the VM by one deterministic frame using a binary-encoded input batch
 /// (`encode_input_batch` wire format). Writes the resulting `RFD2` packet to `last_out`.
+///
+/// # Safety
+/// `batch_ptr`..`batch_ptr + batch_len` must be valid readable WASM memory when `batch_len > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn det_vm_step_frame_bin(
     batch_ptr: *const u8,
@@ -365,6 +374,9 @@ pub extern "C" fn det_vm_export_sols_json() -> i32 {
 }
 
 /// Replaces all `.sol` files from a JSON `Vec<(String, Vec<u8>)>` buffer.
+///
+/// # Safety
+/// `ptr`..`ptr + len` must be valid readable WASM memory when `len > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn det_vm_import_sols_json(ptr: *const u8, len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(ptr, len) };
@@ -390,6 +402,9 @@ pub unsafe extern "C" fn det_vm_import_sols_json(ptr: *const u8, len: u32) -> i3
 }
 
 /// Merges `.sol` files from a JSON `Vec<(String, Vec<u8>)>` buffer into existing storage.
+///
+/// # Safety
+/// `ptr`..`ptr + len` must be valid readable WASM memory when `len > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn det_vm_merge_sols_json(ptr: *const u8, len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(ptr, len) };

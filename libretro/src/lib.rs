@@ -1,3 +1,5 @@
+#![allow(clippy::missing_safety_doc)]
+
 //! Deterministic Ruffle Flash Player Libretro Core (`ruffle_det_libretro`).
 //!
 //! Architecture:
