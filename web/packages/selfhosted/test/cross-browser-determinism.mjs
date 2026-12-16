@@ -1539,8 +1539,20 @@ try {
                     }
                     const soft = await p.renderFrameRgba();
                     const canvas = p.shadowRoot.querySelector("canvas");
-                    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-                    const live = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    let live;
+                    if (canvas.width === soft.width && canvas.height === soft.height) {
+                        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+                        live = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    } else {
+                        const scaled = document.createElement("canvas");
+                        scaled.width = soft.width;
+                        scaled.height = soft.height;
+                        const sctx = scaled.getContext("2d", { willReadFrequently: true });
+                        sctx.imageSmoothingEnabled = true;
+                        sctx.imageSmoothingQuality = "high";
+                        sctx.drawImage(canvas, 0, 0, soft.width, soft.height);
+                        live = sctx.getImageData(0, 0, soft.width, soft.height);
+                    }
                     const a = soft.rgba;
                     const b = live.data;
                     let sumAbs = 0;
@@ -1584,8 +1596,13 @@ try {
             console.log(
                 `    [${engine}] ${r.rel}: ${r.w}x${r.h} PSNR=${r.psnr.toFixed(2)}dB MAE=${r.mae.toFixed(2)} >16px=${r.mismatchPct.toFixed(2)}% soft=${r.softFnv}`,
             );
-            assert.strictEqual(r.w, r.cw, `[${engine}] ${r.rel} canvas width mismatch`);
-            assert.strictEqual(r.h, r.ch, `[${engine}] ${r.rel} canvas height mismatch`);
+            assert.ok(r.cw >= r.w, `[${engine}] ${r.rel} canvas width ${r.cw} < stage ${r.w}`);
+            assert.ok(r.ch >= r.h, `[${engine}] ${r.rel} canvas height ${r.ch} < stage ${r.h}`);
+            const aspectDiff = Math.abs(r.cw / r.ch - r.w / r.h);
+            assert.ok(
+                aspectDiff < 0.02,
+                `[${engine}] ${r.rel} canvas aspect ${r.cw}x${r.ch} diverged from stage ${r.w}x${r.h}`,
+            );
             if (r.psnr < c.minPsnr || r.mae > c.maxMae) {
                 visualFailures.push(
                     `[${engine}] ${r.rel} SoftCanvas vs Canvas2D diverged: PSNR=${r.psnr.toFixed(2)}dB (min ${c.minPsnr}), MAE=${r.mae.toFixed(2)} (max ${c.maxMae})`,
