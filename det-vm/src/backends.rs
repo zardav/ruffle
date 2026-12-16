@@ -1980,72 +1980,200 @@ fn rasterize_polygon_scanline(
     }
     let y0 = (min_y.floor() as i32).max(canvas.clip_y0);
     let y1 = (max_y.ceil() as i32).min(canvas.clip_y1);
+    if y0 >= y1 || canvas.clip_x0 >= canvas.clip_x1 {
+        return;
+    }
     let mut crossings: Vec<(f32, i32)> = Vec::new();
 
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        crossings.clear();
-        for sp in subpaths {
-            for edge in sp.windows(2) {
-                let (x0, ey0) = edge[0];
-                let (x1, ey1) = edge[1];
-                if (ey0 <= py && ey1 > py) || (ey1 <= py && ey0 > py) {
-                    let t = (py - ey0) / (ey1 - ey0);
-                    let ix = x0 + t * (x1 - x0);
-                    let dir = if ey1 > ey0 { 1 } else { -1 };
-                    crossings.push((ix, dir));
+    if let Some(mask_buf) = write_mask.as_deref_mut() {
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            crossings.clear();
+            for sp in subpaths {
+                for edge in sp.windows(2) {
+                    let (x0, ey0) = edge[0];
+                    let (x1, ey1) = edge[1];
+                    if (ey0 <= py && ey1 > py) || (ey1 <= py && ey0 > py) {
+                        let t = (py - ey0) / (ey1 - ey0);
+                        let ix = x0 + t * (x1 - x0);
+                        let dir = if ey1 > ey0 { 1 } else { -1 };
+                        crossings.push((ix, dir));
+                    }
                 }
             }
-        }
-        if crossings.is_empty() {
-            continue;
-        }
-        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        if even_odd {
-            let mut i = 0;
-            while i + 1 < crossings.len() {
-                let sx0 = (crossings[i].0.ceil() as i32).max(canvas.clip_x0);
-                let sx1 = (crossings[i + 1].0.ceil() as i32).min(canvas.clip_x1);
-                for x in sx0..sx1 {
-                    if let Some(mask_buf) = write_mask.as_deref_mut() {
+            if even_odd {
+                let mut i = 0;
+                while i + 1 < crossings.len() {
+                    let sx0 = (crossings[i].0.ceil() as i32).max(canvas.clip_x0);
+                    let sx1 = (crossings[i + 1].0.ceil() as i32).min(canvas.clip_x1);
+                    for x in sx0..sx1 {
                         mask_buf[(y * canvas.width + x) as usize] = 1;
-                    } else {
-                        let (lx, ly) = inv_matrix
-                            .map(|inv| inv.apply(x as f32 + 0.5, py))
-                            .unwrap_or((x as f32 + 0.5, py));
-                        let (col, is_premul) = sample_fill_style(style, lx, ly, ct, bitmaps);
-                        if is_premul {
-                            canvas.blend_premul(x, y, col.r, col.g, col.b, col.a, mode);
-                        } else {
-                            canvas.blend_straight(x, y, col.r, col.g, col.b, col.a, mode);
+                    }
+                    i += 2;
+                }
+            } else {
+                let mut winding = 0i32;
+                for win in crossings.windows(2) {
+                    winding += win[0].1;
+                    if winding != 0 {
+                        let sx0 = (win[0].0.ceil() as i32).max(canvas.clip_x0);
+                        let sx1 = (win[1].0.ceil() as i32).min(canvas.clip_x1);
+                        for x in sx0..sx1 {
+                            mask_buf[(y * canvas.width + x) as usize] = 1;
                         }
                     }
                 }
-                i += 2;
+            }
+        }
+        return;
+    }
+
+    // 4-subscanline analytical horizontal coverage antialiasing: keeps exact 1.0/0.0 coverage
+    // on integer axis-aligned rects while rendering smooth edges on curved glyphs and shapes
+    // (especially Flash 8 cacheAsBitmap / filtered buttons and text) with 1 shade/blend per pixel.
+    const SUBSAMPLES: usize = 4;
+    const SUB_WEIGHT: f32 = 1.0 / (SUBSAMPLES as f32);
+    let clip_x0 = canvas.clip_x0;
+    let clip_x1 = canvas.clip_x1;
+    let clip_x0_f = clip_x0 as f32;
+    let clip_x1_f = clip_x1 as f32;
+    let row_len = (clip_x1 - clip_x0) as usize;
+    let mut row_cov = vec![0.0f32; row_len];
+
+    let accumulate_span = |xl: f32,
+                           xr: f32,
+                           row_cov: &mut [f32],
+                           dirty_min: &mut usize,
+                           dirty_max: &mut usize| {
+        let a = xl.max(clip_x0_f);
+        let b = xr.min(clip_x1_f);
+        if b <= a {
+            return;
+        }
+        let ix0 = (a.floor() as i32 - clip_x0).clamp(0, row_len as i32 - 1) as usize;
+        let last_f = b.floor();
+        let ix1 = (last_f as i32 - clip_x0).clamp(0, row_len as i32) as usize;
+        if ix0 < *dirty_min {
+            *dirty_min = ix0;
+        }
+        if ix0 == ix1 {
+            row_cov[ix0] += (b - a) * SUB_WEIGHT;
+            if ix0 + 1 > *dirty_max {
+                *dirty_max = ix0 + 1;
             }
         } else {
-            let mut winding = 0i32;
-            for win in crossings.windows(2) {
-                winding += win[0].1;
-                if winding != 0 {
-                    let sx0 = (win[0].0.ceil() as i32).max(canvas.clip_x0);
-                    let sx1 = (win[1].0.ceil() as i32).min(canvas.clip_x1);
-                    for x in sx0..sx1 {
-                        if let Some(mask_buf) = write_mask.as_deref_mut() {
-                            mask_buf[(y * canvas.width + x) as usize] = 1;
-                        } else {
-                            let (lx, ly) = inv_matrix
-                                .map(|inv| inv.apply(x as f32 + 0.5, py))
-                                .unwrap_or((x as f32 + 0.5, py));
-                            let (col, is_premul) = sample_fill_style(style, lx, ly, ct, bitmaps);
-                            if is_premul {
-                                canvas.blend_premul(x, y, col.r, col.g, col.b, col.a, mode);
-                            } else {
-                                canvas.blend_straight(x, y, col.r, col.g, col.b, col.a, mode);
-                            }
-                        }
+            let left_cov = ((clip_x0 + ix0 as i32 + 1) as f32 - a).clamp(0.0, 1.0);
+            row_cov[ix0] += left_cov * SUB_WEIGHT;
+            let mid_end = ix1.min(row_len);
+            for c in &mut row_cov[(ix0 + 1)..mid_end] {
+                *c += SUB_WEIGHT;
+            }
+            if ix1 < row_len {
+                let right_cov = (b - last_f).clamp(0.0, 1.0);
+                if right_cov > 0.0 {
+                    row_cov[ix1] += right_cov * SUB_WEIGHT;
+                    if ix1 + 1 > *dirty_max {
+                        *dirty_max = ix1 + 1;
                     }
+                    return;
+                }
+            }
+            if mid_end > *dirty_max {
+                *dirty_max = mid_end;
+            }
+        }
+    };
+
+    for y in y0..y1 {
+        let mut dirty_min = row_len;
+        let mut dirty_max = 0usize;
+        for sub in 0..SUBSAMPLES {
+            let py = y as f32 + (sub as f32 + 0.5) * SUB_WEIGHT;
+            crossings.clear();
+            for sp in subpaths {
+                for edge in sp.windows(2) {
+                    let (x0, ey0) = edge[0];
+                    let (x1, ey1) = edge[1];
+                    if (ey0 <= py && ey1 > py) || (ey1 <= py && ey0 > py) {
+                        let t = (py - ey0) / (ey1 - ey0);
+                        let ix = x0 + t * (x1 - x0);
+                        let dir = if ey1 > ey0 { 1 } else { -1 };
+                        crossings.push((ix, dir));
+                    }
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            if even_odd {
+                let mut i = 0;
+                while i + 1 < crossings.len() {
+                    accumulate_span(
+                        crossings[i].0,
+                        crossings[i + 1].0,
+                        &mut row_cov,
+                        &mut dirty_min,
+                        &mut dirty_max,
+                    );
+                    i += 2;
+                }
+            } else {
+                let mut winding = 0i32;
+                for win in crossings.windows(2) {
+                    winding += win[0].1;
+                    if winding != 0 {
+                        accumulate_span(
+                            win[0].0,
+                            win[1].0,
+                            &mut row_cov,
+                            &mut dirty_min,
+                            &mut dirty_max,
+                        );
+                    }
+                }
+            }
+        }
+        if dirty_min >= dirty_max {
+            continue;
+        }
+        let py_center = y as f32 + 0.5;
+        for (offset, slot) in row_cov[dirty_min..dirty_max].iter_mut().enumerate() {
+            let cov = *slot;
+            *slot = 0.0;
+            if cov <= 0.0 {
+                continue;
+            }
+            let x = clip_x0 + (dirty_min + offset) as i32;
+            let (lx, ly) = inv_matrix
+                .map(|inv| inv.apply(x as f32 + 0.5, py_center))
+                .unwrap_or((x as f32 + 0.5, py_center));
+            let (col, is_premul) = sample_fill_style(style, lx, ly, ct, bitmaps);
+            let cov = cov.min(1.0);
+            if cov >= 0.9999 {
+                if is_premul {
+                    canvas.blend_premul(x, y, col.r, col.g, col.b, col.a, mode);
+                } else {
+                    canvas.blend_straight(x, y, col.r, col.g, col.b, col.a, mode);
+                }
+            } else if is_premul {
+                let r = (f32::from(col.r) * cov).round() as u8;
+                let g = (f32::from(col.g) * cov).round() as u8;
+                let b = (f32::from(col.b) * cov).round() as u8;
+                let a = (f32::from(col.a) * cov).round() as u8;
+                if a > 0 || r > 0 || g > 0 || b > 0 {
+                    canvas.blend_premul(x, y, r, g, b, a, mode);
+                }
+            } else {
+                let a = (f32::from(col.a) * cov).round() as u8;
+                if a > 0 {
+                    canvas.blend_straight(x, y, col.r, col.g, col.b, a, mode);
                 }
             }
         }
@@ -4781,5 +4909,53 @@ mod tests {
         ui.close_virtual_keyboard();
         assert!(!handle.is_virtual_keyboard_open());
         assert_eq!(handle.virtual_keyboard_open_seq(), 2);
+    }
+
+    #[test]
+    fn soft_canvas_diagonal_polygon_is_antialiased() {
+        // Right triangle covering lower-left half of 16x16 canvas:
+        // (0, 0) -> (16, 16) -> (0, 16) -> (0, 0).
+        // Interior pixels must be exact 255, exterior exact 0, and diagonal edge pixels
+        // must have smooth partial alpha (~128) instead of binary 0/255 aliasing.
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        let bounds = PixelRegion::for_whole_size(16, 16);
+        let subpaths = vec![vec![
+            (0.0, 0.0),
+            (16.0, 16.0),
+            (0.0, 16.0),
+            (0.0, 0.0),
+        ]];
+        let style = ProxyFillStyle::Color {
+            color: ProxyColor {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            },
+        };
+        {
+            let mut canvas = SoftCanvas::new(16, 16, bounds, &mut rgba);
+            rasterize_polygon_scanline(
+                &mut canvas,
+                &subpaths,
+                false,
+                &style,
+                None,
+                ProxyColorTransform::identity(),
+                &BTreeMap::new(),
+                BlendMode::Normal as u8,
+                None,
+            );
+        }
+        // Strictly inside (x=2, y=12): exact 255
+        assert_eq!(rgba[(12 * 16 + 2) * 4 + 3], 255);
+        // Strictly outside (x=12, y=2): exact 0
+        assert_eq!(rgba[(2 * 16 + 12) * 4 + 3], 0);
+        // On diagonal (x=8, y=8): analytical coverage is 0.5 -> alpha ~128
+        let diag_a = rgba[(8 * 16 + 8) * 4 + 3];
+        assert!(
+            (110..=145).contains(&diag_a),
+            "expected smooth partial alpha (~128) on diagonal pixel, got {diag_a}"
+        );
     }
 }

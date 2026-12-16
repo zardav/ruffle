@@ -5563,4 +5563,173 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
 
         bridge.detachCanvas();
     });
+
+    it("scales Canvas2D backing buffer and offscreen scratches to HiDPI and re-presents on ResizeObserver", function () {
+        // Minimal RFD2 packet: 640x480 stage with a BlendMode::Layer command wrapping a DrawRect
+        const cmdBytes: number[] = [];
+        const pushU32 = (arr: number[], v: number): void => {
+            arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+        };
+        const pushF32 = (arr: number[], v: number): void => {
+            const buf = new ArrayBuffer(4);
+            new DataView(buf).setFloat32(0, v, true);
+            arr.push(...new Uint8Array(buf));
+        };
+        pushU32(cmdBytes, 1); // 1 top-level command
+        cmdBytes.push(9); // CMD_BLEND
+        cmdBytes.push(2); // BlendMode::Layer
+        pushU32(cmdBytes, 1); // 1 inner command
+        cmdBytes.push(2); // CMD_DRAW_RECT
+        cmdBytes.push(255, 0, 0, 255);
+        pushF32(cmdBytes, 10); pushF32(cmdBytes, 0); pushF32(cmdBytes, 0);
+        pushF32(cmdBytes, 10); pushF32(cmdBytes, 5); pushF32(cmdBytes, 5);
+
+        const pkt = new Uint8Array(60 + cmdBytes.length);
+        const dv = new DataView(pkt.buffer);
+        pkt[0] = 0x52; pkt[1] = 0x46; pkt[2] = 0x44; pkt[3] = 0x32; // "RFD2"
+        dv.setUint32(4, 640, true); // width
+        dv.setUint32(8, 480, true); // height
+        dv.setUint32(12, 0xff000000, true); // clear
+        dv.setUint32(16, 1, true); // frame_index
+        dv.setUint32(52, cmdBytes.length, true); // cmdBytesLen
+        pkt.set(cmdBytes, 56);
+        dv.setUint32(56 + cmdBytes.length, 0, true); // pcmCount = 0
+
+        let rectW = 640;
+        let rectH = 480;
+        const createdScratches: Array<{ width: number; height: number }> = [];
+        const transforms: Array<[number, number, number, number, number, number]> = [];
+        let lastSetTransform: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+
+        const makeMockCanvas = (recordTransforms: boolean) => {
+            const ctx = {
+                fillStyle: "",
+                globalCompositeOperation: "source-over",
+                imageSmoothingEnabled: true,
+                imageSmoothingQuality: "low",
+                save: () => {},
+                restore: () => {},
+                setTransform: (
+                    a: number | { a: number; b: number; c: number; d: number; e: number; f: number },
+                    b = 0,
+                    c = 0,
+                    d = 1,
+                    e = 0,
+                    f = 0,
+                ) => {
+                    if (typeof a === "number") {
+                        lastSetTransform = [a, b, c, d, e, f];
+                        if (recordTransforms) {
+                            transforms.push([a, b, c, d, e, f]);
+                        }
+                    }
+                },
+                transform: () => {},
+                clearRect: () => {},
+                fillRect: () => {},
+                drawImage: () => {},
+                getTransform: () => ({
+                    a: lastSetTransform[0],
+                    b: lastSetTransform[1],
+                    c: lastSetTransform[2],
+                    d: lastSetTransform[3],
+                    e: lastSetTransform[4],
+                    f: lastSetTransform[5],
+                }),
+            };
+            const c = {
+                width: 0,
+                height: 0,
+                style: { objectFit: "contain" },
+                getContext: () => ctx,
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: rectW, height: rectH }),
+                addEventListener: () => {},
+                removeEventListener: () => {},
+            };
+            return c;
+        };
+
+        const roCallbacks: Array<() => void> = [];
+        let roDisconnected = false;
+        class FakeResizeObserver {
+            constructor(cb: () => void) {
+                roCallbacks.push(cb);
+            }
+            observe(): void {}
+            disconnect(): void {
+                roDisconnected = true;
+            }
+        }
+
+        const origDocument = (globalThis as Record<string, unknown>)["document"];
+        const origWindow = (globalThis as Record<string, unknown>)["window"];
+        const origRO = (globalThis as Record<string, unknown>)["ResizeObserver"];
+        const fakeWindow = {
+            devicePixelRatio: 2,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+        };
+        (globalThis as Record<string, unknown>)["window"] = fakeWindow;
+        (globalThis as Record<string, unknown>)["ResizeObserver"] = FakeResizeObserver;
+        (globalThis as Record<string, unknown>)["document"] = {
+            createElement: () => {
+                const sc = makeMockCanvas(false);
+                createdScratches.push(sc);
+                return sc;
+            },
+            addEventListener: () => {},
+            removeEventListener: () => {},
+        };
+        try {
+            const mainCanvas = makeMockCanvas(true);
+            const bridge = new CanvasAudioBridge();
+            bridge.attachCanvas(mainCanvas as unknown as HTMLCanvasElement, () => {});
+
+            // 640x480 CSS * 2x DPR => 1280x960 backing buffer and 2x CTM + 1280x960 Layer scratch
+            bridge.presentPacket(pkt, { drawCanvas: true, playAudio: false });
+            assert.strictEqual(mainCanvas.width, 1280);
+            assert.strictEqual(mainCanvas.height, 960);
+            assert.deepStrictEqual(transforms[0], [2, 0, 0, 2, 0, 0]);
+            assert.strictEqual(createdScratches.length, 1);
+            assert.strictEqual(createdScratches[0]?.width, 1280);
+            assert.strictEqual(createdScratches[0]?.height, 960);
+
+            // ResizeObserver update to huge 1920x1440 at 3x DPR => capped cleanly at 2560x1920
+            rectW = 1920;
+            rectH = 1440;
+            fakeWindow.devicePixelRatio = 3;
+            assert.strictEqual(roCallbacks.length, 1, "ResizeObserver must be registered");
+            roCallbacks[0]?.();
+            assert.strictEqual(mainCanvas.width, 2560);
+            assert.strictEqual(mainCanvas.height, 1920);
+            assert.strictEqual(createdScratches[0]?.width, 2560);
+            assert.strictEqual(createdScratches[0]?.height, 1920);
+
+            // Detached/zero-sized canvas falls back to 1x logical stage dimensions
+            rectW = 0;
+            rectH = 0;
+            roCallbacks[0]?.();
+            assert.strictEqual(mainCanvas.width, 640);
+            assert.strictEqual(mainCanvas.height, 480);
+
+            bridge.detachCanvas();
+            assert.strictEqual(roDisconnected, true, "detachCanvas must disconnect ResizeObserver");
+        } finally {
+            if (origDocument === undefined) {
+                delete (globalThis as Record<string, unknown>)["document"];
+            } else {
+                (globalThis as Record<string, unknown>)["document"] = origDocument;
+            }
+            if (origWindow === undefined) {
+                delete (globalThis as Record<string, unknown>)["window"];
+            } else {
+                (globalThis as Record<string, unknown>)["window"] = origWindow;
+            }
+            if (origRO === undefined) {
+                delete (globalThis as Record<string, unknown>)["ResizeObserver"];
+            } else {
+                (globalThis as Record<string, unknown>)["ResizeObserver"] = origRO;
+            }
+        }
+    });
 });

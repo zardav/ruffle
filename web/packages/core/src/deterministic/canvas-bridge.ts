@@ -925,6 +925,16 @@ export interface BridgeResourceSnapshot {
     lastFrameDigests: FrameDigests | null;
 }
 
+/**
+ * Upper bounds on Canvas2D backing-buffer scaling so HiDPI desktop (2x) and
+ * mobile (3x) displays render vectors, fonts, and strokes at native pixel
+ * crispness while avoiding excessive Canvas2D memory or fill-rate stalls on
+ * 4K / ultra-wide displays.
+ */
+const MAX_DEVICE_PIXEL_RATIO = 3;
+const MAX_RENDER_SCALE = 4;
+const MAX_BACKING_DIMENSION = 2560;
+
 export class CanvasAudioBridge {
     #canvas: HTMLCanvasElement | null = null;
     #ctx: CanvasRenderingContext2D | null = null;
@@ -942,6 +952,13 @@ export class CanvasAudioBridge {
     #volume = 1.0;
     #stageWidth = 550;
     #stageHeight = 400;
+    #backingWidth = 550;
+    #backingHeight = 400;
+    #renderScale = 1;
+    #cssWidth = 0;
+    #cssHeight = 0;
+    #cssObjectFit = "contain";
+    #metricsMeasured = false;
     #cleanupListeners: Array<() => void> = [];
 
     #alphaMaskScratchPairs: Array<{
@@ -1534,7 +1551,23 @@ export class CanvasAudioBridge {
                 onInput({ kind: "focus_lost" });
             });
         }
+        this.#metricsMeasured = false;
+        this.#measureCanvasMetrics();
+        if (typeof ResizeObserver === "function") {
+            try {
+                const ro = new ResizeObserver(() => {
+                    this.#refreshCanvasMetricsAndRePresent();
+                });
+                ro.observe(canvas);
+                this.#cleanupListeners.push(() => ro.disconnect());
+            } catch {
+                // Ignore in non-DOM test mocks where canvas is not an Element
+            }
+        }
         if (typeof window !== "undefined") {
+            add(window, "resize", () => {
+                this.#refreshCanvasMetricsAndRePresent();
+            });
             add(window, "blur", () => {
                 this.releaseAllInputs();
             });
@@ -1610,6 +1643,13 @@ export class CanvasAudioBridge {
         this.#virtualKeyboardOpen = false;
         this.#lastVirtualKeyboardSeq = 0;
         this.#lastVkKeydownWasIme = false;
+        this.#backingWidth = this.#stageWidth;
+        this.#backingHeight = this.#stageHeight;
+        this.#renderScale = 1;
+        this.#cssWidth = 0;
+        this.#cssHeight = 0;
+        this.#cssObjectFit = "contain";
+        this.#metricsMeasured = false;
     }
 
     getVolume(): number {
@@ -1691,6 +1731,124 @@ export class CanvasAudioBridge {
         return { shapes: this.#shapes.size, bitmaps: this.#bitmaps.size };
     }
 
+    #measureCanvasMetrics(): void {
+        const canvas = this.#canvas;
+        if (!canvas || typeof canvas.getBoundingClientRect !== "function") {
+            this.#cssWidth = 0;
+            this.#cssHeight = 0;
+            this.#cssObjectFit = "contain";
+            this.#metricsMeasured = true;
+            return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        let padX = 0;
+        let padY = 0;
+        let objectFit = "contain";
+        if (
+            typeof getComputedStyle === "function" &&
+            typeof Element !== "undefined" &&
+            canvas instanceof Element
+        ) {
+            const cs = getComputedStyle(canvas);
+            objectFit = cs.objectFit || "contain";
+            const parsePx = (v: string | undefined): number => {
+                const n = v ? Number.parseFloat(v) : 0;
+                return Number.isFinite(n) ? n : 0;
+            };
+            padX =
+                parsePx(cs.borderLeftWidth) +
+                parsePx(cs.borderRightWidth) +
+                parsePx(cs.paddingLeft) +
+                parsePx(cs.paddingRight);
+            padY =
+                parsePx(cs.borderTopWidth) +
+                parsePx(cs.borderBottomWidth) +
+                parsePx(cs.paddingTop) +
+                parsePx(cs.paddingBottom);
+        } else if (
+            canvas.style &&
+            typeof canvas.style.objectFit === "string" &&
+            canvas.style.objectFit
+        ) {
+            objectFit = canvas.style.objectFit;
+        }
+        this.#cssWidth = Math.max(0, (rect.width || 0) - padX);
+        this.#cssHeight = Math.max(0, (rect.height || 0) - padY);
+        this.#cssObjectFit = objectFit;
+        this.#metricsMeasured = true;
+    }
+
+    #computeBackingSize(
+        stageWidth: number,
+        stageHeight: number,
+    ): { width: number; height: number; scale: number } {
+        if (stageWidth <= 0 || stageHeight <= 0 || !this.#canvas) {
+            return {
+                width: Math.max(0, stageWidth),
+                height: Math.max(0, stageHeight),
+                scale: 1,
+            };
+        }
+        if (!this.#metricsMeasured || this.#cssWidth <= 0 || this.#cssHeight <= 0) {
+            this.#measureCanvasMetrics();
+        }
+        if (this.#cssWidth <= 0 || this.#cssHeight <= 0) {
+            return { width: stageWidth, height: stageHeight, scale: 1 };
+        }
+        const sxCss = this.#cssWidth / stageWidth;
+        const syCss = this.#cssHeight / stageHeight;
+        let cssScale: number;
+        switch (this.#cssObjectFit) {
+            case "cover":
+            case "fill":
+                cssScale = Math.max(sxCss, syCss);
+                break;
+            case "none":
+                cssScale = 1;
+                break;
+            case "scale-down":
+                cssScale = Math.min(1, sxCss, syCss);
+                break;
+            default:
+                cssScale = Math.min(sxCss, syCss);
+                break;
+        }
+        const rawDpr =
+            typeof window !== "undefined" &&
+            typeof window.devicePixelRatio === "number" &&
+            Number.isFinite(window.devicePixelRatio) &&
+            window.devicePixelRatio > 0
+                ? window.devicePixelRatio
+                : 1;
+        const dpr = Math.min(rawDpr, MAX_DEVICE_PIXEL_RATIO);
+        let scale = cssScale * dpr;
+        if (!Number.isFinite(scale) || scale <= 1) {
+            return { width: stageWidth, height: stageHeight, scale: 1 };
+        }
+        const maxDim = Math.max(stageWidth, stageHeight);
+        const dimCap = MAX_BACKING_DIMENSION / maxDim;
+        scale = Math.min(scale, MAX_RENDER_SCALE, Math.max(1, dimCap));
+        const width = Math.max(stageWidth, Math.round(stageWidth * scale));
+        const height = Math.max(stageHeight, Math.round(stageHeight * scale));
+        return { width, height, scale: width / stageWidth };
+    }
+
+    #refreshCanvasMetricsAndRePresent(): void {
+        this.#metricsMeasured = false;
+        if (
+            !this.#canvas ||
+            !this.#lastPacket ||
+            this.#stageWidth <= 0 ||
+            this.#stageHeight <= 0
+        ) {
+            return;
+        }
+        const next = this.#computeBackingSize(this.#stageWidth, this.#stageHeight);
+        if (next.width !== this.#backingWidth || next.height !== this.#backingHeight) {
+            this.rePresentLastPacket();
+        }
+    }
+
     presentPacket(
         packetBytes: Uint8Array,
         options?: { drawCanvas?: boolean | undefined; playAudio?: boolean | undefined },
@@ -1750,16 +1908,25 @@ export class CanvasAudioBridge {
         }
 
         if (drawCanvas && this.#canvas && this.#ctx) {
+            const backing = this.#computeBackingSize(packet.width, packet.height);
+            this.#backingWidth = backing.width;
+            this.#backingHeight = backing.height;
+            this.#renderScale = backing.scale;
             if (
-                this.#canvas.width !== packet.width ||
-                this.#canvas.height !== packet.height
+                this.#canvas.width !== backing.width ||
+                this.#canvas.height !== backing.height
             ) {
-                this.#canvas.width = packet.width;
-                this.#canvas.height = packet.height;
+                this.#canvas.width = backing.width;
+                this.#canvas.height = backing.height;
             }
             const ctx = this.#ctx;
+            const sx = packet.width > 0 ? backing.width / packet.width : 1;
+            const sy = packet.height > 0 ? backing.height / packet.height : 1;
             ctx.save();
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.setTransform(sx, 0, 0, sy, 0, 0);
+            if ("imageSmoothingQuality" in ctx) {
+                ctx.imageSmoothingQuality = "high";
+            }
             ctx.fillStyle = rgbaCss(packet.clear);
             ctx.fillRect(0, 0, packet.width, packet.height);
             this.#execCommands(ctx, packet.commands);
@@ -1955,6 +2122,9 @@ export class CanvasAudioBridge {
                         ctx.rect(0, 0, rw, rh);
                     } else {
                         ctx.imageSmoothingEnabled = cmd.smoothing;
+                        if (cmd.smoothing && "imageSmoothingQuality" in ctx) {
+                            ctx.imageSmoothingQuality = "high";
+                        }
                         this.#drawTintedBitmap(
                             ctx,
                             cmd.bitmap_id,
@@ -2095,6 +2265,16 @@ export class CanvasAudioBridge {
                                     identityCt,
                                 );
                                 if (style !== null) {
+                                    if (path.style.type === "bitmap") {
+                                        ctx.imageSmoothingEnabled =
+                                            path.style.is_smoothed;
+                                        if (
+                                            path.style.is_smoothed &&
+                                            "imageSmoothingQuality" in ctx
+                                        ) {
+                                            ctx.imageSmoothingQuality = "high";
+                                        }
+                                    }
                                     ctx.fillStyle = style;
                                     if (p2d) {
                                         ctx.fill(p2d, rule);
@@ -2122,7 +2302,7 @@ export class CanvasAudioBridge {
                                         typeof ctx.getTransform === "function"
                                     ) {
                                         const ctm = ctx.getTransform();
-                                        cachedStrokeScale =
+                                        const detScale =
                                             Math.sqrt(
                                                 Math.abs(
                                                     ctm.a * ctm.d -
@@ -2131,6 +2311,8 @@ export class CanvasAudioBridge {
                                             ) ||
                                             Math.hypot(ctm.a, ctm.b) ||
                                             1;
+                                        cachedStrokeScale =
+                                            detScale / (this.#renderScale || 1);
                                     } else {
                                         cachedStrokeScale =
                                             Math.sqrt(
@@ -2186,13 +2368,21 @@ export class CanvasAudioBridge {
                             layerSlot = { canvas: c, ctx: c.getContext("2d") };
                             this.#layerScratchStack[alphaMaskDepth] = layerSlot;
                         }
+                        const bw =
+                            this.#backingWidth > 0
+                                ? this.#backingWidth
+                                : this.#stageWidth;
+                        const bh =
+                            this.#backingHeight > 0
+                                ? this.#backingHeight
+                                : this.#stageHeight;
                         const layerCanvas = layerSlot.canvas;
                         if (
-                            layerCanvas.width !== this.#stageWidth ||
-                            layerCanvas.height !== this.#stageHeight
+                            layerCanvas.width !== bw ||
+                            layerCanvas.height !== bh
                         ) {
-                            layerCanvas.width = this.#stageWidth;
-                            layerCanvas.height = this.#stageHeight;
+                            layerCanvas.width = bw;
+                            layerCanvas.height = bh;
                         }
                         const lctx = layerSlot.ctx;
                         if (lctx) {
@@ -2203,14 +2393,22 @@ export class CanvasAudioBridge {
                             lctx.save();
                             lctx.setTransform(1, 0, 0, 1, 0, 0);
                             lctx.globalCompositeOperation = "source-over";
-                            lctx.clearRect(
-                                0,
-                                0,
-                                this.#stageWidth,
-                                this.#stageHeight,
-                            );
+                            lctx.clearRect(0, 0, bw, bh);
                             if (outerMatrix) {
                                 lctx.setTransform(outerMatrix);
+                            } else {
+                                const sx =
+                                    this.#stageWidth > 0
+                                        ? bw / this.#stageWidth
+                                        : 1;
+                                const sy =
+                                    this.#stageHeight > 0
+                                        ? bh / this.#stageHeight
+                                        : 1;
+                                lctx.setTransform(sx, 0, 0, sy, 0, 0);
+                            }
+                            if ("imageSmoothingQuality" in lctx) {
+                                lctx.imageSmoothingQuality = "high";
                             }
                             this.#execCommands(
                                 lctx,
@@ -2254,21 +2452,23 @@ export class CanvasAudioBridge {
                             };
                             this.#alphaMaskScratchPairs[alphaMaskDepth] = pair;
                         }
+                        const bw =
+                            this.#backingWidth > 0
+                                ? this.#backingWidth
+                                : this.#stageWidth;
+                        const bh =
+                            this.#backingHeight > 0
+                                ? this.#backingHeight
+                                : this.#stageHeight;
                         const cMaskee = pair.maskee;
                         const cMask = pair.mask;
-                        if (
-                            cMaskee.width !== this.#stageWidth ||
-                            cMaskee.height !== this.#stageHeight
-                        ) {
-                            cMaskee.width = this.#stageWidth;
-                            cMaskee.height = this.#stageHeight;
+                        if (cMaskee.width !== bw || cMaskee.height !== bh) {
+                            cMaskee.width = bw;
+                            cMaskee.height = bh;
                         }
-                        if (
-                            cMask.width !== this.#stageWidth ||
-                            cMask.height !== this.#stageHeight
-                        ) {
-                            cMask.width = this.#stageWidth;
-                            cMask.height = this.#stageHeight;
+                        if (cMask.width !== bw || cMask.height !== bh) {
+                            cMask.width = bw;
+                            cMask.height = bh;
                         }
                         const mctx = pair.mctx;
                         const kctx = pair.kctx;
@@ -2277,16 +2477,24 @@ export class CanvasAudioBridge {
                                 typeof ctx.getTransform === "function"
                                     ? ctx.getTransform()
                                     : null;
+                            const sx =
+                                this.#stageWidth > 0
+                                    ? bw / this.#stageWidth
+                                    : 1;
+                            const sy =
+                                this.#stageHeight > 0
+                                    ? bh / this.#stageHeight
+                                    : 1;
                             mctx.save();
                             mctx.setTransform(1, 0, 0, 1, 0, 0);
-                            mctx.clearRect(
-                                0,
-                                0,
-                                this.#stageWidth,
-                                this.#stageHeight,
-                            );
+                            mctx.clearRect(0, 0, bw, bh);
                             if (outerMatrix) {
                                 mctx.setTransform(outerMatrix);
+                            } else {
+                                mctx.setTransform(sx, 0, 0, sy, 0, 0);
+                            }
+                            if ("imageSmoothingQuality" in mctx) {
+                                mctx.imageSmoothingQuality = "high";
                             }
                             this.#execCommands(
                                 mctx,
@@ -2295,14 +2503,14 @@ export class CanvasAudioBridge {
                             );
                             kctx.save();
                             kctx.setTransform(1, 0, 0, 1, 0, 0);
-                            kctx.clearRect(
-                                0,
-                                0,
-                                this.#stageWidth,
-                                this.#stageHeight,
-                            );
+                            kctx.clearRect(0, 0, bw, bh);
                             if (outerMatrix) {
                                 kctx.setTransform(outerMatrix);
+                            } else {
+                                kctx.setTransform(sx, 0, 0, sy, 0, 0);
+                            }
+                            if ("imageSmoothingQuality" in kctx) {
+                                kctx.imageSmoothingQuality = "high";
                             }
                             this.#execCommands(
                                 kctx,
