@@ -172,7 +172,7 @@ jobs:
             src_bin: libretro/target/x86_64-pc-windows-msvc/release/ruffle_det_libretro.dll
             out_bin: ruffle_det_libretro.dll
           - label: macos-arm64
-            os: macos-14
+            os: macos-26
             target: aarch64-apple-darwin
             src_bin: libretro/target/aarch64-apple-darwin/release/libruffle_det_libretro.dylib
             out_bin: ruffle_det_libretro.dylib
