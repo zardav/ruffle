@@ -6,7 +6,7 @@
  * Canvas, WebGL, AudioContext, or DOM event listener externrefs.
  */
 
-import { formatHex64, mapWebKeyToTextControl } from "./codec.js";
+import { TEXT_CONTROL_CODE, formatHex64, mapWebKeyToTextControl } from "./codec.js";
 import type { FrameDigests, HeldInputsSnapshot, ReplayInputEvent } from "./types.js";
 
 export interface ProxyMatrix {
@@ -964,7 +964,7 @@ export class CanvasAudioBridge {
     #heldMouseButtons: Set<number> = new Set();
     #lastMousePos: [number, number] = [0, 0];
 
-    #focusElement(el: HTMLElement | null): void {
+    #focusElement(el: { focus?: (options?: FocusOptions) => void } | null): void {
         if (!el || typeof el.focus !== "function") {
             return;
         }
@@ -1364,7 +1364,7 @@ export class CanvasAudioBridge {
             // hidden `#virtual-keyboard` input (desktop/hardware keyboards), preventDefault
             // so the browser does not also insert the character into `input.value` and fire
             // a duplicate `input` event.
-            if (fromVirtualKeyboard && controlCode !== "Paste") {
+            if (fromVirtualKeyboard && controlCode !== TEXT_CONTROL_CODE.Paste) {
                 ke.preventDefault();
             }
         };
@@ -1422,7 +1422,7 @@ export class CanvasAudioBridge {
                         key: "Backspace",
                         location: 0,
                     });
-                    onInput({ kind: "text_control", code: "Backspace" });
+                    onInput({ kind: "text_control", code: TEXT_CONTROL_CODE.Backspace });
                     onInput({
                         kind: "key_up",
                         code: "Backspace",
@@ -1437,7 +1437,7 @@ export class CanvasAudioBridge {
                         key: "Delete",
                         location: 0,
                     });
-                    onInput({ kind: "text_control", code: "Delete" });
+                    onInput({ kind: "text_control", code: TEXT_CONTROL_CODE.Delete });
                     onInput({
                         kind: "key_up",
                         code: "Delete",
@@ -1455,7 +1455,7 @@ export class CanvasAudioBridge {
                         key: "Enter",
                         location: 0,
                     });
-                    onInput({ kind: "text_control", code: "Enter" });
+                    onInput({ kind: "text_control", code: TEXT_CONTROL_CODE.Enter });
                     onInput({
                         kind: "key_up",
                         code: "Enter",
@@ -1491,7 +1491,7 @@ export class CanvasAudioBridge {
                                 key: "Enter",
                                 location: 0,
                             });
-                            onInput({ kind: "text_control", code: "Enter" });
+                            onInput({ kind: "text_control", code: TEXT_CONTROL_CODE.Enter });
                             onInput({
                                 kind: "key_up",
                                 code: "Enter",

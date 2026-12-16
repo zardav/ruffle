@@ -5538,7 +5538,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         vk.dispatch("keydown", { key: "Unidentified", code: "", keyCode: 229 });
         vk.dispatch("beforeinput", { inputType: "deleteContentBackward" });
         assert.strictEqual(
-            events.some((e) => e.kind === "text_control" && e.code === "Backspace"),
+            events.some((e) => e.kind === "text_control" && e.code === TEXT_CONTROL_CODE.Backspace),
             true,
             "IME deleteContentBackward must emit Backspace text_control",
         );
