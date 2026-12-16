@@ -1961,7 +1961,7 @@ fn rasterize_polygon_scanline(
     ct: ProxyColorTransform,
     bitmaps: &BTreeMap<u32, StoredBitmap>,
     mode: u8,
-    mut write_mask: Option<&mut [u8]>,
+    write_mask: Option<&mut [u8]>,
 ) {
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
@@ -1985,7 +1985,7 @@ fn rasterize_polygon_scanline(
     }
     let mut crossings: Vec<(f32, i32)> = Vec::new();
 
-    if let Some(mask_buf) = write_mask.as_deref_mut() {
+    if let Some(mask_buf) = write_mask {
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             crossings.clear();
