@@ -411,6 +411,8 @@ export interface WasmDetVmInstance {
         memHashHi: number,
     ): Uint8Array;
     sol_count?(): number;
+    is_virtual_keyboard_open?(): boolean;
+    virtual_keyboard_open_seq?(): number;
     set_max_timeout_checks?(maxChecks: number): void;
     did_last_frame_hit_op_limit?(): boolean;
     export_sols_json(): string;

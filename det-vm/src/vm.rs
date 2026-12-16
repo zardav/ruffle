@@ -2,7 +2,7 @@
 
 use crate::backends::{
     CaptureFsCommandHandle, CaptureFsCommandProvider, CaptureLogBackend, CaptureLogHandle,
-    DeterministicUiBackend, ProxyRenderBackend, ProxyRenderHandle, SyncAudioBackend,
+    DeterministicUiBackend, DeterministicUiHandle, ProxyRenderBackend, ProxyRenderHandle, SyncAudioBackend,
     SyncAudioHandle, TrackedStorageBackend, TrackedStorageHandle, VirtualNavigatorBackend,
     VirtualNavigatorHandle,
 };
@@ -67,6 +67,7 @@ pub struct DeterministicVm {
     navigator_handle: VirtualNavigatorHandle,
     log_handle: CaptureLogHandle,
     fscommand_handle: CaptureFsCommandHandle,
+    ui_handle: DeterministicUiHandle,
     virtual_clock: Option<VirtualClock>,
     config: DeterministicConfig,
     effective_fps: f64,
@@ -204,6 +205,7 @@ impl DeterministicVm {
             VirtualNavigatorBackend::new(&effective_swf_url, virtual_assets);
         let (log_backend, log_handle) = CaptureLogBackend::new();
         let (fscommand_provider, fscommand_handle) = CaptureFsCommandProvider::new();
+        let (ui_backend, ui_handle) = DeterministicUiBackend::with_handle();
 
         let player = PlayerBuilder::new()
             .with_movie(movie)
@@ -215,7 +217,7 @@ impl DeterministicVm {
             .with_navigator(navigator)
             .with_log(log_backend)
             .with_fs_commands(Box::new(fscommand_provider))
-            .with_ui(DeterministicUiBackend::new())
+            .with_ui(ui_backend)
             .with_autoplay(true)
             .build();
 
@@ -263,6 +265,7 @@ impl DeterministicVm {
             navigator_handle,
             log_handle,
             fscommand_handle,
+            ui_handle,
             virtual_clock,
             config: config.with_fixed_fps(Some(effective_fps)),
             effective_fps,
@@ -721,6 +724,19 @@ impl DeterministicVm {
 
     pub fn sol_count(&self) -> usize {
         self.last_sol_count
+    }
+
+    /// Whether Flash currently has an editable TextField focused and wants a
+    /// soft/virtual keyboard shown on touch devices.
+    pub fn is_virtual_keyboard_open(&self) -> bool {
+        self.ui_handle.is_virtual_keyboard_open()
+    }
+
+    /// Monotonic counter incremented every time Flash calls `open_virtual_keyboard()`,
+    /// allowing hosts to re-open a dismissed soft keyboard when the user re-taps
+    /// an already-focused TextField.
+    pub fn virtual_keyboard_open_seq(&self) -> u32 {
+        self.ui_handle.virtual_keyboard_open_seq()
     }
 
     /// Returns a fast cached deterministic xxHash64 digest over all stored `.sol` keys & payloads.

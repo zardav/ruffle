@@ -5422,4 +5422,145 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             /Trailing bytes/i,
         );
     });
+
+    it("CanvasAudioBridge forwards Android virtual keyboard focus, IME text, Backspace, and prevents desktop double-typing", function () {
+        const makeMockTarget = (name: string) => {
+            const listeners = new Map<string, Array<{ fn: EventListener; capture: boolean }>>();
+            const target = {
+                name,
+                value: "",
+                focusCount: 0,
+                style: {},
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 480 }),
+                getContext: () => null,
+                getRootNode: () => root,
+                focus: () => {
+                    target.focusCount++;
+                    root.activeElement = target;
+                },
+                addEventListener: (
+                    type: string,
+                    fn: EventListener,
+                    opts?: AddEventListenerOptions | boolean,
+                ) => {
+                    const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
+                    const list = listeners.get(type) ?? [];
+                    list.push({ fn, capture });
+                    listeners.set(type, list);
+                },
+                removeEventListener: (
+                    type: string,
+                    fn: EventListener,
+                    opts?: AddEventListenerOptions | boolean,
+                ) => {
+                    const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
+                    const list = listeners.get(type);
+                    if (!list) return;
+                    listeners.set(
+                        type,
+                        list.filter((e) => e.fn !== fn || e.capture !== capture),
+                    );
+                },
+                dispatch: (type: string, ev: Record<string, unknown> = {}) => {
+                    let stopped = false;
+                    let defaultPrevented = false;
+                    const eventObj = {
+                        ...ev,
+                        preventDefault: () => {
+                            defaultPrevented = true;
+                        },
+                        stopImmediatePropagation: () => {
+                            stopped = true;
+                        },
+                    };
+                    const list = listeners.get(type) ?? [];
+                    // Capture listeners run before bubble listeners on target per DOM spec
+                    const ordered = [
+                        ...list.filter((e) => e.capture),
+                        ...list.filter((e) => !e.capture),
+                    ];
+                    for (const item of ordered) {
+                        if (stopped) break;
+                        item.fn(eventObj as unknown as Event);
+                    }
+                    return { stopped, defaultPrevented };
+                },
+            };
+            return target;
+        };
+
+        const root: { activeElement: unknown } = { activeElement: null };
+        const canvas = makeMockTarget("canvas");
+        const vk = makeMockTarget("virtual-keyboard");
+        let stockBubbleListenerRan = false;
+        vk.addEventListener("input", () => {
+            stockBubbleListenerRan = true;
+        });
+
+        const events: ReplayInputEvent[] = [];
+        const bridge = new CanvasAudioBridge();
+        bridge.attachCanvas(
+            canvas as unknown as HTMLCanvasElement,
+            (ev) => events.push(ev),
+            vk as unknown as HTMLInputElement,
+        );
+
+        // Opening virtual keyboard focuses hidden input; canvas->vk blur must NOT emit focus_lost
+        bridge.syncVirtualKeyboard(true, 1);
+        assert.strictEqual(vk.focusCount, 1);
+        assert.strictEqual(root.activeElement, vk);
+        canvas.dispatch("blur", { relatedTarget: vk });
+        vk.dispatch("focus", { relatedTarget: canvas });
+        assert.strictEqual(
+            events.some((e) => e.kind === "focus_lost"),
+            false,
+            "transitioning focus from canvas to virtual-keyboard must not emit focus_lost",
+        );
+
+        // Android IME typing: Unidentified/229 keydown (skipped, NOT preventDefault) + input("Alex")
+        const imeKd = vk.dispatch("keydown", { key: "Unidentified", code: "", keyCode: 229 });
+        assert.strictEqual(imeKd.defaultPrevented, false);
+        assert.strictEqual(events.length, 0);
+
+        vk.value = "Alex";
+        const imeInput = vk.dispatch("input", {});
+        assert.strictEqual(imeInput.stopped, true, "capture input listener must stop stock listener");
+        assert.strictEqual(stockBubbleListenerRan, false);
+        assert.strictEqual(vk.value, "", "virtual keyboard value must be cleared after emitting");
+        const typedText = events
+            .filter((e): e is { kind: "text_input"; codepoint: number } => e.kind === "text_input")
+            .map((e) => String.fromCodePoint(e.codepoint))
+            .join("");
+        assert.strictEqual(typedText, "Alex");
+
+        // Android IME Backspace via beforeinput(deleteContentBackward)
+        events.length = 0;
+        vk.dispatch("keydown", { key: "Unidentified", code: "", keyCode: 229 });
+        vk.dispatch("beforeinput", { inputType: "deleteContentBackward" });
+        assert.strictEqual(
+            events.some((e) => e.kind === "text_control" && e.code === "Backspace"),
+            true,
+            "IME deleteContentBackward must emit Backspace text_control",
+        );
+
+        // Desktop hardware keydown on focused virtualKeyboard calls preventDefault (no duplicate input)
+        events.length = 0;
+        const desktopKd = vk.dispatch("keydown", { key: "z", code: "KeyZ", keyCode: 90 });
+        assert.strictEqual(desktopKd.defaultPrevented, true);
+        assert.strictEqual(
+            events.filter((e) => e.kind === "text_input").length,
+            1,
+        );
+
+        // Pointerup / click on canvas while virtualKeyboardOpen synchronously focuses vk
+        const beforeTapFocus = vk.focusCount;
+        canvas.dispatch("pointerup", { clientX: 100, clientY: 100, button: 0, pointerId: 1 });
+        assert.strictEqual(vk.focusCount, beforeTapFocus + 1);
+
+        // Closing virtual keyboard transfers focus back to canvas
+        bridge.syncVirtualKeyboard(false, 1);
+        assert.strictEqual(root.activeElement, canvas);
+
+        bridge.detachCanvas();
+    });
 });

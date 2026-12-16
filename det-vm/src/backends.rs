@@ -3998,17 +3998,53 @@ impl FsCommandProvider for CaptureFsCommandProvider {
 /// Deterministic UI backend backed by an in-VM clipboard string stored strictly
 /// inside Rust/WASM linear memory (never reading host OS clipboard), so `EditText`
 /// `Copy`/`Cut`/`Paste` works deterministically and snapshots cleanly with page deltas.
+#[derive(Default)]
+struct DeterministicUiState {
+    virtual_keyboard_open: AtomicBool,
+    virtual_keyboard_open_seq: AtomicU32,
+}
+
+/// Host handle for inspecting non-simulation UI state requested by Flash
+/// (such as mobile virtual keyboard visibility when an editable TextField is focused).
+#[derive(Clone, Default)]
+pub struct DeterministicUiHandle {
+    state: Arc<DeterministicUiState>,
+}
+
+impl DeterministicUiHandle {
+    pub fn is_virtual_keyboard_open(&self) -> bool {
+        self.state.virtual_keyboard_open.load(Ordering::Relaxed)
+    }
+
+    pub fn virtual_keyboard_open_seq(&self) -> u32 {
+        self.state.virtual_keyboard_open_seq.load(Ordering::Relaxed)
+    }
+}
+
 pub struct DeterministicUiBackend {
     inner: NullUiBackend,
     clipboard: String,
+    state: Arc<DeterministicUiState>,
 }
 
 impl DeterministicUiBackend {
     pub fn new() -> Self {
-        Self {
-            inner: NullUiBackend::new(),
-            clipboard: String::new(),
-        }
+        Self::with_handle().0
+    }
+
+    pub fn with_handle() -> (Self, DeterministicUiHandle) {
+        let state = Arc::new(DeterministicUiState::default());
+        let handle = DeterministicUiHandle {
+            state: Arc::clone(&state),
+        };
+        (
+            Self {
+                inner: NullUiBackend::new(),
+                clipboard: String::new(),
+                state,
+            },
+            handle,
+        )
     }
 }
 
@@ -4069,10 +4105,19 @@ impl UiBackend for DeterministicUiBackend {
     }
 
     fn open_virtual_keyboard(&self) {
+        self.state
+            .virtual_keyboard_open
+            .store(true, Ordering::Relaxed);
+        self.state
+            .virtual_keyboard_open_seq
+            .fetch_add(1, Ordering::Relaxed);
         self.inner.open_virtual_keyboard();
     }
 
     fn close_virtual_keyboard(&self) {
+        self.state
+            .virtual_keyboard_open
+            .store(false, Ordering::Relaxed);
         self.inner.close_virtual_keyboard();
     }
 
@@ -4716,5 +4761,26 @@ mod tests {
             ProxyMatrix::identity(),
             0,
         );
+    }
+
+    #[test]
+    fn deterministic_ui_backend_tracks_virtual_keyboard_state_and_sequence() {
+        let (ui, handle) = DeterministicUiBackend::with_handle();
+        assert!(!handle.is_virtual_keyboard_open());
+        assert_eq!(handle.virtual_keyboard_open_seq(), 0);
+
+        ui.open_virtual_keyboard();
+        assert!(handle.is_virtual_keyboard_open());
+        assert_eq!(handle.virtual_keyboard_open_seq(), 1);
+
+        // Re-opening while already open must still bump sequence so hosts can
+        // re-raise a dismissed mobile keyboard when the user re-taps the field.
+        ui.open_virtual_keyboard();
+        assert!(handle.is_virtual_keyboard_open());
+        assert_eq!(handle.virtual_keyboard_open_seq(), 2);
+
+        ui.close_virtual_keyboard();
+        assert!(!handle.is_virtual_keyboard_open());
+        assert_eq!(handle.virtual_keyboard_open_seq(), 2);
     }
 }

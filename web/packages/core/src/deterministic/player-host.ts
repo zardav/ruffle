@@ -287,7 +287,14 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                     }
                     this.#canvas = canvas;
                 }
-                controller.attachCanvas(this.#canvas);
+                const vkEl =
+                    this.#hostElement.shadowRoot?.querySelector(
+                        "#virtual-keyboard",
+                    ) ?? null;
+                controller.attachCanvas(
+                    this.#canvas,
+                    vkEl instanceof HTMLInputElement ? vkEl : null,
+                );
             }
 
             if (isStale()) {

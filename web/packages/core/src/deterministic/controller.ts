@@ -646,7 +646,25 @@ export class DeterministicController implements DeterministicPlayerAPI {
         return this.#bridge;
     }
 
-    attachCanvas(canvas: HTMLCanvasElement): void {
+    #syncVirtualKeyboard(): void {
+        const vm = this.#vm;
+        if (!vm || typeof vm.is_virtual_keyboard_open !== "function") {
+            return;
+        }
+        const open = Boolean(vm.is_virtual_keyboard_open());
+        const seq =
+            typeof vm.virtual_keyboard_open_seq === "function"
+                ? Number(vm.virtual_keyboard_open_seq())
+                : open
+                  ? 1
+                  : 0;
+        this.#bridge.syncVirtualKeyboard(open, seq);
+    }
+
+    attachCanvas(
+        canvas: HTMLCanvasElement,
+        virtualKeyboard?: HTMLInputElement | null,
+    ): void {
         this.#bridge.attachCanvas(canvas, (ev) => {
             if (this.#loadedReplay && !this.#replayTakenOver) {
                 return;
@@ -672,7 +690,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#pendingLiveInputs.shift();
             }
             this.#pendingLiveInputs.push(ev);
-        });
+        }, virtualKeyboard);
     }
 
     setVolume(volume: number): void {
@@ -1162,6 +1180,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 drawCanvas,
                 playAudio: options?.playAudio ?? true,
             });
+            if (!internalResim && drawCanvas) {
+                this.#syncVirtualKeyboard();
+            }
             if (drawCanvas) {
                 this.#lastPresentedFrame = frameAfter;
             }
@@ -3287,6 +3308,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     this.#bridge.presentPacket(pkt, { playAudio: false });
                     this.#lastPresentedFrame = this.frameIndex;
                 }
+                this.#syncVirtualKeyboard();
             } finally {
                 if (
                     !this.#destroyed &&

@@ -955,19 +955,72 @@ export class CanvasAudioBridge {
         ctx: CanvasRenderingContext2D | null;
     }> = [];
     #onInput: ((ev: ReplayInputEvent) => void) | null = null;
+    #virtualKeyboard: HTMLInputElement | null = null;
+    #virtualKeyboardOpen = false;
+    #lastVirtualKeyboardSeq = 0;
+    #lastVkKeydownWasIme = false;
     #heldKeys: Map<string, { code: string; key: string; location: number }> =
         new Map();
     #heldMouseButtons: Set<number> = new Set();
     #lastMousePos: [number, number] = [0, 0];
 
+    #focusElement(el: HTMLElement | null): void {
+        if (!el || typeof el.focus !== "function") {
+            return;
+        }
+        try {
+            el.focus({ preventScroll: true });
+        } catch {
+            try {
+                el.focus();
+            } catch {
+                // Ignore focus errors in non-interactive test environments
+            }
+        }
+    }
+
+    #isVirtualKeyboardFocused(): boolean {
+        const vk = this.#virtualKeyboard;
+        if (!vk) {
+            return false;
+        }
+        const root =
+            typeof vk.getRootNode === "function" ? vk.getRootNode() : null;
+        if (root && "activeElement" in root) {
+            return (root as Document | ShadowRoot).activeElement === vk;
+        }
+        return typeof document !== "undefined" && document.activeElement === vk;
+    }
+
+    syncVirtualKeyboard(open: boolean, openSeq: number): void {
+        const wasOpen = this.#virtualKeyboardOpen;
+        const seqChanged = openSeq !== this.#lastVirtualKeyboardSeq;
+        this.#virtualKeyboardOpen = open;
+        this.#lastVirtualKeyboardSeq = openSeq;
+        const vk = this.#virtualKeyboard;
+        if (!vk) {
+            return;
+        }
+        if (open) {
+            if (!wasOpen || seqChanged) {
+                vk.value = "";
+                this.#focusElement(vk);
+            }
+        } else if (wasOpen && this.#isVirtualKeyboardFocused()) {
+            this.#focusElement(this.#canvas);
+        }
+    }
+
     attachCanvas(
         canvas: HTMLCanvasElement,
         onInput: (ev: ReplayInputEvent) => void,
+        virtualKeyboard?: HTMLInputElement | null,
     ): void {
         this.detachCanvas();
         this.#canvas = canvas;
         this.#ctx = canvas.getContext("2d");
         this.#onInput = onInput;
+        this.#virtualKeyboard = virtualKeyboard ?? null;
 
         const parsePx = (v: string | undefined): number => {
             const n = v ? Number.parseFloat(v) : 0;
@@ -1216,7 +1269,20 @@ export class CanvasAudioBridge {
             this.#heldMouseButtons.delete(button);
             onInput({ kind: "mouse_up", x, y, button });
         };
-        add(canvas, "pointerup", handlePointerRelease);
+        add(canvas, "pointerup", (e) => {
+            handlePointerRelease(e);
+            // Synchronously focus the hidden text input inside the trusted pointerup
+            // gesture so mobile browsers (Firefox Android, Chrome Android, iOS Safari)
+            // raise the soft keyboard when tapping an editable Flash TextField.
+            if (this.#virtualKeyboard && this.#virtualKeyboardOpen) {
+                this.#focusElement(this.#virtualKeyboard);
+            }
+        });
+        add(canvas, "click", () => {
+            if (this.#virtualKeyboard && this.#virtualKeyboardOpen) {
+                this.#focusElement(this.#virtualKeyboard);
+            }
+        });
         add(canvas, "pointercancel", handlePointerRelease);
         add(canvas, "pointerleave", () => {
             onInput({ kind: "mouse_leave" });
@@ -1243,8 +1309,20 @@ export class CanvasAudioBridge {
             "Home",
             "End",
         ]);
-        add(canvas, "keydown", (e) => {
-            const ke = e as KeyboardEvent;
+        const handleKeyDown = (ke: KeyboardEvent, fromVirtualKeyboard: boolean): void => {
+            const isImePlaceholder =
+                ke.key === "Unidentified" ||
+                ke.key === "Process" ||
+                ke.keyCode === 229;
+            if (fromVirtualKeyboard) {
+                if (isImePlaceholder) {
+                    // Android/IME soft keyboards emit key="Unidentified"/keyCode=229 on
+                    // keydown and deliver actual text via `beforeinput` / `input`.
+                    this.#lastVkKeydownWasIme = true;
+                    return;
+                }
+                this.#lastVkKeydownWasIme = false;
+            }
             if (preventScrollKeys.has(ke.code)) {
                 ke.preventDefault();
             }
@@ -1282,9 +1360,23 @@ export class CanvasAudioBridge {
                     onInput({ kind: "text_input", codepoint: cp });
                 }
             }
-        });
-        add(canvas, "keyup", (e) => {
-            const ke = e as KeyboardEvent;
+            // Mirror stock Ruffle (`web/src/lib.rs`): when handling a real keydown on the
+            // hidden `#virtual-keyboard` input (desktop/hardware keyboards), preventDefault
+            // so the browser does not also insert the character into `input.value` and fire
+            // a duplicate `input` event.
+            if (fromVirtualKeyboard && controlCode !== "Paste") {
+                ke.preventDefault();
+            }
+        };
+        const handleKeyUp = (ke: KeyboardEvent, fromVirtualKeyboard: boolean): void => {
+            if (
+                fromVirtualKeyboard &&
+                (ke.key === "Unidentified" ||
+                    ke.key === "Process" ||
+                    ke.keyCode === 229)
+            ) {
+                return;
+            }
             const code = ke.code || "Unknown";
             const key = ke.key || "Unknown";
             const location = ke.location || 0;
@@ -1295,12 +1387,153 @@ export class CanvasAudioBridge {
                 key,
                 location,
             });
+        };
+        add(canvas, "keydown", (e) => handleKeyDown(e as KeyboardEvent, false));
+        add(canvas, "keyup", (e) => handleKeyUp(e as KeyboardEvent, false));
+        add(canvas, "focus", (e) => {
+            const fe = e as FocusEvent;
+            if (this.#virtualKeyboard && fe.relatedTarget === this.#virtualKeyboard) {
+                return;
+            }
+            onInput({ kind: "focus_gained" });
         });
-        add(canvas, "focus", () => onInput({ kind: "focus_gained" }));
-        add(canvas, "blur", () => {
+        add(canvas, "blur", (e) => {
+            const fe = e as FocusEvent;
+            if (this.#virtualKeyboard && fe.relatedTarget === this.#virtualKeyboard) {
+                return;
+            }
             this.releaseAllInputs();
             onInput({ kind: "focus_lost" });
         });
+        const vk = this.#virtualKeyboard;
+        if (vk) {
+            add(vk, "keydown", (e) => handleKeyDown(e as KeyboardEvent, true));
+            add(vk, "keyup", (e) => handleKeyUp(e as KeyboardEvent, true));
+            add(vk, "beforeinput", (e) => {
+                const ie = e as InputEvent;
+                if (!this.#lastVkKeydownWasIme) {
+                    return;
+                }
+                if (ie.inputType === "deleteContentBackward") {
+                    this.#lastVkKeydownWasIme = false;
+                    onInput({
+                        kind: "key_down",
+                        code: "Backspace",
+                        key: "Backspace",
+                        location: 0,
+                    });
+                    onInput({ kind: "text_control", code: "Backspace" });
+                    onInput({
+                        kind: "key_up",
+                        code: "Backspace",
+                        key: "Backspace",
+                        location: 0,
+                    });
+                } else if (ie.inputType === "deleteContentForward") {
+                    this.#lastVkKeydownWasIme = false;
+                    onInput({
+                        kind: "key_down",
+                        code: "Delete",
+                        key: "Delete",
+                        location: 0,
+                    });
+                    onInput({ kind: "text_control", code: "Delete" });
+                    onInput({
+                        kind: "key_up",
+                        code: "Delete",
+                        key: "Delete",
+                        location: 0,
+                    });
+                } else if (
+                    ie.inputType === "insertLineBreak" ||
+                    ie.inputType === "insertParagraph"
+                ) {
+                    this.#lastVkKeydownWasIme = false;
+                    onInput({
+                        kind: "key_down",
+                        code: "Enter",
+                        key: "Enter",
+                        location: 0,
+                    });
+                    onInput({ kind: "text_control", code: "Enter" });
+                    onInput({
+                        kind: "key_up",
+                        code: "Enter",
+                        key: "Enter",
+                        location: 0,
+                    });
+                }
+            });
+            // Capture-phase `input` listener takes precedence over stock Ruffle's
+            // `virtualKeyboardInput` (which dispatches to the host element instead of
+            // deterministic input queueing) so Android/iOS soft keyboards emit clean
+            // deterministic `key_down` + `text_input` + `key_up` events with no duplicates.
+            add(
+                vk,
+                "input",
+                (e) => {
+                    e.stopImmediatePropagation();
+                    this.#lastVkKeydownWasIme = false;
+                    const value = vk.value;
+                    if (value.length === 0) {
+                        return;
+                    }
+                    this.#unlockAudio();
+                    for (const ch of Array.from(value)) {
+                        const cp = ch.codePointAt(0);
+                        if (cp === undefined) {
+                            continue;
+                        }
+                        if (ch === "\n" || ch === "\r") {
+                            onInput({
+                                kind: "key_down",
+                                code: "Enter",
+                                key: "Enter",
+                                location: 0,
+                            });
+                            onInput({ kind: "text_control", code: "Enter" });
+                            onInput({
+                                kind: "key_up",
+                                code: "Enter",
+                                key: "Enter",
+                                location: 0,
+                            });
+                        } else {
+                            onInput({
+                                kind: "key_down",
+                                code: "Unknown",
+                                key: ch,
+                                location: 0,
+                            });
+                            onInput({ kind: "text_input", codepoint: cp });
+                            onInput({
+                                kind: "key_up",
+                                code: "Unknown",
+                                key: ch,
+                                location: 0,
+                            });
+                        }
+                    }
+                    vk.value = "";
+                },
+                { capture: true },
+            );
+            add(vk, "focus", (e) => {
+                const fe = e as FocusEvent;
+                if (fe.relatedTarget === canvas) {
+                    return;
+                }
+                onInput({ kind: "focus_gained" });
+            });
+            add(vk, "blur", (e) => {
+                const fe = e as FocusEvent;
+                if (fe.relatedTarget === canvas) {
+                    return;
+                }
+                this.releaseAllInputs();
+                onInput({ kind: "focus_lost" });
+            });
+        }
         if (typeof window !== "undefined") {
             add(window, "blur", () => {
                 this.releaseAllInputs();
@@ -1373,6 +1606,10 @@ export class CanvasAudioBridge {
         this.#onInput = null;
         this.#canvas = null;
         this.#ctx = null;
+        this.#virtualKeyboard = null;
+        this.#virtualKeyboardOpen = false;
+        this.#lastVirtualKeyboardSeq = 0;
+        this.#lastVkKeydownWasIme = false;
     }
 
     getVolume(): number {
