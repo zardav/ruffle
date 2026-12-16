@@ -117,6 +117,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Vulkan software ICD (Lavapipe) for headless GPU tests
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources || true
           sudo apt-get update -qq
           sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1
       - name: Download ruffle_det_vm.wasm artifact
@@ -171,7 +172,7 @@ jobs:
             src_bin: libretro/target/x86_64-pc-windows-msvc/release/ruffle_det_libretro.dll
             out_bin: ruffle_det_libretro.dll
           - label: macos-arm64
-            os: macos-15
+            os: macos-14
             target: aarch64-apple-darwin
             src_bin: libretro/target/aarch64-apple-darwin/release/libruffle_det_libretro.dylib
             out_bin: ruffle_det_libretro.dylib
