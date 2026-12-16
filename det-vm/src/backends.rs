@@ -2575,41 +2575,62 @@ fn box_blur_rgba_1d(
             p3[i + 1] = p3[i] + src[idx + 3];
         }
         let max_i = (inner as isize) - 1;
+        let first_idx = if horizontal {
+            (o * width) * 4
+        } else {
+            o * 4
+        };
+        let last_idx = if horizontal {
+            (o * width + (inner - 1)) * 4
+        } else {
+            ((inner - 1) * width + o) * 4
+        };
         for i in 0..inner {
             let ii = i as isize;
-            let lo = (ii - r).max(0) as usize;
-            let hi = (ii + r).min(max_i) as usize;
+            let lo_raw = ii - r;
+            let hi_raw = ii + r;
+            let lo = lo_raw.max(0) as usize;
+            let hi = hi_raw.min(max_i) as usize;
             let mut s0 = p0[hi + 1] - p0[lo];
             let mut s1 = p1[hi + 1] - p1[lo];
             let mut s2 = p2[hi + 1] - p2[lo];
             let mut s3 = p3[hi + 1] - p3[lo];
+            // Match wgpu's clamp_linear (AddressMode::ClampToEdge) at texture borders.
+            if lo_raw < 0 {
+                let n = (-lo_raw) as f32;
+                s0 += src[first_idx] * n;
+                s1 += src[first_idx + 1] * n;
+                s2 += src[first_idx + 2] * n;
+                s3 += src[first_idx + 3] * n;
+            }
+            if hi_raw > max_i {
+                let n = (hi_raw - max_i) as f32;
+                s0 += src[last_idx] * n;
+                s1 += src[last_idx + 1] * n;
+                s2 += src[last_idx + 2] * n;
+                s3 += src[last_idx + 3] * n;
+            }
             if frac > 0.0 {
-                let left = ii - r - 1;
-                if left >= 0 {
-                    let li = left as usize;
-                    let lidx = if horizontal {
-                        (o * width + li) * 4
-                    } else {
-                        (li * width + o) * 4
-                    };
-                    s0 += src[lidx] * frac;
-                    s1 += src[lidx + 1] * frac;
-                    s2 += src[lidx + 2] * frac;
-                    s3 += src[lidx + 3] * frac;
-                }
-                let right = ii + r + 1;
-                if right <= max_i {
-                    let ri = right as usize;
-                    let ridx = if horizontal {
-                        (o * width + ri) * 4
-                    } else {
-                        (ri * width + o) * 4
-                    };
-                    s0 += src[ridx] * frac;
-                    s1 += src[ridx + 1] * frac;
-                    s2 += src[ridx + 2] * frac;
-                    s3 += src[ridx + 3] * frac;
-                }
+                let li = (ii - r - 1).clamp(0, max_i) as usize;
+                let lidx = if horizontal {
+                    (o * width + li) * 4
+                } else {
+                    (li * width + o) * 4
+                };
+                s0 += src[lidx] * frac;
+                s1 += src[lidx + 1] * frac;
+                s2 += src[lidx + 2] * frac;
+                s3 += src[lidx + 3] * frac;
+                let ri = (ii + r + 1).clamp(0, max_i) as usize;
+                let ridx = if horizontal {
+                    (o * width + ri) * 4
+                } else {
+                    (ri * width + o) * 4
+                };
+                s0 += src[ridx] * frac;
+                s1 += src[ridx + 1] * frac;
+                s2 += src[ridx + 2] * frac;
+                s3 += src[ridx + 3] * frac;
             }
             let didx = if horizontal {
                 (o * width + i) * 4
@@ -2660,32 +2681,41 @@ fn box_blur_alpha_1d(
             prefix[i + 1] = prefix[i] + src[idx];
         }
         let max_i = (inner as isize) - 1;
+        let first_idx = if horizontal { o * width } else { o };
+        let last_idx = if horizontal {
+            o * width + (inner - 1)
+        } else {
+            (inner - 1) * width + o
+        };
         for i in 0..inner {
             let ii = i as isize;
-            let lo = (ii - r).max(0) as usize;
-            let hi = (ii + r).min(max_i) as usize;
+            let lo_raw = ii - r;
+            let hi_raw = ii + r;
+            let lo = lo_raw.max(0) as usize;
+            let hi = hi_raw.min(max_i) as usize;
             let mut sum = prefix[hi + 1] - prefix[lo];
+            // Match wgpu's clamp_linear (AddressMode::ClampToEdge) at texture borders.
+            if lo_raw < 0 {
+                sum += src[first_idx] * ((-lo_raw) as f32);
+            }
+            if hi_raw > max_i {
+                sum += src[last_idx] * ((hi_raw - max_i) as f32);
+            }
             if frac > 0.0 {
-                let left = ii - r - 1;
-                if left >= 0 {
-                    let li = left as usize;
-                    let lidx = if horizontal {
-                        o * width + li
-                    } else {
-                        li * width + o
-                    };
-                    sum += src[lidx] * frac;
-                }
-                let right = ii + r + 1;
-                if right <= max_i {
-                    let ri = right as usize;
-                    let ridx = if horizontal {
-                        o * width + ri
-                    } else {
-                        ri * width + o
-                    };
-                    sum += src[ridx] * frac;
-                }
+                let li = (ii - r - 1).clamp(0, max_i) as usize;
+                let lidx = if horizontal {
+                    o * width + li
+                } else {
+                    li * width + o
+                };
+                sum += src[lidx] * frac;
+                let ri = (ii + r + 1).clamp(0, max_i) as usize;
+                let ridx = if horizontal {
+                    o * width + ri
+                } else {
+                    ri * width + o
+                };
+                sum += src[ridx] * frac;
             }
             let didx = if horizontal {
                 o * width + i
