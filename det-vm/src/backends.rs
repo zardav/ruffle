@@ -835,13 +835,11 @@ fn encode_filters_binary(filters: &[Filter], out: &mut Vec<u8>) {
                 out.extend_from_slice(&ox.to_le_bytes());
                 out.extend_from_slice(&oy.to_le_bytes());
             }
-            Filter::ColorMatrixFilter(cm) => {
-                if !cm.impotent() {
-                    emitted += 1;
-                    out.push(3);
-                    for &v in &cm.matrix {
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+            Filter::ColorMatrixFilter(cm) if !cm.impotent() => {
+                emitted += 1;
+                out.push(3);
+                for &v in &cm.matrix {
+                    out.extend_from_slice(&v.to_le_bytes());
                 }
             }
             _ => {}
