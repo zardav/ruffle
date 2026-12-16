@@ -5732,4 +5732,392 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             }
         }
     });
+
+    it("CanvasAudioBridge decodes CCH1 vector caches and rasterizes filtered cacheAsBitmap at native HiDPI", () => {
+        const pushU8 = (arr: number[], v: number) => arr.push(v & 0xff);
+        const pushI16 = (arr: number[], v: number) => {
+            arr.push(v & 0xff, (v >>> 8) & 0xff);
+        };
+        const pushU32 = (arr: number[], v: number) => {
+            arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+        };
+        const pushF32 = (arr: number[], v: number) => {
+            const b = new ArrayBuffer(4);
+            new DataView(b).setFloat32(0, v, true);
+            const u = new Uint8Array(b);
+            arr.push(u[0]!, u[1]!, u[2]!, u[3]!);
+        };
+        const pushMatrix = (
+            arr: number[],
+            a: number,
+            b: number,
+            c: number,
+            d: number,
+            tx: number,
+            ty: number,
+        ) => {
+            pushF32(arr, a);
+            pushF32(arr, b);
+            pushF32(arr, c);
+            pushF32(arr, d);
+            pushF32(arr, tx);
+            pushF32(arr, ty);
+        };
+
+        // Main stage command: RenderBitmap(id=7, matrix=translate(10, 20), region=0..20 x 0..10)
+        const stageCmds: number[] = [];
+        pushU32(stageCmds, 1); // 1 command
+        pushU8(stageCmds, 1); // opcode 1 = render_bitmap
+        pushU32(stageCmds, 7); // bitmap_id = 7
+        pushMatrix(stageCmds, 1, 0, 0, 1, 10, 20);
+        // color_transform identity: 4xf32 mul=1, 4xi16 add=0
+        pushF32(stageCmds, 1);
+        pushF32(stageCmds, 1);
+        pushF32(stageCmds, 1);
+        pushF32(stageCmds, 1);
+        pushI16(stageCmds, 0);
+        pushI16(stageCmds, 0);
+        pushI16(stageCmds, 0);
+        pushI16(stageCmds, 0);
+        pushU8(stageCmds, 1); // smoothing = true
+        pushU32(stageCmds, 0);
+        pushU32(stageCmds, 0);
+        pushU32(stageCmds, 20);
+        pushU32(stageCmds, 10);
+
+        // Vector cache commands for id=7 (20x10 logical): DrawRect(red, 8x4 at (6, 3))
+        const vcCmds: number[] = [];
+        pushU32(vcCmds, 1); // 1 command
+        pushU8(vcCmds, 2); // opcode 2 = draw_rect
+        pushU8(vcCmds, 255);
+        pushU8(vcCmds, 0);
+        pushU8(vcCmds, 0);
+        pushU8(vcCmds, 255);
+        pushMatrix(vcCmds, 8, 0, 0, 4, 6, 3);
+
+        // Vector cache filters: GlowFilter (black outer glow, blur=2, strength=2, composite_source=true)
+        const vcFilters: number[] = [];
+        pushU32(vcFilters, 1); // 1 filter
+        pushU8(vcFilters, 2); // tag 2 = glow / drop_shadow
+        pushU8(vcFilters, 0);
+        pushU8(vcFilters, 0);
+        pushU8(vcFilters, 0);
+        pushU8(vcFilters, 255);
+        pushF32(vcFilters, 2.0); // blur_x
+        pushF32(vcFilters, 2.0); // blur_y
+        pushF32(vcFilters, 2.0); // strength
+        pushU8(vcFilters, 1); // passes
+        pushU8(vcFilters, 4); // flags: composite_source
+        pushF32(vcFilters, 0.0); // offset_x
+        pushF32(vcFilters, 0.0); // offset_y
+
+        // Build RFD2 packet + trailing CCH1 chunk
+        const bytes: number[] = [];
+        bytes.push(0x52, 0x46, 0x44, 0x32); // "RFD2"
+        pushU32(bytes, 320); // width
+        pushU32(bytes, 240); // height
+        bytes.push(0, 0, 0, 255); // clear
+        pushU32(bytes, 1); // frameIndex
+        pushU32(bytes, 0); // renderDigest lo
+        pushU32(bytes, 0); // renderDigest hi
+        pushU32(bytes, 0); // audioDigest lo
+        pushU32(bytes, 0); // audioDigest hi
+        pushU32(bytes, 0); // freedShapes
+        pushU32(bytes, 0); // freedBitmaps
+        pushU32(bytes, 0); // dirtyShapes
+        pushU32(bytes, 1); // dirtyBitmaps = 1 (1x fallback for id=7)
+        pushU32(bytes, 7); // bmp id
+        pushU32(bytes, 20); // bmp width
+        pushU32(bytes, 10); // bmp height
+        pushU32(bytes, 20 * 10 * 4); // rgba byte len
+        for (let i = 0; i < 20 * 10 * 4; i++) {
+            bytes.push(0);
+        }
+        pushU32(bytes, stageCmds.length); // cmdBytesLen
+        bytes.push(...stageCmds);
+        pushU32(bytes, 0); // pcmCount = 0
+
+        // Trailing "CCH1" chunk
+        bytes.push(0x43, 0x43, 0x48, 0x31);
+        pushU32(bytes, 1); // vcCount = 1
+        pushU32(bytes, 7); // id = 7
+        pushU32(bytes, 20); // logical width
+        pushU32(bytes, 10); // logical height
+        bytes.push(0, 0, 0, 0); // clear transparent
+        pushU32(bytes, vcCmds.length);
+        bytes.push(...vcCmds);
+        pushU32(bytes, vcFilters.length);
+        bytes.push(...vcFilters);
+
+        const pkt = new Uint8Array(bytes);
+
+        // 1. Decode with skipCommands: false and skipCommands: true — CCH1 must always decode
+        const fullDecoded = decodeFramePacket(pkt, { skipCommands: false });
+        assert.strictEqual(fullDecoded.dirtyVectorCaches.length, 1);
+        assert.strictEqual(fullDecoded.dirtyVectorCaches[0]?.id, 7);
+        assert.strictEqual(fullDecoded.dirtyVectorCaches[0]?.width, 20);
+        assert.strictEqual(fullDecoded.dirtyVectorCaches[0]?.height, 10);
+        assert.strictEqual(fullDecoded.dirtyVectorCaches[0]?.commands.length, 1);
+        assert.strictEqual(fullDecoded.dirtyVectorCaches[0]?.filters.length, 1);
+        assert.strictEqual(fullDecoded.dirtyVectorCaches[0]?.filters[0]?.kind, "glow");
+
+        const skipDecoded = decodeFramePacket(pkt, { skipCommands: true });
+        assert.strictEqual(skipDecoded.commands.length, 0);
+        assert.strictEqual(skipDecoded.dirtyVectorCaches.length, 1);
+
+        // 2. Render through CanvasAudioBridge at 2x DPR with pixel-backed mock canvas
+        let rectW = 320;
+        let rectH = 240;
+        const drawCalls: Array<{
+            srcW: number;
+            srcH: number;
+            sx: number;
+            sy: number;
+            sw: number;
+            sh: number;
+            dw: number;
+            dh: number;
+        }> = [];
+        const createdCanvases: Array<{ width: number; height: number; pixels: Uint8ClampedArray }> = [];
+
+        const makePixelMockCanvas = (recordDraws: boolean) => {
+            const state = {
+                width: 0,
+                height: 0,
+                pixels: new Uint8ClampedArray(0),
+            };
+            let curTransform = [1, 0, 0, 1, 0, 0];
+            const stack: Array<number[]> = [];
+            const ensurePixels = () => {
+                const need = state.width * state.height * 4;
+                if (state.pixels.length !== need) {
+                    state.pixels = new Uint8ClampedArray(need);
+                }
+            };
+            const ctx = {
+                fillStyle: "",
+                globalCompositeOperation: "source-over",
+                globalAlpha: 1,
+                imageSmoothingEnabled: true,
+                imageSmoothingQuality: "low",
+                save: () => {
+                    stack.push([...curTransform]);
+                },
+                restore: () => {
+                    curTransform = stack.pop() ?? [1, 0, 0, 1, 0, 0];
+                },
+                setTransform: (a: number, b = 0, c = 0, d = 1, e = 0, f = 0) => {
+                    curTransform = [a, b, c, d, e, f];
+                },
+                transform: (a: number, b: number, c: number, d: number, e: number, f: number) => {
+                    const [a0, b0, c0, d0, e0, f0] = curTransform as [
+                        number,
+                        number,
+                        number,
+                        number,
+                        number,
+                        number,
+                    ];
+                    curTransform = [
+                        a0 * a + c0 * b,
+                        b0 * a + d0 * b,
+                        a0 * c + c0 * d,
+                        b0 * c + d0 * d,
+                        a0 * e + c0 * f + e0,
+                        b0 * e + d0 * f + f0,
+                    ];
+                },
+                clearRect: () => {},
+                fillRect: (x: number, y: number, w: number, h: number) => {
+                    ensurePixels();
+                    const [a, , , d, tx, ty] = curTransform as [
+                        number,
+                        number,
+                        number,
+                        number,
+                        number,
+                        number,
+                    ];
+                    const x0 = Math.max(0, Math.floor(x * a + tx));
+                    const y0 = Math.max(0, Math.floor(y * d + ty));
+                    const x1 = Math.min(state.width, Math.ceil((x + w) * a + tx));
+                    const y1 = Math.min(state.height, Math.ceil((y + h) * d + ty));
+                    const isRed = ctx.fillStyle.includes("255,0,0");
+                    for (let py = y0; py < y1; py++) {
+                        for (let px = x0; px < x1; px++) {
+                            const off = (py * state.width + px) * 4;
+                            state.pixels[off] = isRed ? 255 : 0;
+                            state.pixels[off + 1] = 0;
+                            state.pixels[off + 2] = 0;
+                            state.pixels[off + 3] = 255;
+                        }
+                    }
+                },
+                getImageData: (_x: number, _y: number, w: number, h: number) => {
+                    ensurePixels();
+                    return { width: w, height: h, data: new Uint8ClampedArray(state.pixels) };
+                },
+                putImageData: (img: { data: Uint8ClampedArray }) => {
+                    ensurePixels();
+                    state.pixels.set(img.data.subarray(0, state.pixels.length));
+                },
+                drawImage: (
+                    img: { width: number; height: number },
+                    sx: number,
+                    sy: number,
+                    sw: number,
+                    sh: number,
+                    _dx: number,
+                    _dy: number,
+                    dw: number,
+                    dh: number,
+                ) => {
+                    if (recordDraws) {
+                        drawCalls.push({
+                            srcW: img.width,
+                            srcH: img.height,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            dw,
+                            dh,
+                        });
+                    }
+                },
+                getTransform: () => ({
+                    a: curTransform[0]!,
+                    b: curTransform[1]!,
+                    c: curTransform[2]!,
+                    d: curTransform[3]!,
+                    e: curTransform[4]!,
+                    f: curTransform[5]!,
+                }),
+            };
+            return {
+                get width() {
+                    return state.width;
+                },
+                set width(v: number) {
+                    state.width = v;
+                },
+                get height() {
+                    return state.height;
+                },
+                set height(v: number) {
+                    state.height = v;
+                },
+                get pixels() {
+                    return state.pixels;
+                },
+                style: { objectFit: "contain" },
+                getContext: () => ctx,
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: rectW, height: rectH }),
+                addEventListener: () => {},
+                removeEventListener: () => {},
+            };
+        };
+
+        const roCallbacks: Array<() => void> = [];
+        class FakeResizeObserver {
+            constructor(cb: () => void) {
+                roCallbacks.push(cb);
+            }
+            observe(): void {}
+            disconnect(): void {}
+        }
+
+        const origDocument = (globalThis as Record<string, unknown>)["document"];
+        const origWindow = (globalThis as Record<string, unknown>)["window"];
+        const origRO = (globalThis as Record<string, unknown>)["ResizeObserver"];
+        const fakeWindow = {
+            devicePixelRatio: 2,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+        };
+        (globalThis as Record<string, unknown>)["window"] = fakeWindow;
+        (globalThis as Record<string, unknown>)["ResizeObserver"] = FakeResizeObserver;
+        (globalThis as Record<string, unknown>)["document"] = {
+            createElement: () => {
+                const c = makePixelMockCanvas(false);
+                createdCanvases.push(c);
+                return c;
+            },
+            addEventListener: () => {},
+            removeEventListener: () => {},
+        };
+
+        try {
+            const mainCanvas = makePixelMockCanvas(true);
+            const bridge = new CanvasAudioBridge();
+            bridge.attachCanvas(mainCanvas as unknown as HTMLCanvasElement, () => {});
+            bridge.presentPacket(pkt, { drawCanvas: true, playAudio: false });
+
+            // Main canvas is 2x DPR (640x480), so cached 20x10 sprite must rasterize at 40x20!
+            assert.strictEqual(mainCanvas.width, 640);
+            assert.strictEqual(mainCanvas.height, 480);
+            assert.strictEqual(drawCalls.length, 1);
+            assert.deepStrictEqual(drawCalls[0], {
+                srcW: 40,
+                srcH: 20,
+                sx: 0,
+                sy: 0,
+                sw: 40,
+                sh: 20,
+                dw: 20,
+                dh: 10,
+            });
+
+            // Verify GlowFilter ran at 2x HiDPI: pixel just outside the red rect (x=11, y=10)
+            // has non-zero black glow alpha, while interior (x=20, y=10) stays opaque red!
+            const hiCanvas = createdCanvases.find((c) => c.width === 40 && c.height === 20);
+            assert.ok(hiCanvas, "expected 40x20 HiDPI offscreen vector cache canvas");
+            const innerOff = (10 * 40 + 20) * 4;
+            assert.strictEqual(hiCanvas.pixels[innerOff], 255);
+            assert.strictEqual(hiCanvas.pixels[innerOff + 3], 255);
+            const haloOff = (10 * 40 + 11) * 4;
+            assert.ok(
+                hiCanvas.pixels[haloOff + 3]! > 0,
+                `expected non-zero HiDPI glow halo alpha at (11, 10), got ${hiCanvas.pixels[haloOff + 3]}`,
+            );
+
+            // Snapshot & restore preserves vectorCaches
+            const snap = bridge.snapshotResources();
+            assert.strictEqual(snap.vectorCaches?.size, 1);
+            bridge.clearResources();
+            bridge.restoreResources(snap);
+
+            // ResizeObserver to 3x DPR re-rasterizes vector cache at 60x30!
+            fakeWindow.devicePixelRatio = 3;
+            roCallbacks[0]?.();
+            assert.strictEqual(drawCalls.length, 2);
+            assert.deepStrictEqual(drawCalls[1], {
+                srcW: 60,
+                srcH: 30,
+                sx: 0,
+                sy: 0,
+                sw: 60,
+                sh: 30,
+                dw: 20,
+                dh: 10,
+            });
+            bridge.detachCanvas();
+        } finally {
+            if (origDocument === undefined) {
+                delete (globalThis as Record<string, unknown>)["document"];
+            } else {
+                (globalThis as Record<string, unknown>)["document"] = origDocument;
+            }
+            if (origWindow === undefined) {
+                delete (globalThis as Record<string, unknown>)["window"];
+            } else {
+                (globalThis as Record<string, unknown>)["window"] = origWindow;
+            }
+            if (origRO === undefined) {
+                delete (globalThis as Record<string, unknown>)["ResizeObserver"];
+            } else {
+                (globalThis as Record<string, unknown>)["ResizeObserver"] = origRO;
+            }
+        }
+    });
 });

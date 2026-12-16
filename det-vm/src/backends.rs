@@ -95,6 +95,8 @@ impl Drop for ProxyBitmapHandle {
         {
             st.bitmaps.remove(&self.id);
             st.dirty_bitmaps.remove(&self.id);
+            st.vector_caches.remove(&self.id);
+            st.dirty_vector_caches.remove(&self.id);
             st.freed_bitmaps.insert(self.id);
         }
     }
@@ -756,14 +758,108 @@ fn encode_command_list_binary(list: &CommandList, out: &mut Vec<u8>) {
     out[count_pos..count_pos + 4].copy_from_slice(&emitted.to_le_bytes());
 }
 
+/// Optional trailing extension chunk magic (`CCH1`) appended after PCM in `RFD2` packets
+/// carrying lossless vector commands and Flash 8 filter parameters for `cacheAsBitmap` entries
+/// so HiDPI hosts can rasterize cached/filtered MovieClips at native display resolution while
+/// remaining 100% backwards-compatible with decoders that stop after PCM.
+pub const VECTOR_CACHE_CHUNK_MAGIC: [u8; 4] = *b"CCH1";
+
+struct StoredVectorCache {
+    id: u32,
+    width: u32,
+    height: u32,
+    clear: ProxyColor,
+    commands_bin: Vec<u8>,
+    filters_bin: Vec<u8>,
+}
+
+fn encode_filters_binary(filters: &[Filter], out: &mut Vec<u8>) {
+    let count_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let mut emitted: u32 = 0;
+    for filter in filters {
+        match filter {
+            Filter::BlurFilter(blur) => {
+                emitted += 1;
+                out.push(1);
+                out.extend_from_slice(&blur.blur_x.to_f32().to_le_bytes());
+                out.extend_from_slice(&blur.blur_y.to_f32().to_le_bytes());
+                out.push(blur.num_passes().min(15));
+            }
+            Filter::GlowFilter(glow) => {
+                emitted += 1;
+                out.push(2);
+                ProxyColor::from(glow.color).write_binary(out);
+                out.extend_from_slice(&glow.blur_x.to_f32().to_le_bytes());
+                out.extend_from_slice(&glow.blur_y.to_f32().to_le_bytes());
+                out.extend_from_slice(&glow.strength.to_f32().to_le_bytes());
+                out.push(glow.num_passes().min(15));
+                let mut flags = 0u8;
+                if glow.is_inner() {
+                    flags |= 1;
+                }
+                if glow.is_knockout() {
+                    flags |= 2;
+                }
+                if glow.composite_source() {
+                    flags |= 4;
+                }
+                out.push(flags);
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            Filter::DropShadowFilter(ds) => {
+                emitted += 1;
+                let glow = ds.inner_glow_filter();
+                let distance = ds.distance.to_f32();
+                let angle = ds.angle.to_f32();
+                let ox = -libm::cosf(angle) * distance;
+                let oy = -libm::sinf(angle) * distance;
+                out.push(2);
+                ProxyColor::from(glow.color).write_binary(out);
+                out.extend_from_slice(&glow.blur_x.to_f32().to_le_bytes());
+                out.extend_from_slice(&glow.blur_y.to_f32().to_le_bytes());
+                out.extend_from_slice(&glow.strength.to_f32().to_le_bytes());
+                out.push(glow.num_passes().min(15));
+                let mut flags = 0u8;
+                if glow.is_inner() {
+                    flags |= 1;
+                }
+                if glow.is_knockout() {
+                    flags |= 2;
+                }
+                if glow.composite_source() {
+                    flags |= 4;
+                }
+                out.push(flags);
+                out.extend_from_slice(&ox.to_le_bytes());
+                out.extend_from_slice(&oy.to_le_bytes());
+            }
+            Filter::ColorMatrixFilter(cm) => {
+                if !cm.impotent() {
+                    emitted += 1;
+                    out.push(3);
+                    for &v in &cm.matrix {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out[count_pos..count_pos + 4].copy_from_slice(&emitted.to_le_bytes());
+}
+
 pub struct ProxyRenderState {
     dimensions: ViewportDimensions,
     next_shape_id: u32,
     next_bitmap_id: u32,
     shapes: BTreeMap<u32, StoredShape>,
     bitmaps: BTreeMap<u32, StoredBitmap>,
+    vector_caches: BTreeMap<u32, StoredVectorCache>,
     dirty_shapes: BTreeSet<u32>,
     dirty_bitmaps: BTreeSet<u32>,
+    dirty_vector_caches: BTreeSet<u32>,
     freed_shapes: BTreeSet<u32>,
     freed_bitmaps: BTreeSet<u32>,
     suppress_frame_submit: bool,
@@ -783,8 +879,10 @@ impl ProxyRenderState {
             next_bitmap_id: 1,
             shapes: BTreeMap::new(),
             bitmaps: BTreeMap::new(),
+            vector_caches: BTreeMap::new(),
             dirty_shapes: BTreeSet::new(),
             dirty_bitmaps: BTreeSet::new(),
+            dirty_vector_caches: BTreeSet::new(),
             freed_shapes: BTreeSet::new(),
             freed_bitmaps: BTreeSet::new(),
             suppress_frame_submit: false,
@@ -815,11 +913,15 @@ impl ProxyRenderHandle {
         let mut st = self.state.lock().unwrap();
         let shape_ids: Vec<u32> = st.shapes.keys().copied().collect();
         let bitmap_ids: Vec<u32> = st.bitmaps.keys().copied().collect();
+        let vc_ids: Vec<u32> = st.vector_caches.keys().copied().collect();
         for id in shape_ids {
             st.dirty_shapes.insert(id);
         }
         for id in bitmap_ids {
             st.dirty_bitmaps.insert(id);
+        }
+        for id in vc_ids {
+            st.dirty_vector_caches.insert(id);
         }
     }
 
@@ -928,6 +1030,8 @@ impl ProxyRenderHandle {
         st.dirty_shapes.clear();
         let dirty_bitmap_ids: Vec<u32> = st.dirty_bitmaps.iter().copied().collect();
         st.dirty_bitmaps.clear();
+        let dirty_vc_ids: Vec<u32> = st.dirty_vector_caches.iter().copied().collect();
+        st.dirty_vector_caches.clear();
 
         let cmd_slice = &st.last_commands_bin[4..];
         let mut out = Vec::with_capacity(
@@ -988,6 +1092,25 @@ impl ProxyRenderHandle {
             .zip(out[pcm_start..].as_chunks_mut::<4>().0)
         {
             *dst = sample.to_le_bytes();
+        }
+
+        let dirty_vcs: Vec<&StoredVectorCache> = dirty_vc_ids
+            .iter()
+            .filter_map(|id| st.vector_caches.get(id))
+            .collect();
+        if !dirty_vcs.is_empty() {
+            out.extend_from_slice(&VECTOR_CACHE_CHUNK_MAGIC);
+            out.extend_from_slice(&(dirty_vcs.len() as u32).to_le_bytes());
+            for vc in dirty_vcs {
+                out.extend_from_slice(&vc.id.to_le_bytes());
+                out.extend_from_slice(&vc.width.to_le_bytes());
+                out.extend_from_slice(&vc.height.to_le_bytes());
+                vc.clear.write_binary(&mut out);
+                out.extend_from_slice(&(vc.commands_bin.len() as u32).to_le_bytes());
+                out.extend_from_slice(&vc.commands_bin);
+                out.extend_from_slice(&(vc.filters_bin.len() as u32).to_le_bytes());
+                out.extend_from_slice(&vc.filters_bin);
+            }
         }
 
         out
@@ -1114,9 +1237,25 @@ impl ProxyRenderBackend {
             if !entry.filters.is_empty() {
                 apply_filters_to_premul_rgba(width, height, &mut dst_rgba, &entry.filters);
             }
+            let mut commands_bin = Vec::new();
+            encode_command_list_binary(&entry.commands, &mut commands_bin);
+            let mut filters_bin = Vec::new();
+            encode_filters_binary(&entry.filters, &mut filters_bin);
             if let Some(bmp) = st.bitmaps.get_mut(&id) {
                 bmp.rgba = dst_rgba;
                 st.dirty_bitmaps.insert(id);
+                st.vector_caches.insert(
+                    id,
+                    StoredVectorCache {
+                        id,
+                        width,
+                        height,
+                        clear: entry.clear.into(),
+                        commands_bin,
+                        filters_bin,
+                    },
+                );
+                st.dirty_vector_caches.insert(id);
             }
         }
     }
@@ -3188,6 +3327,8 @@ impl RenderBackend for ProxyRenderBackend {
             rgba: dst_bmp.rgba.clone(),
             stride_bytes: dst_bmp.width * 4,
         };
+        st.vector_caches.remove(&dst_id);
+        st.dirty_vector_caches.remove(&dst_id);
         st.dirty_bitmaps.insert(dst_id);
         Some(Box::new(sync))
     }
@@ -3240,6 +3381,8 @@ impl RenderBackend for ProxyRenderBackend {
 
         if let Some(bmp) = st.bitmaps.get_mut(&id) {
             bmp.rgba = dst_rgba;
+            st.vector_caches.remove(&id);
+            st.dirty_vector_caches.remove(&id);
             st.dirty_bitmaps.insert(id);
         }
 
@@ -3398,6 +3541,8 @@ impl RenderBackend for ProxyRenderBackend {
                         .copy_from_slice(&src[src_off..src_off + byte_len]);
                 }
             }
+            st.vector_caches.remove(&id);
+            st.dirty_vector_caches.remove(&id);
             st.dirty_bitmaps.insert(id);
         }
         Ok(())
@@ -4957,5 +5102,110 @@ mod tests {
             (110..=145).contains(&diag_a),
             "expected smooth partial alpha (~128) on diagonal pixel, got {diag_a}"
         );
+    }
+
+    #[test]
+    fn rfd2_appends_cch1_vector_cache_chunk_and_evicts_on_mutation_or_drop() {
+        let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions {
+            width: 32,
+            height: 32,
+            scale_factor: 1.0,
+        });
+        let cache_bmp = backend
+            .create_empty_texture(NonZeroU32::new(16).unwrap(), NonZeroU32::new(16).unwrap())
+            .unwrap();
+        let cache_id = extract_bitmap_id(&cache_bmp).unwrap();
+        // Drain initial dirty texture before submitting cacheAsBitmap entry
+        let initial_pkt = handle.encode_frame_packet(0, &[], 0);
+        assert!(
+            !initial_pkt.windows(4).any(|w| w == VECTOR_CACHE_CHUNK_MAGIC),
+            "packets without dirty vector caches must omit CCH1"
+        );
+
+        let mut cache_cmds = CommandList::new();
+        cache_cmds.commands.push(Command::DrawRect {
+            color: Color {
+                r: 255,
+                g: 220,
+                b: 0,
+                a: 255,
+            },
+            matrix: Matrix::translate(swf::Twips::from_pixels(4.0), swf::Twips::from_pixels(4.0))
+                * Matrix::scale(8.0, 8.0),
+        });
+        let glow = Filter::GlowFilter(swf::GlowFilter {
+            color: Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            blur_x: swf::Fixed16::from_f32(3.0),
+            blur_y: swf::Fixed16::from_f32(3.0),
+            strength: swf::Fixed8::from_f32(2.0),
+            flags: swf::GlowFilterFlags::COMPOSITE_SOURCE | swf::GlowFilterFlags::from_passes(1),
+        });
+        let blur = Filter::BlurFilter(swf::BlurFilter {
+            blur_x: swf::Fixed16::from_f32(2.0),
+            blur_y: swf::Fixed16::from_f32(2.0),
+            flags: swf::BlurFilterFlags::from_passes(1),
+        });
+        backend.submit_frame(
+            Color::WHITE,
+            CommandList::new(),
+            vec![BitmapCacheEntry {
+                handle: cache_bmp.clone(),
+                commands: cache_cmds,
+                clear: Color::from_rgba(0),
+                filters: vec![glow, blur],
+            }],
+        );
+
+        let pkt1 = handle.encode_frame_packet(1, &[], 0);
+        let cch1_pos = pkt1
+            .windows(4)
+            .position(|w| w == VECTOR_CACHE_CHUNK_MAGIC)
+            .expect("dirty cacheAsBitmap entry must append CCH1 chunk");
+        let vc_count = u32::from_le_bytes(pkt1[cch1_pos + 4..cch1_pos + 8].try_into().unwrap());
+        let vc_id = u32::from_le_bytes(pkt1[cch1_pos + 8..cch1_pos + 12].try_into().unwrap());
+        let vc_w = u32::from_le_bytes(pkt1[cch1_pos + 12..cch1_pos + 16].try_into().unwrap());
+        let vc_h = u32::from_le_bytes(pkt1[cch1_pos + 16..cch1_pos + 20].try_into().unwrap());
+        assert_eq!(vc_count, 1);
+        assert_eq!(vc_id, cache_id);
+        assert_eq!((vc_w, vc_h), (16, 16));
+
+        // Subsequent frame with no dirty cacheAsBitmap entries must omit CCH1
+        let pkt2 = handle.encode_frame_packet(2, &[], 0);
+        assert!(
+            !pkt2.windows(4).any(|w| w == VECTOR_CACHE_CHUNK_MAGIC),
+            "clean frame must not re-emit CCH1"
+        );
+
+        // mark_all_resources_dirty() (rollback/restore sync) must re-emit CCH1
+        handle.mark_all_resources_dirty();
+        let pkt3 = handle.encode_frame_packet(3, &[], 0);
+        assert!(
+            pkt3.windows(4).any(|w| w == VECTOR_CACHE_CHUNK_MAGIC),
+            "mark_all_resources_dirty must re-emit CCH1"
+        );
+
+        // Direct BitmapData pixel mutation via update_texture() must evict vector cache
+        let src = Bitmap::new(
+            16,
+            16,
+            ruffle_render::bitmap::BitmapFormat::Rgba,
+            vec![128u8; 16 * 16 * 4],
+        );
+        backend
+            .update_texture(&cache_bmp, src, PixelRegion::for_whole_size(16, 16))
+            .unwrap();
+        assert!(
+            !backend.state.lock().unwrap().vector_caches.contains_key(&cache_id),
+            "update_texture must evict stale vector cache"
+        );
+
+        // Dropping handle clears vector_caches cleanly as well
+        drop(cache_bmp);
+        assert!(backend.state.lock().unwrap().vector_caches.is_empty());
     }
 }
