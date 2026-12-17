@@ -1662,6 +1662,7 @@ try {
                     p.style.width = `${w}px`;
                     p.style.height = `${h}px`;
                     await new Promise((r) => requestAnimationFrame(r));
+                    await new Promise((r) => requestAnimationFrame(r));
                     p.stepFrame([], { render: true, playAudio: false });
                     const canvas = p.shadowRoot?.querySelector("canvas");
                     const cw = canvas?.width ?? 0;
