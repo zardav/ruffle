@@ -10,6 +10,7 @@ import { currentScriptURL } from "../current-script.js";
 import {
     CanvasAudioBridge,
     type BridgeResourceSnapshot,
+    type WgpuPresenterLike,
 } from "./canvas-bridge.js";
 import type { MovieMetadata } from "../public/player/movie-metadata.js";
 import {
@@ -664,6 +665,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     attachCanvas(
         canvas: HTMLCanvasElement,
         virtualKeyboard?: HTMLInputElement | null,
+        gpuPresenter?: WgpuPresenterLike | null,
     ): void {
         this.#bridge.attachCanvas(canvas, (ev) => {
             if (this.#loadedReplay && !this.#replayTakenOver) {
@@ -690,7 +692,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#pendingLiveInputs.shift();
             }
             this.#pendingLiveInputs.push(ev);
-        }, virtualKeyboard);
+        }, virtualKeyboard, gpuPresenter);
     }
 
     setVolume(volume: number): void {

@@ -1,0 +1,1673 @@
+//! GPU-accelerated `RFD2` + `CCH1` frame packet presenter powered by Ruffle's
+//! upstream `WgpuRenderBackend<SwapChainTarget>` (`wgpu-webgl`).
+//!
+//! Feeds deterministic VM frame packets directly into the exact same GPU
+//! tessellator, 4x MSAA rasterizer, WGSL gradient/blend shaders, and Flash 8
+//! filter shaders (`BlurFilter`, `GlowFilter`, `DropShadowFilter`,
+//! `ColorMatrixFilter`, `BevelFilter`, `DisplacementMapFilter`) used by
+//! Standard Ruffle so Deterministic Web achieves pixel-identical rendering at
+//! native HiDPI resolution without altering deterministic VM state.
+
+use ruffle_render::backend::{BitmapCacheEntry, RenderBackend, ShapeHandle, ViewportDimensions};
+use ruffle_render::bitmap::{
+    Bitmap, BitmapFormat, BitmapHandle, BitmapSize, BitmapSource, PixelRegion, PixelSnapping,
+};
+use ruffle_render::commands::{Command, CommandList, RenderBlendMode};
+use ruffle_render::filters::{DisplacementMapFilter, DisplacementMapFilterMode, Filter};
+use ruffle_render::matrix::Matrix;
+use ruffle_render::quality::StageQuality;
+use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
+use ruffle_render::transform::Transform;
+use ruffle_render_wgpu::backend::WgpuRenderBackend;
+use ruffle_render_wgpu::target::SwapChainTarget;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+use swf::{
+    BevelFilter, BevelFilterFlags, BlendMode, BlurFilter, BlurFilterFlags, Color,
+    ColorMatrixFilter, ColorTransform, DropShadowFilter, DropShadowFilterFlags, FillStyle, Fixed8,
+    Fixed16, GlowFilter, GlowFilterFlags, Gradient, GradientInterpolation, GradientRecord,
+    GradientSpread, LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle, Twips,
+};
+use wasm_bindgen::prelude::*;
+use web_sys::HtmlCanvasElement;
+
+const RFD2_MAGIC: [u8; 4] = *b"RFD2";
+const CCH1_MAGIC: [u8; 4] = *b"CCH1";
+const MAX_SNAPSHOTS: usize = 64;
+const MAX_GPU_DIM: u32 = 4096;
+
+#[derive(Clone)]
+struct Rfd2GradientStop {
+    ratio: f32,
+    color: Color,
+}
+
+#[derive(Clone)]
+enum Rfd2FillStyle {
+    Color(Color),
+    LinearGradient {
+        matrix: Matrix,
+        spread: u8,
+        interpolation: u8,
+        stops: Vec<Rfd2GradientStop>,
+    },
+    RadialGradient {
+        matrix: Matrix,
+        focal_point: f32,
+        spread: u8,
+        interpolation: u8,
+        stops: Vec<Rfd2GradientStop>,
+    },
+    Bitmap {
+        bitmap_id: u32,
+        matrix: Matrix,
+        is_smoothed: bool,
+        is_repeating: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Rfd2DrawOp {
+    MoveTo { x: f32, y: f32 },
+    LineTo { x: f32, y: f32 },
+    QuadTo { cx: f32, cy: f32, x: f32, y: f32 },
+    CubicTo {
+        c1x: f32,
+        c1y: f32,
+        c2x: f32,
+        c2y: f32,
+        x: f32,
+        y: f32,
+    },
+}
+
+#[derive(Clone)]
+enum Rfd2DrawPath {
+    Fill {
+        style: Rfd2FillStyle,
+        even_odd: bool,
+        ops: Vec<Rfd2DrawOp>,
+    },
+    Stroke {
+        width: f32,
+        cap: u8,
+        join: u8,
+        miter_limit: f32,
+        is_closed: bool,
+        style: Rfd2FillStyle,
+        ops: Vec<Rfd2DrawOp>,
+    },
+}
+
+struct Rfd2Shape {
+    id: u32,
+    paths: Vec<Rfd2DrawPath>,
+}
+
+struct Rfd2Bitmap {
+    id: u32,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+#[derive(Clone)]
+enum Rfd2Command {
+    RenderShape {
+        shape_id: u32,
+        transform: Transform,
+    },
+    RenderBitmap {
+        bitmap_id: u32,
+        transform: Transform,
+        smoothing: bool,
+        region: [u32; 4],
+    },
+    DrawRect {
+        color: Color,
+        matrix: Matrix,
+    },
+    DrawLine {
+        color: Color,
+        matrix: Matrix,
+    },
+    DrawLineRect {
+        color: Color,
+        matrix: Matrix,
+    },
+    PushMask,
+    ActivateMask,
+    DeactivateMask,
+    PopMask,
+    Blend {
+        mode: BlendMode,
+        commands: Vec<Rfd2Command>,
+    },
+    RenderAlphaMask {
+        maskee: Vec<Rfd2Command>,
+        mask: Vec<Rfd2Command>,
+    },
+}
+
+#[derive(Clone)]
+enum Rfd2Filter {
+    Blur {
+        blur_x: f32,
+        blur_y: f32,
+        passes: u8,
+    },
+    Glow {
+        color: Color,
+        blur_x: f32,
+        blur_y: f32,
+        strength: f32,
+        passes: u8,
+        flags: u8,
+        offset_x: f32,
+        offset_y: f32,
+    },
+    ColorMatrix {
+        matrix: [f32; 20],
+    },
+    Bevel {
+        shadow_color: Color,
+        highlight_color: Color,
+        blur_x: f32,
+        blur_y: f32,
+        angle: f32,
+        distance: f32,
+        strength: f32,
+        flags: u8,
+    },
+    DisplacementMap {
+        map_bitmap_id: u32,
+        map_point: (i32, i32),
+        component_x: u32,
+        component_y: u32,
+        scale_x: f32,
+        scale_y: f32,
+        viewscale_x: f32,
+        viewscale_y: f32,
+        mode: u8,
+        color: Color,
+    },
+}
+
+#[derive(Clone)]
+struct StoredVectorCache {
+    id: u32,
+    seq: u64,
+    width: u32,
+    height: u32,
+    clear: Color,
+    commands: Vec<Rfd2Command>,
+    filters: Vec<Rfd2Filter>,
+}
+
+struct DecodedPacket {
+    width: u32,
+    height: u32,
+    clear_color: Color,
+    freed_shapes: Vec<u32>,
+    freed_bitmaps: Vec<u32>,
+    dirty_shapes: Vec<Rfd2Shape>,
+    dirty_bitmaps: Vec<Rfd2Bitmap>,
+    commands: Vec<Rfd2Command>,
+    dirty_vector_caches: Vec<StoredVectorCache>,
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "RFD2 offset overflow".to_string())?;
+        if end > self.data.len() {
+            return Err(format!(
+                "RFD2 unexpected EOF at offset {} (needed {n}, len {})",
+                self.pos,
+                self.data.len()
+            ));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, String> {
+        let b = self.read_bytes(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_color(&mut self) -> Result<Color, String> {
+        let b = self.read_bytes(4)?;
+        Ok(Color {
+            r: b[0],
+            g: b[1],
+            b: b[2],
+            a: b[3],
+        })
+    }
+
+    fn read_matrix(&mut self) -> Result<Matrix, String> {
+        let a = self.read_f32()?;
+        let b = self.read_f32()?;
+        let c = self.read_f32()?;
+        let d = self.read_f32()?;
+        let tx = self.read_f32()?;
+        let ty = self.read_f32()?;
+        Ok(Matrix {
+            a,
+            b,
+            c,
+            d,
+            tx: Twips::from_pixels(f64::from(tx)),
+            ty: Twips::from_pixels(f64::from(ty)),
+        })
+    }
+
+    fn read_color_transform(&mut self) -> Result<ColorTransform, String> {
+        let r_mul = self.read_f32()?;
+        let g_mul = self.read_f32()?;
+        let b_mul = self.read_f32()?;
+        let a_mul = self.read_f32()?;
+        let r_add = self.read_i16()?;
+        let g_add = self.read_i16()?;
+        let b_add = self.read_i16()?;
+        let a_add = self.read_i16()?;
+        Ok(ColorTransform {
+            r_multiply: Fixed8::from_f32(r_mul),
+            g_multiply: Fixed8::from_f32(g_mul),
+            b_multiply: Fixed8::from_f32(b_mul),
+            a_multiply: Fixed8::from_f32(a_mul),
+            r_add,
+            g_add,
+            b_add,
+            a_add,
+        })
+    }
+
+    fn read_fill_style(&mut self) -> Result<Rfd2FillStyle, String> {
+        let tag = self.read_u8()?;
+        match tag {
+            0 => Ok(Rfd2FillStyle::Color(self.read_color()?)),
+            1 => {
+                let matrix = self.read_matrix()?;
+                let flags = self.read_u8()?;
+                let spread = flags & 3;
+                let interpolation = (flags >> 2) & 3;
+                let count = self.read_u16()? as usize;
+                let mut stops = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    let ratio = self.read_f32()?;
+                    let color = self.read_color()?;
+                    stops.push(Rfd2GradientStop { ratio, color });
+                }
+                Ok(Rfd2FillStyle::LinearGradient {
+                    matrix,
+                    spread,
+                    interpolation,
+                    stops,
+                })
+            }
+            2 => {
+                let matrix = self.read_matrix()?;
+                let focal_point = self.read_f32()?;
+                let flags = self.read_u8()?;
+                let spread = flags & 3;
+                let interpolation = (flags >> 2) & 3;
+                let count = self.read_u16()? as usize;
+                let mut stops = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    let ratio = self.read_f32()?;
+                    let color = self.read_color()?;
+                    stops.push(Rfd2GradientStop { ratio, color });
+                }
+                Ok(Rfd2FillStyle::RadialGradient {
+                    matrix,
+                    focal_point,
+                    spread,
+                    interpolation,
+                    stops,
+                })
+            }
+            3 => {
+                let bitmap_id = self.read_u32()?;
+                let matrix = self.read_matrix()?;
+                let flags = self.read_u8()?;
+                Ok(Rfd2FillStyle::Bitmap {
+                    bitmap_id,
+                    matrix,
+                    is_smoothed: (flags & 1) != 0,
+                    is_repeating: (flags & 2) != 0,
+                })
+            }
+            other => Err(format!("Unknown RFD2 fill style tag {other}")),
+        }
+    }
+
+    fn read_ops(&mut self) -> Result<Vec<Rfd2DrawOp>, String> {
+        let count = self.read_u32()? as usize;
+        let mut ops = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let tag = self.read_u8()?;
+            let op = match tag {
+                0 => Rfd2DrawOp::MoveTo {
+                    x: self.read_f32()?,
+                    y: self.read_f32()?,
+                },
+                1 => Rfd2DrawOp::LineTo {
+                    x: self.read_f32()?,
+                    y: self.read_f32()?,
+                },
+                2 => Rfd2DrawOp::QuadTo {
+                    cx: self.read_f32()?,
+                    cy: self.read_f32()?,
+                    x: self.read_f32()?,
+                    y: self.read_f32()?,
+                },
+                3 => Rfd2DrawOp::CubicTo {
+                    c1x: self.read_f32()?,
+                    c1y: self.read_f32()?,
+                    c2x: self.read_f32()?,
+                    c2y: self.read_f32()?,
+                    x: self.read_f32()?,
+                    y: self.read_f32()?,
+                },
+                other => return Err(format!("Unknown RFD2 draw op tag {other}")),
+            };
+            ops.push(op);
+        }
+        Ok(ops)
+    }
+
+    fn read_command_list(&mut self, depth: u32) -> Result<Vec<Rfd2Command>, String> {
+        if depth > 64 {
+            return Err("RFD2 command nesting limit exceeded".to_string());
+        }
+        let count = self.read_u32()? as usize;
+        let mut cmds = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let tag = self.read_u8()?;
+            let cmd = match tag {
+                0 => {
+                    let shape_id = self.read_u32()?;
+                    let matrix = self.read_matrix()?;
+                    let color_transform = self.read_color_transform()?;
+                    Rfd2Command::RenderShape {
+                        shape_id,
+                        transform: Transform {
+                            matrix,
+                            color_transform,
+                            ..Default::default()
+                        },
+                    }
+                }
+                1 => {
+                    let bitmap_id = self.read_u32()?;
+                    let matrix = self.read_matrix()?;
+                    let color_transform = self.read_color_transform()?;
+                    let smoothing = self.read_u8()? != 0;
+                    let region = [
+                        self.read_u32()?,
+                        self.read_u32()?,
+                        self.read_u32()?,
+                        self.read_u32()?,
+                    ];
+                    Rfd2Command::RenderBitmap {
+                        bitmap_id,
+                        transform: Transform {
+                            matrix,
+                            color_transform,
+                            ..Default::default()
+                        },
+                        smoothing,
+                        region,
+                    }
+                }
+                2 => Rfd2Command::DrawRect {
+                    color: self.read_color()?,
+                    matrix: self.read_matrix()?,
+                },
+                3 => Rfd2Command::DrawLine {
+                    color: self.read_color()?,
+                    matrix: self.read_matrix()?,
+                },
+                4 => Rfd2Command::DrawLineRect {
+                    color: self.read_color()?,
+                    matrix: self.read_matrix()?,
+                },
+                5 => Rfd2Command::PushMask,
+                6 => Rfd2Command::ActivateMask,
+                7 => Rfd2Command::DeactivateMask,
+                8 => Rfd2Command::PopMask,
+                9 => {
+                    let mode_u8 = self.read_u8()?;
+                    let mode = BlendMode::from_u8(mode_u8).unwrap_or(BlendMode::Normal);
+                    let commands = self.read_command_list(depth + 1)?;
+                    Rfd2Command::Blend { mode, commands }
+                }
+                10 => {
+                    let maskee = self.read_command_list(depth + 1)?;
+                    let mask = self.read_command_list(depth + 1)?;
+                    Rfd2Command::RenderAlphaMask { maskee, mask }
+                }
+                other => return Err(format!("Unknown RFD2 command tag {other}")),
+            };
+            cmds.push(cmd);
+        }
+        Ok(cmds)
+    }
+
+    fn read_filters(&mut self) -> Result<Vec<Rfd2Filter>, String> {
+        let count = self.read_u32()? as usize;
+        if count > 256 {
+            return Err(format!("CCH1 filter count {count} out of bounds"));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tag = self.read_u8()?;
+            match tag {
+                1 => {
+                    let blur_x = self.read_f32()?;
+                    let blur_y = self.read_f32()?;
+                    let passes = self.read_u8()?;
+                    out.push(Rfd2Filter::Blur {
+                        blur_x,
+                        blur_y,
+                        passes,
+                    });
+                }
+                2 => {
+                    let color = self.read_color()?;
+                    let blur_x = self.read_f32()?;
+                    let blur_y = self.read_f32()?;
+                    let strength = self.read_f32()?;
+                    let passes = self.read_u8()?;
+                    let flags = self.read_u8()?;
+                    let offset_x = self.read_f32()?;
+                    let offset_y = self.read_f32()?;
+                    out.push(Rfd2Filter::Glow {
+                        color,
+                        blur_x,
+                        blur_y,
+                        strength,
+                        passes,
+                        flags,
+                        offset_x,
+                        offset_y,
+                    });
+                }
+                3 => {
+                    let mut matrix = [0.0f32; 20];
+                    for m in &mut matrix {
+                        *m = self.read_f32()?;
+                    }
+                    out.push(Rfd2Filter::ColorMatrix { matrix });
+                }
+                4 => {
+                    let shadow_color = self.read_color()?;
+                    let highlight_color = self.read_color()?;
+                    let blur_x = self.read_f32()?;
+                    let blur_y = self.read_f32()?;
+                    let angle = self.read_f32()?;
+                    let distance = self.read_f32()?;
+                    let strength = self.read_f32()?;
+                    let flags = self.read_u8()?;
+                    out.push(Rfd2Filter::Bevel {
+                        shadow_color,
+                        highlight_color,
+                        blur_x,
+                        blur_y,
+                        angle,
+                        distance,
+                        strength,
+                        flags,
+                    });
+                }
+                5 => {
+                    let map_bitmap_id = self.read_u32()?;
+                    let map_x = self.read_i32()?;
+                    let map_y = self.read_i32()?;
+                    let component_x = self.read_u32()?;
+                    let component_y = self.read_u32()?;
+                    let scale_x = self.read_f32()?;
+                    let scale_y = self.read_f32()?;
+                    let viewscale_x = self.read_f32()?;
+                    let viewscale_y = self.read_f32()?;
+                    let mode = self.read_u8()?;
+                    let color = self.read_color()?;
+                    out.push(Rfd2Filter::DisplacementMap {
+                        map_bitmap_id,
+                        map_point: (map_x, map_y),
+                        component_x,
+                        component_y,
+                        scale_x,
+                        scale_y,
+                        viewscale_x,
+                        viewscale_y,
+                        mode,
+                        color,
+                    });
+                }
+                other => return Err(format!("Unknown CCH1 filter tag {other}")),
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn decode_rfd2_packet(
+    bytes: &[u8],
+    skip_stage_commands: bool,
+    next_vc_seq: &mut u64,
+) -> Result<DecodedPacket, String> {
+    let mut r = Reader::new(bytes);
+    if r.read_bytes(4)? != RFD2_MAGIC {
+        return Err("Invalid RFD2 magic".to_string());
+    }
+    let width = r.read_u32()?;
+    let height = r.read_u32()?;
+    let clear_color = r.read_color()?;
+    let _frame_index = r.read_u32()?;
+    let _render_digest = r.read_bytes(8)?;
+    let _audio_digest = r.read_bytes(8)?;
+
+    let freed_shapes_len = r.read_u32()? as usize;
+    let mut freed_shapes = Vec::with_capacity(freed_shapes_len.min(4096));
+    for _ in 0..freed_shapes_len {
+        freed_shapes.push(r.read_u32()?);
+    }
+
+    let freed_bitmaps_len = r.read_u32()? as usize;
+    let mut freed_bitmaps = Vec::with_capacity(freed_bitmaps_len.min(4096));
+    for _ in 0..freed_bitmaps_len {
+        freed_bitmaps.push(r.read_u32()?);
+    }
+
+    let dirty_shapes_len = r.read_u32()? as usize;
+    let mut dirty_shapes = Vec::with_capacity(dirty_shapes_len.min(4096));
+    for _ in 0..dirty_shapes_len {
+        let id = r.read_u32()?;
+        let path_count = r.read_u32()? as usize;
+        let mut paths = Vec::with_capacity(path_count.min(4096));
+        for _ in 0..path_count {
+            let ptype = r.read_u8()?;
+            match ptype {
+                0 => {
+                    let even_odd = r.read_u8()? != 0;
+                    let style = r.read_fill_style()?;
+                    let ops = r.read_ops()?;
+                    paths.push(Rfd2DrawPath::Fill {
+                        style,
+                        even_odd,
+                        ops,
+                    });
+                }
+                1 => {
+                    let stroke_width = r.read_f32()?;
+                    let cap = r.read_u8()?;
+                    let join = r.read_u8()?;
+                    let miter_limit = r.read_f32()?;
+                    let is_closed = r.read_u8()? != 0;
+                    let style = r.read_fill_style()?;
+                    let ops = r.read_ops()?;
+                    paths.push(Rfd2DrawPath::Stroke {
+                        width: stroke_width,
+                        cap,
+                        join,
+                        miter_limit,
+                        is_closed,
+                        style,
+                        ops,
+                    });
+                }
+                other => return Err(format!("Unknown RFD2 path tag {other}")),
+            }
+        }
+        dirty_shapes.push(Rfd2Shape { id, paths });
+    }
+
+    let dirty_bitmaps_len = r.read_u32()? as usize;
+    let mut dirty_bitmaps = Vec::with_capacity(dirty_bitmaps_len.min(1024));
+    for _ in 0..dirty_bitmaps_len {
+        let id = r.read_u32()?;
+        let bw = r.read_u32()?;
+        let bh = r.read_u32()?;
+        let byte_len = r.read_u32()? as usize;
+        let rgba = r.read_bytes(byte_len)?.to_vec();
+        dirty_bitmaps.push(Rfd2Bitmap {
+            id,
+            width: bw,
+            height: bh,
+            rgba,
+        });
+    }
+
+    let cmd_bytes_len = r.read_u32()? as usize;
+    let cmd_bytes = r.read_bytes(cmd_bytes_len)?;
+    let commands = if !skip_stage_commands && cmd_bytes_len > 0 {
+        let mut cr = Reader::new(cmd_bytes);
+        cr.read_command_list(0)?
+    } else {
+        Vec::new()
+    };
+
+    let pcm_count = r.read_u32()? as usize;
+    let pcm_bytes = pcm_count
+        .checked_mul(4)
+        .ok_or_else(|| "RFD2 PCM byte length overflow".to_string())?;
+    let _ = r.read_bytes(pcm_bytes)?;
+
+    let mut dirty_vector_caches = Vec::new();
+    if r.remaining() >= 8 {
+        let magic = r.read_bytes(4)?;
+        if magic == CCH1_MAGIC {
+            let vc_count = r.read_u32()? as usize;
+            dirty_vector_caches.reserve(vc_count.min(256));
+            for _ in 0..vc_count {
+                let id = r.read_u32()?;
+                let vw = r.read_u32()?;
+                let vh = r.read_u32()?;
+                let clear = r.read_color()?;
+                let vc_cmd_len = r.read_u32()? as usize;
+                let vc_cmd_bytes = r.read_bytes(vc_cmd_len)?;
+                let vc_commands = if vc_cmd_len > 0 {
+                    let mut vr = Reader::new(vc_cmd_bytes);
+                    vr.read_command_list(0)?
+                } else {
+                    Vec::new()
+                };
+                let vc_filt_len = r.read_u32()? as usize;
+                let vc_filt_bytes = r.read_bytes(vc_filt_len)?;
+                let vc_filters = if vc_filt_len > 0 {
+                    let mut fr = Reader::new(vc_filt_bytes);
+                    fr.read_filters()?
+                } else {
+                    Vec::new()
+                };
+                let seq = *next_vc_seq;
+                *next_vc_seq = next_vc_seq.wrapping_add(1);
+                dirty_vector_caches.push(StoredVectorCache {
+                    id,
+                    seq,
+                    width: vw,
+                    height: vh,
+                    clear,
+                    commands: vc_commands,
+                    filters: vc_filters,
+                });
+            }
+        }
+    }
+
+    Ok(DecodedPacket {
+        width,
+        height,
+        clear_color,
+        freed_shapes,
+        freed_bitmaps,
+        dirty_shapes,
+        dirty_bitmaps,
+        commands,
+        dirty_vector_caches,
+    })
+}
+
+struct LocalBitmapSource<'a> {
+    local_to_global: &'a [u32],
+    bitmaps: &'a BTreeMap<u32, (BitmapHandle, u32, u32)>,
+}
+
+impl BitmapSource for LocalBitmapSource<'_> {
+    fn bitmap_size(&self, id: u16) -> Option<BitmapSize> {
+        let global_id = *self.local_to_global.get(id as usize)?;
+        let &(_, width, height) = self.bitmaps.get(&global_id)?;
+        Some(BitmapSize { width, height })
+    }
+
+    fn bitmap_handle(&self, id: u16, _renderer: &mut dyn RenderBackend) -> Option<BitmapHandle> {
+        let global_id = *self.local_to_global.get(id as usize)?;
+        self.bitmaps.get(&global_id).map(|(h, _, _)| h.clone())
+    }
+}
+
+fn to_swf_matrix(m: Matrix) -> swf::Matrix {
+    swf::Matrix {
+        a: Fixed16::from_f32(m.a),
+        b: Fixed16::from_f32(m.b),
+        c: Fixed16::from_f32(m.c),
+        d: Fixed16::from_f32(m.d),
+        tx: m.tx,
+        ty: m.ty,
+    }
+}
+
+fn to_swf_bitmap_matrix(m: Matrix) -> swf::Matrix {
+    swf::Matrix {
+        a: Fixed16::from_f32(m.a * 20.0),
+        b: Fixed16::from_f32(m.b * 20.0),
+        c: Fixed16::from_f32(m.c * 20.0),
+        d: Fixed16::from_f32(m.d * 20.0),
+        tx: m.tx,
+        ty: m.ty,
+    }
+}
+
+fn decode_gradient_spread(spread: u8) -> GradientSpread {
+    match spread {
+        1 => GradientSpread::Reflect,
+        2 => GradientSpread::Repeat,
+        _ => GradientSpread::Pad,
+    }
+}
+
+fn decode_gradient_interpolation(interpolation: u8) -> GradientInterpolation {
+    match interpolation {
+        1 => GradientInterpolation::LinearRgb,
+        _ => GradientInterpolation::Rgb,
+    }
+}
+
+fn convert_fill_style(style: &Rfd2FillStyle, local_bitmaps: &mut Vec<u32>) -> FillStyle {
+    match style {
+        Rfd2FillStyle::Color(c) => FillStyle::Color(*c),
+        Rfd2FillStyle::LinearGradient {
+            matrix,
+            spread,
+            interpolation,
+            stops,
+        } => {
+            let records = stops
+                .iter()
+                .map(|s| GradientRecord {
+                    ratio: (s.ratio.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    color: s.color,
+                })
+                .collect();
+            FillStyle::LinearGradient(Gradient {
+                matrix: to_swf_matrix(*matrix),
+                spread: decode_gradient_spread(*spread),
+                interpolation: decode_gradient_interpolation(*interpolation),
+                records,
+            })
+        }
+        Rfd2FillStyle::RadialGradient {
+            matrix,
+            focal_point,
+            spread,
+            interpolation,
+            stops,
+        } => {
+            let records = stops
+                .iter()
+                .map(|s| GradientRecord {
+                    ratio: (s.ratio.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    color: s.color,
+                })
+                .collect();
+            let grad = Gradient {
+                matrix: to_swf_matrix(*matrix),
+                spread: decode_gradient_spread(*spread),
+                interpolation: decode_gradient_interpolation(*interpolation),
+                records,
+            };
+            if focal_point.abs() > 1e-4 {
+                FillStyle::FocalGradient {
+                    gradient: grad,
+                    focal_point: Fixed8::from_f32(focal_point.clamp(-0.99, 0.99)),
+                }
+            } else {
+                FillStyle::RadialGradient(grad)
+            }
+        }
+        Rfd2FillStyle::Bitmap {
+            bitmap_id,
+            matrix,
+            is_smoothed,
+            is_repeating,
+        } => {
+            let local_id = if let Some(pos) = local_bitmaps.iter().position(|&id| id == *bitmap_id)
+            {
+                pos as u16
+            } else {
+                let idx = local_bitmaps.len().min(u16::MAX as usize) as u16;
+                local_bitmaps.push(*bitmap_id);
+                idx
+            };
+            FillStyle::Bitmap {
+                id: local_id,
+                matrix: to_swf_bitmap_matrix(*matrix),
+                is_smoothed: *is_smoothed,
+                is_repeating: *is_repeating,
+            }
+        }
+    }
+}
+
+fn pt(x: f32, y: f32) -> Point<Twips> {
+    Point::new(
+        Twips::from_pixels(if x.is_finite() { f64::from(x) } else { 0.0 }),
+        Twips::from_pixels(if y.is_finite() { f64::from(y) } else { 0.0 }),
+    )
+}
+
+fn convert_ops(ops: &[Rfd2DrawOp], bounds: &mut Rectangle<Twips>) -> Vec<DrawCommand> {
+    let mut cmds = Vec::with_capacity(ops.len());
+    let mut extend = |p: Point<Twips>| {
+        bounds.x_min = bounds.x_min.min(p.x);
+        bounds.x_max = bounds.x_max.max(p.x);
+        bounds.y_min = bounds.y_min.min(p.y);
+        bounds.y_max = bounds.y_max.max(p.y);
+    };
+    for &op in ops {
+        match op {
+            Rfd2DrawOp::MoveTo { x, y } => {
+                let p = pt(x, y);
+                extend(p);
+                cmds.push(DrawCommand::MoveTo(p));
+            }
+            Rfd2DrawOp::LineTo { x, y } => {
+                let p = pt(x, y);
+                extend(p);
+                cmds.push(DrawCommand::LineTo(p));
+            }
+            Rfd2DrawOp::QuadTo { cx, cy, x, y } => {
+                let c = pt(cx, cy);
+                let a = pt(x, y);
+                extend(c);
+                extend(a);
+                cmds.push(DrawCommand::QuadraticCurveTo {
+                    control: c,
+                    anchor: a,
+                });
+            }
+            Rfd2DrawOp::CubicTo {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => {
+                let ca = pt(c1x, c1y);
+                let cb = pt(c2x, c2y);
+                let a = pt(x, y);
+                extend(ca);
+                extend(cb);
+                extend(a);
+                cmds.push(DrawCommand::CubicCurveTo {
+                    control_a: ca,
+                    control_b: cb,
+                    anchor: a,
+                });
+            }
+        }
+    }
+    cmds
+}
+
+fn register_rfd2_shape(
+    backend: &mut WgpuRenderBackend<SwapChainTarget>,
+    shape: &Rfd2Shape,
+    bitmaps: &BTreeMap<u32, (BitmapHandle, u32, u32)>,
+) -> ShapeHandle {
+    let mut local_bitmaps = Vec::new();
+    let mut owned_fills: Vec<FillStyle> = Vec::new();
+    let mut owned_lines: Vec<LineStyle> = Vec::new();
+    let mut bounds = Rectangle {
+        x_min: Twips::new(i32::MAX),
+        y_min: Twips::new(i32::MAX),
+        x_max: Twips::new(i32::MIN),
+        y_max: Twips::new(i32::MIN),
+    };
+
+    enum PathMeta {
+        Fill {
+            style_idx: usize,
+            winding_rule: FillRule,
+            commands: Vec<DrawCommand>,
+        },
+        Stroke {
+            style_idx: usize,
+            is_closed: bool,
+            commands: Vec<DrawCommand>,
+        },
+    }
+
+    let mut metas = Vec::with_capacity(shape.paths.len());
+    for path in &shape.paths {
+        match path {
+            Rfd2DrawPath::Fill {
+                style,
+                even_odd,
+                ops,
+            } => {
+                let swf_style = convert_fill_style(style, &mut local_bitmaps);
+                let style_idx = owned_fills.len();
+                owned_fills.push(swf_style);
+                let commands = convert_ops(ops, &mut bounds);
+                metas.push(PathMeta::Fill {
+                    style_idx,
+                    winding_rule: if *even_odd {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    },
+                    commands,
+                });
+            }
+            Rfd2DrawPath::Stroke {
+                width,
+                cap,
+                join,
+                miter_limit,
+                is_closed,
+                style,
+                ops,
+            } => {
+                let swf_fill = convert_fill_style(style, &mut local_bitmaps);
+                let cap_style = match *cap {
+                    1 => LineCapStyle::Round,
+                    2 => LineCapStyle::Square,
+                    _ => LineCapStyle::None,
+                };
+                let join_style = match *join {
+                    1 => LineJoinStyle::Round,
+                    2 => LineJoinStyle::Bevel,
+                    _ => LineJoinStyle::Miter(Fixed8::from_f32(miter_limit.clamp(0.0, 255.0))),
+                };
+                let line = LineStyle::new()
+                    .with_width(Twips::from_pixels(f64::from(width.max(0.0))))
+                    .with_start_cap(cap_style)
+                    .with_end_cap(cap_style)
+                    .with_join_style(join_style)
+                    .with_fill_style(swf_fill);
+                let style_idx = owned_lines.len();
+                owned_lines.push(line);
+                let commands = convert_ops(ops, &mut bounds);
+                metas.push(PathMeta::Stroke {
+                    style_idx,
+                    is_closed: *is_closed,
+                    commands,
+                });
+            }
+        }
+    }
+
+    if bounds.x_max < bounds.x_min || bounds.y_max < bounds.y_min {
+        bounds = Rectangle::default();
+    }
+
+    let draw_paths: Vec<DrawPath<'_>> = metas
+        .into_iter()
+        .map(|meta| match meta {
+            PathMeta::Fill {
+                style_idx,
+                winding_rule,
+                commands,
+            } => DrawPath::Fill {
+                style: &owned_fills[style_idx],
+                commands,
+                winding_rule,
+            },
+            PathMeta::Stroke {
+                style_idx,
+                is_closed,
+                commands,
+            } => DrawPath::Stroke {
+                style: &owned_lines[style_idx],
+                is_closed,
+                commands,
+            },
+        })
+        .collect();
+
+    let distilled = DistilledShape {
+        paths: draw_paths,
+        shape_bounds: bounds,
+        edge_bounds: bounds,
+        id: (shape.id & 0xffff) as u16,
+    };
+    let source = LocalBitmapSource {
+        local_to_global: &local_bitmaps,
+        bitmaps,
+    };
+    backend.register_shape(distilled, &source)
+}
+
+#[derive(Clone)]
+struct HiDpiCacheEntry {
+    handle: BitmapHandle,
+    phys_w: u32,
+    phys_h: u32,
+    scale_x: f32,
+    scale_y: f32,
+}
+
+fn convert_filters(
+    filters: &[Rfd2Filter],
+    bitmaps: &BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    hi_dpi_caches: &BTreeMap<u32, HiDpiCacheEntry>,
+    scale_x: f32,
+    scale_y: f32,
+) -> Vec<Filter> {
+    let mut out = Vec::with_capacity(filters.len());
+    for f in filters {
+        let mut rf = match f {
+            Rfd2Filter::Blur {
+                blur_x,
+                blur_y,
+                passes,
+            } => Filter::BlurFilter(BlurFilter {
+                blur_x: Fixed16::from_f32(*blur_x),
+                blur_y: Fixed16::from_f32(*blur_y),
+                flags: BlurFilterFlags::from_passes((*passes).min(15)),
+            }),
+            Rfd2Filter::Glow {
+                color,
+                blur_x,
+                blur_y,
+                strength,
+                passes,
+                flags,
+                offset_x,
+                offset_y,
+            } => {
+                let inner = (*flags & 1) != 0;
+                let knockout = (*flags & 2) != 0;
+                let composite_source = (*flags & 4) != 0;
+                if offset_x.abs() > 1e-4 || offset_y.abs() > 1e-4 {
+                    let distance = offset_x.hypot(*offset_y);
+                    let angle = (-*offset_y).atan2(-*offset_x);
+                    let mut ds_flags = DropShadowFilterFlags::from_passes((*passes).min(15));
+                    if inner {
+                        ds_flags |= DropShadowFilterFlags::INNER_SHADOW;
+                    }
+                    if knockout {
+                        ds_flags |= DropShadowFilterFlags::KNOCKOUT;
+                    }
+                    if composite_source {
+                        ds_flags |= DropShadowFilterFlags::COMPOSITE_SOURCE;
+                    }
+                    Filter::DropShadowFilter(DropShadowFilter {
+                        color: *color,
+                        blur_x: Fixed16::from_f32(*blur_x),
+                        blur_y: Fixed16::from_f32(*blur_y),
+                        angle: Fixed16::from_f32(angle),
+                        distance: Fixed16::from_f32(distance),
+                        strength: Fixed8::from_f32(*strength),
+                        flags: ds_flags,
+                    })
+                } else {
+                    let mut g_flags = GlowFilterFlags::from_passes((*passes).min(15));
+                    if inner {
+                        g_flags |= GlowFilterFlags::INNER_GLOW;
+                    }
+                    if knockout {
+                        g_flags |= GlowFilterFlags::KNOCKOUT;
+                    }
+                    if composite_source {
+                        g_flags |= GlowFilterFlags::COMPOSITE_SOURCE;
+                    }
+                    Filter::GlowFilter(GlowFilter {
+                        color: *color,
+                        blur_x: Fixed16::from_f32(*blur_x),
+                        blur_y: Fixed16::from_f32(*blur_y),
+                        strength: Fixed8::from_f32(*strength),
+                        flags: g_flags,
+                    })
+                }
+            }
+            Rfd2Filter::ColorMatrix { matrix } => {
+                Filter::ColorMatrixFilter(ColorMatrixFilter { matrix: *matrix })
+            }
+            Rfd2Filter::Bevel {
+                shadow_color,
+                highlight_color,
+                blur_x,
+                blur_y,
+                angle,
+                distance,
+                strength,
+                flags,
+            } => Filter::BevelFilter(BevelFilter {
+                shadow_color: *shadow_color,
+                highlight_color: *highlight_color,
+                blur_x: Fixed16::from_f32(*blur_x),
+                blur_y: Fixed16::from_f32(*blur_y),
+                angle: Fixed16::from_f32(*angle),
+                distance: Fixed16::from_f32(*distance),
+                strength: Fixed8::from_f32(*strength),
+                flags: BevelFilterFlags::from_bits_truncate(*flags),
+            }),
+            Rfd2Filter::DisplacementMap {
+                map_bitmap_id,
+                map_point,
+                component_x,
+                component_y,
+                scale_x: dm_sx,
+                scale_y: dm_sy,
+                viewscale_x,
+                viewscale_y,
+                mode,
+                color,
+            } => {
+                let map_bitmap = if *map_bitmap_id == 0 {
+                    None
+                } else if let Some(hc) = hi_dpi_caches.get(map_bitmap_id) {
+                    Some(hc.handle.clone())
+                } else {
+                    bitmaps.get(map_bitmap_id).map(|(h, _, _)| h.clone())
+                };
+                let dm_mode = match *mode {
+                    0 => DisplacementMapFilterMode::Clamp,
+                    1 => DisplacementMapFilterMode::Color,
+                    2 => DisplacementMapFilterMode::Ignore,
+                    _ => DisplacementMapFilterMode::Wrap,
+                };
+                Filter::DisplacementMapFilter(DisplacementMapFilter {
+                    color: *color,
+                    component_x: *component_x,
+                    component_y: *component_y,
+                    map_bitmap,
+                    map_point: *map_point,
+                    mode: dm_mode,
+                    scale_x: *dm_sx,
+                    scale_y: *dm_sy,
+                    viewscale_x: *viewscale_x,
+                    viewscale_y: *viewscale_y,
+                })
+            }
+        };
+        rf.scale(scale_x, scale_y);
+        if !rf.impotent() {
+            out.push(rf);
+        }
+    }
+    out
+}
+
+fn build_command_list(
+    cmds: &[Rfd2Command],
+    shapes: &BTreeMap<u32, ShapeHandle>,
+    bitmaps: &BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    hi_dpi_caches: &BTreeMap<u32, HiDpiCacheEntry>,
+    scale_x: f32,
+    scale_y: f32,
+) -> CommandList {
+    let mut out = CommandList::new();
+    let scale_mat = Matrix::scale(scale_x, scale_y);
+    for cmd in cmds {
+        match cmd {
+            Rfd2Command::RenderShape {
+                shape_id,
+                transform,
+            } => {
+                if let Some(handle) = shapes.get(shape_id) {
+                    let mut t = transform.clone();
+                    t.matrix = scale_mat * t.matrix;
+                    out.commands.push(Command::RenderShape {
+                        shape: handle.clone(),
+                        transform: t,
+                    });
+                }
+            }
+            Rfd2Command::RenderBitmap {
+                bitmap_id,
+                transform,
+                smoothing,
+                region,
+            } => {
+                if let Some(hc) = hi_dpi_caches.get(bitmap_id) {
+                    let mut t = transform.clone();
+                    let inv_scale = Matrix::scale(1.0 / hc.scale_x, 1.0 / hc.scale_y);
+                    t.matrix = scale_mat * t.matrix * inv_scale;
+                    let pixel_region = if *region == [0, 0, 0, 0] {
+                        PixelRegion::for_whole_size(hc.phys_w, hc.phys_h)
+                    } else {
+                        let x0 = ((region[0] as f32) * hc.scale_x).floor().max(0.0) as u32;
+                        let y0 = ((region[1] as f32) * hc.scale_y).floor().max(0.0) as u32;
+                        let x1 = ((region[2] as f32) * hc.scale_x).ceil().max(0.0) as u32;
+                        let y1 = ((region[3] as f32) * hc.scale_y).ceil().max(0.0) as u32;
+                        PixelRegion {
+                            x_min: x0.min(hc.phys_w),
+                            y_min: y0.min(hc.phys_h),
+                            x_max: x1.min(hc.phys_w),
+                            y_max: y1.min(hc.phys_h),
+                        }
+                    };
+                    out.commands.push(Command::RenderBitmap {
+                        bitmap: hc.handle.clone(),
+                        transform: t,
+                        smoothing: *smoothing,
+                        pixel_snapping: PixelSnapping::Always,
+                        region: pixel_region,
+                    });
+                } else if let Some((handle, bw, bh)) = bitmaps.get(bitmap_id) {
+                    let mut t = transform.clone();
+                    t.matrix = scale_mat * t.matrix;
+                    let pixel_region = if *region == [0, 0, 0, 0] {
+                        PixelRegion::for_whole_size(*bw, *bh)
+                    } else {
+                        PixelRegion {
+                            x_min: region[0].min(*bw),
+                            y_min: region[1].min(*bh),
+                            x_max: region[2].min(*bw),
+                            y_max: region[3].min(*bh),
+                        }
+                    };
+                    out.commands.push(Command::RenderBitmap {
+                        bitmap: handle.clone(),
+                        transform: t,
+                        smoothing: *smoothing,
+                        pixel_snapping: PixelSnapping::Never,
+                        region: pixel_region,
+                    });
+                }
+            }
+            Rfd2Command::DrawRect { color, matrix } => {
+                out.commands.push(Command::DrawRect {
+                    color: *color,
+                    matrix: scale_mat * *matrix,
+                });
+            }
+            Rfd2Command::DrawLine { color, matrix } => {
+                out.commands.push(Command::DrawLine {
+                    color: *color,
+                    matrix: scale_mat * *matrix,
+                });
+            }
+            Rfd2Command::DrawLineRect { color, matrix } => {
+                out.commands.push(Command::DrawLineRect {
+                    color: *color,
+                    matrix: scale_mat * *matrix,
+                });
+            }
+            Rfd2Command::PushMask => out.commands.push(Command::PushMask),
+            Rfd2Command::ActivateMask => out.commands.push(Command::ActivateMask),
+            Rfd2Command::DeactivateMask => out.commands.push(Command::DeactivateMask),
+            Rfd2Command::PopMask => out.commands.push(Command::PopMask),
+            Rfd2Command::Blend { mode, commands } => {
+                let inner = build_command_list(
+                    commands,
+                    shapes,
+                    bitmaps,
+                    hi_dpi_caches,
+                    scale_x,
+                    scale_y,
+                );
+                out.commands
+                    .push(Command::Blend(inner, RenderBlendMode::Builtin(*mode)));
+            }
+            Rfd2Command::RenderAlphaMask { maskee, mask } => {
+                let maskee_commands = build_command_list(
+                    maskee,
+                    shapes,
+                    bitmaps,
+                    hi_dpi_caches,
+                    scale_x,
+                    scale_y,
+                );
+                let mask_commands = build_command_list(
+                    mask,
+                    shapes,
+                    bitmaps,
+                    hi_dpi_caches,
+                    scale_x,
+                    scale_y,
+                );
+                out.commands.push(Command::RenderAlphaMask {
+                    maskee_commands,
+                    mask_commands,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct PresenterSnapshot {
+    shapes: BTreeMap<u32, ShapeHandle>,
+    bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    vector_caches: BTreeMap<u32, StoredVectorCache>,
+    hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
+    dirty_vector_cache_ids: BTreeSet<u32>,
+}
+
+/// WebGL2 / wgpu presenter that renders deterministic `RFD2` + `CCH1` packets
+/// through Ruffle's upstream `WgpuRenderBackend<SwapChainTarget>`.
+#[wasm_bindgen]
+pub struct Rfd2WgpuPresenter {
+    canvas: HtmlCanvasElement,
+    backend: WgpuRenderBackend<SwapChainTarget>,
+    shapes: BTreeMap<u32, ShapeHandle>,
+    bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    vector_caches: BTreeMap<u32, StoredVectorCache>,
+    hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
+    dirty_vector_cache_ids: BTreeSet<u32>,
+    next_vc_seq: u64,
+    output_size: (u32, u32),
+    scale_x: f32,
+    scale_y: f32,
+    snapshots: BTreeMap<u32, PresenterSnapshot>,
+    next_snapshot_id: u32,
+}
+
+#[wasm_bindgen]
+impl Rfd2WgpuPresenter {
+    /// Initializes a `WgpuRenderBackend<SwapChainTarget>` (`wgpu-webgl`) on the
+    /// supplied canvas without logging console errors on fallback.
+    pub async fn create(canvas: HtmlCanvasElement) -> Result<Rfd2WgpuPresenter, JsValue> {
+        let mut backend = WgpuRenderBackend::for_canvas(canvas.clone(), false)
+            .await
+            .map_err(|e| JsValue::from_str(&format!("wgpu-webgl init unavailable: {e}")))?;
+        backend.set_quality(StageQuality::High);
+        Ok(Self {
+            canvas,
+            backend,
+            shapes: BTreeMap::new(),
+            bitmaps: BTreeMap::new(),
+            vector_caches: BTreeMap::new(),
+            hi_dpi_caches: BTreeMap::new(),
+            dirty_vector_cache_ids: BTreeSet::new(),
+            next_vc_seq: 1,
+            output_size: (0, 0),
+            scale_x: 1.0,
+            scale_y: 1.0,
+            snapshots: BTreeMap::new(),
+            next_snapshot_id: 1,
+        })
+    }
+
+    pub fn renderer_name(&self) -> String {
+        "wgpu-webgl".to_string()
+    }
+
+    pub fn clear_resources(&mut self) {
+        self.shapes.clear();
+        self.bitmaps.clear();
+        self.vector_caches.clear();
+        self.hi_dpi_caches.clear();
+        self.dirty_vector_cache_ids.clear();
+        self.snapshots.clear();
+    }
+
+    pub fn snapshot_resources(&mut self) -> u32 {
+        let id = self.next_snapshot_id;
+        self.next_snapshot_id = self.next_snapshot_id.wrapping_add(1).max(1);
+        if self.snapshots.len() >= MAX_SNAPSHOTS
+            && let Some(oldest) = self.snapshots.keys().next().copied()
+        {
+            self.snapshots.remove(&oldest);
+        }
+        self.snapshots.insert(
+            id,
+            PresenterSnapshot {
+                shapes: self.shapes.clone(),
+                bitmaps: self.bitmaps.clone(),
+                vector_caches: self.vector_caches.clone(),
+                hi_dpi_caches: self.hi_dpi_caches.clone(),
+                dirty_vector_cache_ids: self.dirty_vector_cache_ids.clone(),
+            },
+        );
+        id
+    }
+
+    pub fn restore_resources(&mut self, snap_id: u32) -> bool {
+        let Some(snap) = self.snapshots.get(&snap_id).cloned() else {
+            return false;
+        };
+        self.shapes = snap.shapes;
+        self.bitmaps = snap.bitmaps;
+        self.vector_caches = snap.vector_caches;
+        self.hi_dpi_caches = snap.hi_dpi_caches;
+        self.dirty_vector_cache_ids = snap.dirty_vector_cache_ids;
+        true
+    }
+
+    pub fn release_snapshot(&mut self, snap_id: u32) {
+        self.snapshots.remove(&snap_id);
+    }
+
+    pub fn present_packet(
+        &mut self,
+        packet_bytes: &[u8],
+        out_width: u32,
+        out_height: u32,
+        draw_canvas: bool,
+    ) -> Result<(), JsValue> {
+        let frame = decode_rfd2_packet(packet_bytes, !draw_canvas, &mut self.next_vc_seq)
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        for id in &frame.freed_shapes {
+            self.shapes.remove(id);
+        }
+        for id in &frame.freed_bitmaps {
+            self.bitmaps.remove(id);
+            self.vector_caches.remove(id);
+            self.hi_dpi_caches.remove(id);
+            self.dirty_vector_cache_ids.remove(id);
+        }
+
+        let incoming_vc_ids: BTreeSet<u32> =
+            frame.dirty_vector_caches.iter().map(|vc| vc.id).collect();
+
+        for bmp in &frame.dirty_bitmaps {
+            if bmp.width == 0 || bmp.height == 0 {
+                continue;
+            }
+            if incoming_vc_ids.contains(&bmp.id) {
+                // This bitmap is backed by a lossless CCH1 vector cache that will be
+                // rasterized natively on the GPU; skip uploading the 1x SoftCanvas fallback.
+                continue;
+            }
+            // Non-CCH1 bitmap update supersedes any prior vector cache with the same ID.
+            self.vector_caches.remove(&bmp.id);
+            self.hi_dpi_caches.remove(&bmp.id);
+            self.dirty_vector_cache_ids.remove(&bmp.id);
+
+            if let Some((existing, ew, eh)) = self.bitmaps.get(&bmp.id)
+                && *ew == bmp.width
+                && *eh == bmp.height
+            {
+                let handle = existing.clone();
+                let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
+                if self
+                    .backend
+                    .update_texture(
+                        &handle,
+                        r_bmp,
+                        PixelRegion::for_whole_size(bmp.width, bmp.height),
+                    )
+                    .is_ok()
+                {
+                    continue;
+                }
+            }
+            let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
+            if let Ok(handle) = self.backend.register_bitmap(r_bmp) {
+                self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+            }
+        }
+
+        for shape in &frame.dirty_shapes {
+            let handle = register_rfd2_shape(&mut self.backend, shape, &self.bitmaps);
+            self.shapes.insert(shape.id, handle);
+        }
+
+        for vc in frame.dirty_vector_caches {
+            let id = vc.id;
+            self.vector_caches.insert(id, vc);
+            self.dirty_vector_cache_ids.insert(id);
+        }
+
+        if !draw_canvas {
+            return Ok(());
+        }
+
+        let target_w = out_width.max(1).min(MAX_GPU_DIM);
+        let target_h = out_height.max(1).min(MAX_GPU_DIM);
+        let stage_w = frame.width.max(1) as f32;
+        let stage_h = frame.height.max(1) as f32;
+        let scale_x = target_w as f32 / stage_w;
+        let scale_y = target_h as f32 / stage_h;
+
+        if self.output_size != (target_w, target_h) {
+            self.canvas.set_width(target_w);
+            self.canvas.set_height(target_h);
+            self.output_size = (target_w, target_h);
+            self.backend.set_viewport_dimensions(ViewportDimensions {
+                width: target_w,
+                height: target_h,
+                scale_factor: f64::from(scale_x.max(scale_y)),
+            });
+        }
+
+        let scale_changed =
+            (self.scale_x - scale_x).abs() > 1e-3 || (self.scale_y - scale_y).abs() > 1e-3;
+        if scale_changed {
+            self.scale_x = scale_x;
+            self.scale_y = scale_y;
+            for &id in self.vector_caches.keys() {
+                self.dirty_vector_cache_ids.insert(id);
+            }
+        }
+
+        // Rasterize dirty CCH1 vector caches in strict child-before-parent (`seq`) order.
+        let mut dirty_vcs: Vec<(u64, u32)> = self
+            .dirty_vector_cache_ids
+            .iter()
+            .filter_map(|id| self.vector_caches.get(id).map(|vc| (vc.seq, *id)))
+            .collect();
+        dirty_vcs.sort_by_key(|&(seq, _)| seq);
+        self.dirty_vector_cache_ids.clear();
+
+        // Phase 1: ensure GPU backing textures exist for every dirty cache so parent
+        // caches can reference child cache handles when building their command lists.
+        for &(_, id) in &dirty_vcs {
+            let Some(vc) = self.vector_caches.get(&id) else {
+                continue;
+            };
+            if vc.width == 0 || vc.height == 0 {
+                continue;
+            }
+            let phys_w = ((vc.width as f32) * scale_x)
+                .round()
+                .clamp(1.0, MAX_GPU_DIM as f32) as u32;
+            let phys_h = ((vc.height as f32) * scale_y)
+                .round()
+                .clamp(1.0, MAX_GPU_DIM as f32) as u32;
+            let eff_sx = phys_w as f32 / vc.width as f32;
+            let eff_sy = phys_h as f32 / vc.height as f32;
+            let reuse = self
+                .hi_dpi_caches
+                .get(&id)
+                .filter(|hc| hc.phys_w == phys_w && hc.phys_h == phys_h)
+                .map(|hc| hc.handle.clone());
+            let handle = if let Some(h) = reuse {
+                h
+            } else if let (Some(nw), Some(nh)) = (NonZeroU32::new(phys_w), NonZeroU32::new(phys_h))
+            {
+                match self.backend.create_empty_texture(nw, nh) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            self.hi_dpi_caches.insert(
+                id,
+                HiDpiCacheEntry {
+                    handle,
+                    phys_w,
+                    phys_h,
+                    scale_x: eff_sx,
+                    scale_y: eff_sy,
+                },
+            );
+        }
+
+        // Phase 2: build GPU BitmapCacheEntry list in child-before-parent order.
+        let mut cache_entries = Vec::with_capacity(dirty_vcs.len());
+        for &(_, id) in &dirty_vcs {
+            let Some(vc) = self.vector_caches.get(&id) else {
+                continue;
+            };
+            let Some(hc) = self.hi_dpi_caches.get(&id) else {
+                continue;
+            };
+            let cmds = build_command_list(
+                &vc.commands,
+                &self.shapes,
+                &self.bitmaps,
+                &self.hi_dpi_caches,
+                hc.scale_x,
+                hc.scale_y,
+            );
+            let filters = convert_filters(
+                &vc.filters,
+                &self.bitmaps,
+                &self.hi_dpi_caches,
+                hc.scale_x,
+                hc.scale_y,
+            );
+            cache_entries.push(BitmapCacheEntry {
+                handle: hc.handle.clone(),
+                commands: cmds,
+                clear: vc.clear,
+                filters,
+            });
+        }
+
+        let stage_cmds = build_command_list(
+            &frame.commands,
+            &self.shapes,
+            &self.bitmaps,
+            &self.hi_dpi_caches,
+            scale_x,
+            scale_y,
+        );
+        self.backend
+            .submit_frame(frame.clear_color, stage_cmds, cache_entries);
+        Ok(())
+    }
+}

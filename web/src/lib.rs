@@ -10,6 +10,10 @@ mod navigator;
 mod storage;
 mod ui;
 mod zip;
+#[cfg(all(feature = "wgpu-webgl", target_family = "wasm"))]
+mod rfd2_presenter;
+#[cfg(all(feature = "wgpu-webgl", target_family = "wasm"))]
+pub use rfd2_presenter::Rfd2WgpuPresenter;
 
 use crate::builder::RuffleInstanceBuilder;
 use external_interface::{external_to_js_value, js_to_external_value};

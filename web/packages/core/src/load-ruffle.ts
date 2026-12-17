@@ -9,7 +9,11 @@ import {
     signExtensions,
     referenceTypes,
 } from "wasm-feature-detect";
-import type { RuffleInstanceBuilder, ZipWriter } from "../dist/ruffle_web.js";
+import type {
+    Rfd2WgpuPresenter,
+    RuffleInstanceBuilder,
+    ZipWriter,
+} from "../dist/ruffle_web.js";
 import { setPolyfillsOnLoad } from "./js-polyfills.js";
 import { publicPath } from "./public-path.js";
 import type { BaseLoadOptions } from "./public/config/load-options.js";
@@ -31,7 +35,7 @@ type ProgressCallback = (bytesLoaded: number, bytesTotal: number) => void;
  */
 async function fetchRuffle(
     progressCallback?: ProgressCallback,
-): Promise<[typeof RuffleInstanceBuilder, typeof ZipWriter]> {
+): Promise<[typeof RuffleInstanceBuilder, typeof ZipWriter, typeof Rfd2WgpuPresenter | undefined]> {
     // Apply some pure JavaScript polyfills to prevent conflicts with external
     // libraries, if needed.
     setPolyfillsOnLoad();
@@ -66,6 +70,7 @@ async function fetchRuffle(
         default: init,
         RuffleInstanceBuilder,
         ZipWriter,
+        Rfd2WgpuPresenter,
     } = await (extensionsSupported
         ? // @ts-expect-error TS2307 TypeScript compiler is trying to do the import.
           import("./ruffle_web.js")
@@ -135,11 +140,11 @@ async function fetchRuffle(
 
     await init({ module_or_path: response });
 
-    return [RuffleInstanceBuilder, ZipWriter];
+    return [RuffleInstanceBuilder, ZipWriter, Rfd2WgpuPresenter];
 }
 
 let nativeConstructors: Promise<
-    [typeof RuffleInstanceBuilder, typeof ZipWriter]
+    [typeof RuffleInstanceBuilder, typeof ZipWriter, typeof Rfd2WgpuPresenter | undefined]
 > | null = null;
 
 /**
@@ -159,4 +164,40 @@ export async function createRuffleBuilder(
 
     const constructors = await nativeConstructors;
     return [new constructors[0](), () => new constructors[1]()];
+}
+
+/**
+ * Lazily initializes a GPU-accelerated `Rfd2WgpuPresenter` (`wgpu-webgl`) for
+ * deterministic frame packet rendering using the shared `ruffle_web` WASM module.
+ * Returns `null` if WebGL2 / wgpu is unavailable so callers can fall back cleanly to Canvas2D.
+ */
+export async function createRfd2WgpuPresenter(
+    canvas: HTMLCanvasElement,
+): Promise<Rfd2WgpuPresenter | null> {
+    try {
+        if (typeof document === "undefined") {
+            return null;
+        }
+        // Probe WebGL2 support on a throwaway 1x1 canvas so the caller's canvas
+        // stays untouched for a clean Canvas2D fallback if WebGL2 is unavailable.
+        const probe = document.createElement("canvas");
+        probe.width = 1;
+        probe.height = 1;
+        const gl = probe.getContext("webgl2");
+        if (!gl) {
+            return null;
+        }
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+        if (nativeConstructors === null) {
+            nativeConstructors = fetchRuffle();
+        }
+        const constructors = await nativeConstructors;
+        const PresenterCtor = constructors[2];
+        if (!PresenterCtor || typeof PresenterCtor.create !== "function") {
+            return null;
+        }
+        return await PresenterCtor.create(canvas);
+    } catch {
+        return null;
+    }
 }

@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     CanvasAudioBridge,
     DeterministicController,
+    type WgpuPresenterLike,
     applyPageDeltaToWasmMemory,
     clearDetVmModuleCache,
     compileDetVmModule,
@@ -6167,6 +6168,185 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                 delete (globalThis as Record<string, unknown>)["ResizeObserver"];
             } else {
                 (globalThis as Record<string, unknown>)["ResizeObserver"] = origRO;
+            }
+        }
+    });
+
+    it("decodes CCH1 bevel & displacement_map filters and delegates to WgpuPresenterLike without touching 2D context", function () {
+        const pushU32 = (arr: number[], v: number): void => {
+            arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+        };
+        const pushI32 = (arr: number[], v: number): void => {
+            const buf = new ArrayBuffer(4);
+            new DataView(buf).setInt32(0, v, true);
+            for (const b of new Uint8Array(buf)) arr.push(b);
+        };
+        const pushF32 = (arr: number[], v: number): void => {
+            const buf = new ArrayBuffer(4);
+            new DataView(buf).setFloat32(0, v, true);
+            for (const b of new Uint8Array(buf)) arr.push(b);
+        };
+
+        // Build minimal RFD2 packet (200x100) with trailing CCH1 containing bevel (tag 4) + displacement_map (tag 5)
+        const bytes: number[] = [0x52, 0x46, 0x44, 0x32];
+        pushU32(bytes, 200); // width
+        pushU32(bytes, 100); // height
+        bytes.push(10, 20, 30, 255); // clear
+        pushU32(bytes, 7); // frameIndex
+        pushU32(bytes, 1); pushU32(bytes, 0); // renderDigest
+        pushU32(bytes, 2); pushU32(bytes, 0); // audioDigest
+        pushU32(bytes, 0); // freedShapes
+        pushU32(bytes, 0); // freedBitmaps
+        pushU32(bytes, 0); // dirtyShapes
+        pushU32(bytes, 0); // dirtyBitmaps
+        pushU32(bytes, 4); pushU32(bytes, 0); // cmdBytesLen=4, cmdCount=0
+        pushU32(bytes, 0); // pcmCount=0
+        // Trailing CCH1 chunk
+        bytes.push(0x43, 0x43, 0x48, 0x31);
+        pushU32(bytes, 1); // 1 vector cache
+        pushU32(bytes, 42); // id
+        pushU32(bytes, 64); // vw
+        pushU32(bytes, 32); // vh
+        bytes.push(0, 0, 0, 0); // clear
+        pushU32(bytes, 4); pushU32(bytes, 0); // vcCmdLen=4, count=0
+        const filterBuf: number[] = [];
+        pushU32(filterBuf, 2); // 2 filters
+        // Tag 4: BevelFilter
+        filterBuf.push(4);
+        filterBuf.push(1, 2, 3, 255); // shadow
+        filterBuf.push(250, 251, 252, 255); // highlight
+        pushF32(filterBuf, 4.5); // blur_x
+        pushF32(filterBuf, 5.5); // blur_y
+        pushF32(filterBuf, 0.785); // angle
+        pushF32(filterBuf, 3.0); // distance
+        pushF32(filterBuf, 1.25); // strength
+        filterBuf.push(0x91); // flags
+        // Tag 5: DisplacementMapFilter
+        filterBuf.push(5);
+        pushU32(filterBuf, 99); // map_bitmap_id
+        pushI32(filterBuf, -12); // map_x
+        pushI32(filterBuf, 34); // map_y
+        pushU32(filterBuf, 1); // component_x
+        pushU32(filterBuf, 2); // component_y
+        pushF32(filterBuf, 16.0); // scale_x
+        pushF32(filterBuf, -8.0); // scale_y
+        pushF32(filterBuf, 2.0); // viewscale_x
+        pushF32(filterBuf, 2.0); // viewscale_y
+        filterBuf.push(1); // mode=Color
+        filterBuf.push(100, 150, 200, 128); // color
+        pushU32(bytes, filterBuf.length);
+        bytes.push(...filterBuf);
+
+        const pkt = new Uint8Array(bytes);
+        const decoded = decodeFramePacket(pkt);
+        assert.strictEqual(decoded.dirtyVectorCaches.length, 1);
+        const vc = decoded.dirtyVectorCaches[0]!;
+        assert.strictEqual(vc.id, 42);
+        assert.strictEqual(vc.filters.length, 2);
+        assert.strictEqual(vc.filters[0]?.kind, "bevel");
+        if (vc.filters[0]?.kind === "bevel") {
+            assert.deepStrictEqual(vc.filters[0].shadow_color, { r: 1, g: 2, b: 3, a: 255 });
+            assert.deepStrictEqual(vc.filters[0].highlight_color, { r: 250, g: 251, b: 252, a: 255 });
+            assert.strictEqual(vc.filters[0].blur_x, 4.5);
+            assert.strictEqual(vc.filters[0].flags, 0x91);
+        }
+        assert.strictEqual(vc.filters[1]?.kind, "displacement_map");
+        if (vc.filters[1]?.kind === "displacement_map") {
+            assert.strictEqual(vc.filters[1].map_bitmap_id, 99);
+            assert.deepStrictEqual(vc.filters[1].map_point, [-12, 34]);
+            assert.strictEqual(vc.filters[1].scale_x, 16.0);
+            assert.strictEqual(vc.filters[1].scale_y, -8.0);
+            assert.strictEqual(vc.filters[1].mode, 1);
+        }
+
+        // skipCch1 skips trailing vector cache decoding
+        const skipped = decodeFramePacket(pkt, { skipCommands: true, skipCch1: true });
+        assert.strictEqual(skipped.dirtyVectorCaches.length, 0);
+
+        // Now verify CanvasAudioBridge delegates to WgpuPresenterLike without calling getContext("2d")
+        const origWindow = (globalThis as Record<string, unknown>)["window"];
+        try {
+            (globalThis as Record<string, unknown>)["window"] = {
+                devicePixelRatio: 2,
+                addEventListener() {},
+                removeEventListener() {},
+                getComputedStyle: () => ({
+                    objectFit: "contain",
+                    objectPosition: "50% 50%",
+                    borderLeftWidth: "0px",
+                    borderRightWidth: "0px",
+                    borderTopWidth: "0px",
+                    borderBottomWidth: "0px",
+                    paddingLeft: "0px",
+                    paddingRight: "0px",
+                    paddingTop: "0px",
+                    paddingBottom: "0px",
+                }),
+            };
+            let getContextCalled = false;
+            const fakeCanvas = {
+                width: 200,
+                height: 100,
+                getContext() {
+                    getContextCalled = true;
+                    return null;
+                },
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 100 }),
+                addEventListener() {},
+                removeEventListener() {},
+            } as unknown as HTMLCanvasElement;
+
+            const presentCalls: Array<{ len: number; w: number; h: number; draw: boolean }> = [];
+            const restoredIds: number[] = [];
+            let clearCount = 0;
+            let nextSnapId = 10;
+            const mockGpu: WgpuPresenterLike = {
+                renderer_name: () => "wgpu-webgl",
+                clear_resources() {
+                    clearCount++;
+                },
+                snapshot_resources() {
+                    return nextSnapId++;
+                },
+                restore_resources(id: number) {
+                    restoredIds.push(id);
+                    return true;
+                },
+                present_packet(packetBytes: Uint8Array, outW: number, outH: number, draw: boolean) {
+                    presentCalls.push({ len: packetBytes.byteLength, w: outW, h: outH, draw });
+                },
+            };
+
+            const bridge = new CanvasAudioBridge();
+            assert.strictEqual(bridge.rendererName, "canvas2d");
+            bridge.attachCanvas(fakeCanvas, () => {}, null, mockGpu);
+            assert.strictEqual(getContextCalled, false, "must never call getContext('2d') when GPU presenter is attached");
+            assert.strictEqual(bridge.rendererName, "wgpu-webgl");
+
+            bridge.presentPacket(pkt, { drawCanvas: true, playAudio: false });
+            assert.deepStrictEqual(presentCalls, [
+                { len: pkt.byteLength, w: 400, h: 200, draw: true },
+            ]);
+
+            bridge.presentPacket(pkt, { drawCanvas: false, playAudio: false });
+            assert.strictEqual(presentCalls.length, 2);
+            assert.strictEqual(presentCalls[1]?.draw, false);
+
+            const snap = bridge.snapshotResources();
+            assert.strictEqual(snap.gpuSnapshotId, 10);
+            bridge.restoreResources(snap);
+            assert.deepStrictEqual(restoredIds, [10]);
+
+            bridge.clearResources();
+            assert.strictEqual(clearCount, 1);
+
+            bridge.detachCanvas();
+            assert.strictEqual(bridge.rendererName, "canvas2d");
+        } finally {
+            if (origWindow === undefined) {
+                delete (globalThis as Record<string, unknown>)["window"];
+            } else {
+                (globalThis as Record<string, unknown>)["window"] = origWindow;
             }
         }
     });

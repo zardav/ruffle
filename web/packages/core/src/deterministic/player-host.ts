@@ -10,7 +10,9 @@ import type {
     URLLoadOptions,
 } from "../public/config/index.js";
 import { MovieMetadata, ReadyState } from "../public/player/index.js";
+import { createRfd2WgpuPresenter } from "../load-ruffle.js";
 import { swfFileName } from "../swf-utils.js";
+import type { WgpuPresenterLike } from "./canvas-bridge.js";
 import { DeterministicController } from "./controller.js";
 import type {
     DeterminismConfig,
@@ -59,6 +61,8 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
     #hostElement: HTMLElement;
     #controller: DeterministicController | null = null;
     #canvas: HTMLCanvasElement | null = null;
+    #gpuPresenter: WgpuPresenterLike | null = null;
+    #gpuPresenterPromise: Promise<WgpuPresenterLike | null> | null = null;
     #loadGeneration = 0;
     #readyState: ReadyState = ReadyState.HaveNothing;
     #loadedConfig: URLLoadOptions | DataLoadOptions | null = null;
@@ -161,6 +165,22 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
         this.#swfFilename = "movie.swf";
         this.#controller?.destroy();
         this.#controller = null;
+        const presenter = this.#gpuPresenter;
+        this.#gpuPresenter = null;
+        this.#gpuPresenterPromise = null;
+        try {
+            presenter?.free?.();
+        } catch {
+            // Ignore double-free / already-dropped WASM handle
+        }
+        if (presenter && this.#canvas) {
+            try {
+                const gl = this.#canvas.getContext("webgl2");
+                gl?.getExtension("WEBGL_lose_context")?.loseContext();
+            } catch {
+                // Ignore WebGL context release errors
+            }
+        }
         this.#canvas?.remove();
         this.#canvas = null;
     }
@@ -286,6 +306,24 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                         this.#hostElement.appendChild(canvas);
                     }
                     this.#canvas = canvas;
+                    this.#gpuPresenterPromise = createRfd2WgpuPresenter(
+                        canvas,
+                    ).catch(() => null);
+                }
+                const gpuPresenter = this.#gpuPresenterPromise
+                    ? await this.#gpuPresenterPromise
+                    : null;
+                if (!this.#canvas) {
+                    try {
+                        gpuPresenter?.free?.();
+                    } catch {
+                        // Ignore cleanup error if destroyed while initializing
+                    }
+                    return;
+                }
+                this.#gpuPresenter = gpuPresenter;
+                if (isStale()) {
+                    return;
                 }
                 const vkEl =
                     this.#hostElement.shadowRoot?.querySelector(
@@ -294,6 +332,7 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                 controller.attachCanvas(
                     this.#canvas,
                     vkEl instanceof HTMLInputElement ? vkEl : null,
+                    this.#gpuPresenter,
                 );
             }
 

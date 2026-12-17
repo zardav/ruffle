@@ -766,6 +766,7 @@ pub const VECTOR_CACHE_CHUNK_MAGIC: [u8; 4] = *b"CCH1";
 
 struct StoredVectorCache {
     id: u32,
+    seq: u64,
     width: u32,
     height: u32,
     clear: ProxyColor,
@@ -842,6 +843,44 @@ fn encode_filters_binary(filters: &[Filter], out: &mut Vec<u8>) {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
             }
+            Filter::BevelFilter(bevel) => {
+                emitted += 1;
+                out.push(4);
+                ProxyColor::from(bevel.shadow_color).write_binary(out);
+                ProxyColor::from(bevel.highlight_color).write_binary(out);
+                out.extend_from_slice(&bevel.blur_x.to_f32().to_le_bytes());
+                out.extend_from_slice(&bevel.blur_y.to_f32().to_le_bytes());
+                out.extend_from_slice(&bevel.angle.to_f32().to_le_bytes());
+                out.extend_from_slice(&bevel.distance.to_f32().to_le_bytes());
+                out.extend_from_slice(&bevel.strength.to_f32().to_le_bytes());
+                out.push(bevel.flags.bits());
+            }
+            Filter::DisplacementMapFilter(dm) => {
+                emitted += 1;
+                out.push(5);
+                let map_id = dm
+                    .map_bitmap
+                    .as_ref()
+                    .and_then(extract_bitmap_id)
+                    .unwrap_or(0);
+                out.extend_from_slice(&map_id.to_le_bytes());
+                out.extend_from_slice(&dm.map_point.0.to_le_bytes());
+                out.extend_from_slice(&dm.map_point.1.to_le_bytes());
+                out.extend_from_slice(&dm.component_x.to_le_bytes());
+                out.extend_from_slice(&dm.component_y.to_le_bytes());
+                out.extend_from_slice(&dm.scale_x.to_le_bytes());
+                out.extend_from_slice(&dm.scale_y.to_le_bytes());
+                out.extend_from_slice(&dm.viewscale_x.to_le_bytes());
+                out.extend_from_slice(&dm.viewscale_y.to_le_bytes());
+                let mode_u8 = match dm.mode {
+                    ruffle_render::filters::DisplacementMapFilterMode::Clamp => 0,
+                    ruffle_render::filters::DisplacementMapFilterMode::Color => 1,
+                    ruffle_render::filters::DisplacementMapFilterMode::Ignore => 2,
+                    ruffle_render::filters::DisplacementMapFilterMode::Wrap => 3,
+                };
+                out.push(mode_u8);
+                ProxyColor::from(dm.color).write_binary(out);
+            }
             _ => {}
         }
     }
@@ -852,6 +891,7 @@ pub struct ProxyRenderState {
     dimensions: ViewportDimensions,
     next_shape_id: u32,
     next_bitmap_id: u32,
+    next_vector_cache_seq: u64,
     shapes: BTreeMap<u32, StoredShape>,
     bitmaps: BTreeMap<u32, StoredBitmap>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
@@ -875,6 +915,7 @@ impl ProxyRenderState {
             dimensions,
             next_shape_id: 1,
             next_bitmap_id: 1,
+            next_vector_cache_seq: 1,
             shapes: BTreeMap::new(),
             bitmaps: BTreeMap::new(),
             vector_caches: BTreeMap::new(),
@@ -1092,10 +1133,11 @@ impl ProxyRenderHandle {
             *dst = sample.to_le_bytes();
         }
 
-        let dirty_vcs: Vec<&StoredVectorCache> = dirty_vc_ids
+        let mut dirty_vcs: Vec<&StoredVectorCache> = dirty_vc_ids
             .iter()
             .filter_map(|id| st.vector_caches.get(id))
             .collect();
+        dirty_vcs.sort_by_key(|vc| vc.seq);
         if !dirty_vcs.is_empty() {
             out.extend_from_slice(&VECTOR_CACHE_CHUNK_MAGIC);
             out.extend_from_slice(&(dirty_vcs.len() as u32).to_le_bytes());
@@ -1241,11 +1283,14 @@ impl ProxyRenderBackend {
             encode_filters_binary(&entry.filters, &mut filters_bin);
             if let Some(bmp) = st.bitmaps.get_mut(&id) {
                 bmp.rgba = dst_rgba;
+                let seq = st.next_vector_cache_seq;
+                st.next_vector_cache_seq = st.next_vector_cache_seq.wrapping_add(1);
                 st.dirty_bitmaps.insert(id);
                 st.vector_caches.insert(
                     id,
                     StoredVectorCache {
                         id,
+                        seq,
                         width,
                         height,
                         clear: entry.clear.into(),
@@ -3260,6 +3305,8 @@ impl RenderBackend for ProxyRenderBackend {
                 | Filter::GlowFilter(_)
                 | Filter::DropShadowFilter(_)
                 | Filter::ColorMatrixFilter(_)
+                | Filter::BevelFilter(_)
+                | Filter::DisplacementMapFilter(_)
         )
     }
 

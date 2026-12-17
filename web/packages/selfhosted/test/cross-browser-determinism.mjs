@@ -200,13 +200,27 @@ const HARNESS_HTML = `<!doctype html>
       const c = p.shadowRoot?.querySelector("canvas") || p.querySelector("canvas");
       if (!c) return { found: false };
       const rect = c.getBoundingClientRect();
-      const ctx = c.getContext("2d");
       let nonZeroSampled = 0;
-      if (ctx && c.width > 0 && c.height > 0) {
-        const data = ctx.getImageData(0, 0, c.width, c.height).data;
-        for (let i = 0; i < data.length; i += 16) {
-          if (data[i] || data[i + 1] || data[i + 2] || data[i + 3]) {
-            nonZeroSampled++;
+      if (c.width > 0 && c.height > 0) {
+        let data = null;
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          data = ctx.getImageData(0, 0, c.width, c.height).data;
+        } else {
+          const probe = document.createElement("canvas");
+          probe.width = c.width;
+          probe.height = c.height;
+          const pctx = probe.getContext("2d");
+          if (pctx) {
+            pctx.drawImage(c, 0, 0);
+            data = pctx.getImageData(0, 0, probe.width, probe.height).data;
+          }
+        }
+        if (data) {
+          for (let i = 0; i < data.length; i += 16) {
+            if (data[i] || data[i + 1] || data[i + 2] || data[i + 3]) {
+              nonZeroSampled++;
+            }
           }
         }
       }
@@ -327,12 +341,10 @@ try {
             "/app/play/index.html",
             async (page) => {
                 await page.evaluate((c) => window.__bootDet(c), cfg);
-                const step180 = await page.evaluate(() =>
-                    window.__stepRange(0, 180, true),
-                );
-                const canvas180 = await page.evaluate(() =>
-                    window.__canvasStats(),
-                );
+                const { step180, canvas180 } = await page.evaluate(() => {
+                    const s = window.__stepRange(0, 180, true);
+                    return { step180: s, canvas180: window.__canvasStats() };
+                });
                 const exported = await page.evaluate(async () => {
                     const rp = await window.__p.exportReplay();
                     window.__p.captureReplayCheckpoint();
@@ -1538,12 +1550,18 @@ try {
                     for (let t = 0; t < c.ticks; t++) {
                         p.stepFrame([], { render: true, playAudio: false });
                     }
-                    const soft = await p.renderFrameRgba();
+                    // Snapshot live GPU/2D canvas synchronously right after stepFrame (before any
+                    // async boundary allows the WebGL2 drawing buffer to be cleared by compositor).
                     const canvas = p.shadowRoot.querySelector("canvas");
+                    const rawCanvas = document.createElement("canvas");
+                    rawCanvas.width = canvas.width;
+                    rawCanvas.height = canvas.height;
+                    const rawCtx = rawCanvas.getContext("2d", { willReadFrequently: true });
+                    rawCtx.drawImage(canvas, 0, 0);
+                    const soft = await p.renderFrameRgba();
                     let live;
-                    if (canvas.width === soft.width && canvas.height === soft.height) {
-                        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-                        live = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    if (rawCanvas.width === soft.width && rawCanvas.height === soft.height) {
+                        live = rawCtx.getImageData(0, 0, rawCanvas.width, rawCanvas.height);
                     } else {
                         const scaled = document.createElement("canvas");
                         scaled.width = soft.width;
@@ -1551,7 +1569,7 @@ try {
                         const sctx = scaled.getContext("2d", { willReadFrequently: true });
                         sctx.imageSmoothingEnabled = true;
                         sctx.imageSmoothingQuality = "high";
-                        sctx.drawImage(canvas, 0, 0, soft.width, soft.height);
+                        sctx.drawImage(rawCanvas, 0, 0, soft.width, soft.height);
                         live = sctx.getImageData(0, 0, soft.width, soft.height);
                     }
                     const a = soft.rgba;
@@ -1624,17 +1642,19 @@ try {
         );
     }
 
-    // 5b. HiDPI (2x DPR) Visual Parity Gate: Standard Ruffle (wgpu) vs Deterministic Web (Canvas2D + CCH1)
+    // 5b. HiDPI (2x DPR) Visual Parity Gate: Standard Ruffle (wgpu) vs Deterministic Web (wgpu-webgl presenter)
     console.log(
         `\n=== Section 5b: HiDPI (2x DPR) Standard Ruffle vs Deterministic Web Visual Parity (${primaryEngine}) ===`,
     );
     const HIDPI_PARITY_SWFS = [
-        { rel: "avm1/color/test.swf", minPsnr: 38.0, maxMae: 1.5 },
-        { rel: "avm1/mask_with_drawing/test.swf", minPsnr: 38.0, maxMae: 1.5 },
-        { rel: "visual/cache_as_bitmap/drawing_api/test.swf", minPsnr: 26.0, maxMae: 2.0 },
-        { rel: "visual/filters/glow/test.swf", minPsnr: 31.0, maxMae: 2.0 },
-        { rel: "visual/filters/drop_shadow/test.swf", minPsnr: 29.0, maxMae: 2.0 },
-        { rel: "visual/filters/blur_scales_with_screen/test.swf", minPsnr: 33.0, maxMae: 2.0 },
+        { rel: "avm1/color/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "avm1/mask_with_drawing/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "visual/cache_as_bitmap/drawing_api/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "visual/filters/glow/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "visual/filters/drop_shadow/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "visual/filters/blur_scales_with_screen/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "visual/filters/bevel/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "visual/filters/color_matrix/test.swf", minPsnr: 45.0, maxMae: 0.5 },
     ];
     await runInBrowser(
         primaryEngine,
@@ -1667,10 +1687,20 @@ try {
                     const canvas = p.shadowRoot?.querySelector("canvas");
                     const cw = canvas?.width ?? 0;
                     const ch = canvas?.height ?? 0;
-                    const dataUrl = canvas?.toDataURL("image/png") ?? "";
-                    p.remove();
-                    return { w, h, cw, ch, dataUrl };
+                    const rect = p.getBoundingClientRect();
+                    return {
+                        w,
+                        h,
+                        cw,
+                        ch,
+                        clip: { x: rect.left, y: rect.top, width: w, height: h },
+                    };
                 }, c.rel);
+                const detPng = await page.screenshot({ clip: det.clip });
+                await page.evaluate(() => {
+                    const m = document.getElementById("mount");
+                    if (m) m.innerHTML = "";
+                });
                 assert.strictEqual(
                     det.cw,
                     det.w * 2,
@@ -1768,7 +1798,7 @@ try {
                             gt8Pct: (gt8 * 100) / Math.max(1, n),
                         };
                     },
-                    [det.dataUrl, stdPng.toString("base64")],
+                    ["data:image/png;base64," + detPng.toString("base64"), stdPng.toString("base64")],
                 );
                 console.log(
                     `    [${primaryEngine} 2x HiDPI] ${c.rel}: ${diff.w}x${diff.h} PSNR=${diff.psnr.toFixed(2)}dB MAE=${diff.mae.toFixed(2)} >8px=${diff.gt8Pct.toFixed(2)}%`,
