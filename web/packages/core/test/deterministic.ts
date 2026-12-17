@@ -6081,17 +6081,67 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                 `expected non-zero HiDPI glow halo alpha at (11, 10), got ${hiCanvas.pixels[haloOff + 3]}`,
             );
 
-            // Snapshot & restore preserves vectorCaches
+            // Build a draw-only follow-up packet (0 dirty bitmaps / 0 CCH1) to exercise cached draws
+            const drawOnlyBytes: number[] = [];
+            drawOnlyBytes.push(0x52, 0x46, 0x44, 0x32);
+            pushU32(drawOnlyBytes, 320);
+            pushU32(drawOnlyBytes, 240);
+            drawOnlyBytes.push(0, 0, 0, 255);
+            pushU32(drawOnlyBytes, 2);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, 0);
+            pushU32(drawOnlyBytes, stageCmds.length);
+            drawOnlyBytes.push(...stageCmds);
+            pushU32(drawOnlyBytes, 0);
+            const drawOnlyPkt = new Uint8Array(drawOnlyBytes);
+
+            // Snapshot & restore preserves unchanged HiDPI vector cache canvases (0 re-rasterization on rollback!)
             const snap = bridge.snapshotResources();
             assert.strictEqual(snap.vectorCaches?.size, 1);
-            bridge.clearResources();
+            const canvasCountBeforeRollback = createdCanvases.length;
             bridge.restoreResources(snap);
+            bridge.presentPacket(drawOnlyPkt, { drawCanvas: true, playAudio: false });
+            assert.strictEqual(
+                createdCanvases.length,
+                canvasCountBeforeRollback,
+                "restoreResources with unchanged vectorCaches must reuse existing HiDPI cache canvas",
+            );
+            assert.strictEqual(drawCalls.length, 2);
+            assert.strictEqual(drawCalls[1]?.srcW, 40);
+            assert.strictEqual(drawCalls[1]?.srcH, 20);
+
+            // At 1x DPR, the 1x fast-path reuses the pre-rasterized 20x10 SoftCanvas bitmap directly
+            // with zero new canvas allocations or CCH1 vector+filter re-rasterization
+            fakeWindow.devicePixelRatio = 1;
+            roCallbacks[0]?.();
+            assert.strictEqual(
+                createdCanvases.length,
+                canvasCountBeforeRollback,
+                "1x DPR must reuse SoftCanvas bitmap without re-rasterizing CCH1",
+            );
+            assert.strictEqual(drawCalls.length, 3);
+            assert.strictEqual(drawCalls[2]?.srcW, 20);
+            assert.strictEqual(drawCalls[2]?.srcH, 10);
+            // A subsequent 1x present also allocates zero canvases
+            bridge.presentPacket(drawOnlyPkt, { drawCanvas: true, playAudio: false });
+            assert.strictEqual(
+                createdCanvases.length,
+                canvasCountBeforeRollback,
+                "1x DPR present must reuse cached SoftCanvas bitmap canvas",
+            );
+            assert.strictEqual(drawCalls.length, 4);
 
             // ResizeObserver to 3x DPR re-rasterizes vector cache at 60x30!
             fakeWindow.devicePixelRatio = 3;
             roCallbacks[0]?.();
-            assert.strictEqual(drawCalls.length, 2);
-            assert.deepStrictEqual(drawCalls[1], {
+            assert.strictEqual(drawCalls.length, 5);
+            assert.deepStrictEqual(drawCalls[4], {
                 srcW: 60,
                 srcH: 30,
                 sx: 0,

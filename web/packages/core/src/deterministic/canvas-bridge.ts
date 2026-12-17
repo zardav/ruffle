@@ -778,10 +778,10 @@ function boxBlurRgba1d(
                 s3 += src[ridx + 3]! * frac;
             }
             const didx = (horizontal ? o * width + i : i * width + o) * 4;
-            dst[didx] = s0 * invW;
-            dst[didx + 1] = s1 * invW;
-            dst[didx + 2] = s2 * invW;
-            dst[didx + 3] = s3 * invW;
+            dst[didx] = Math.floor(s0 * invW);
+            dst[didx + 1] = Math.floor(s1 * invW);
+            dst[didx + 2] = Math.floor(s2 * invW);
+            dst[didx + 3] = Math.floor(s3 * invW);
         }
     }
 }
@@ -836,7 +836,7 @@ function boxBlurAlpha1d(
                 sum += src[ridx]! * frac;
             }
             const didx = horizontal ? o * width + i : i * width + o;
-            dst[didx] = sum * invW;
+            dst[didx] = Math.floor(sum * invW * 255) / 255;
         }
     }
 }
@@ -903,8 +903,14 @@ function applyFiltersToStraightRgba(
     for (const filter of filters) {
         if (filter.kind === "blur") {
             const passes = Math.min(15, Math.max(0, filter.passes));
-            const bx = Math.max(0, Math.min(255, filter.blur_x * sx));
-            const by = Math.max(0, Math.min(255, filter.blur_y * sy));
+            const bx =
+                filter.blur_x <= 1
+                    ? filter.blur_x
+                    : Math.max(0, Math.min(255, (filter.blur_x - 1) * sx + 1));
+            const by =
+                filter.blur_y <= 1
+                    ? filter.blur_y
+                    : Math.max(0, Math.min(255, (filter.blur_y - 1) * sy + 1));
             if (passes === 0 || (bx <= 1 && by <= 1)) {
                 continue;
             }
@@ -925,8 +931,14 @@ function applyFiltersToStraightRgba(
             }
         } else if (filter.kind === "glow") {
             const passes = Math.min(15, Math.max(0, filter.passes));
-            const bx = Math.max(0, Math.min(255, filter.blur_x * sx));
-            const by = Math.max(0, Math.min(255, filter.blur_y * sy));
+            const bx =
+                filter.blur_x <= 1
+                    ? filter.blur_x
+                    : Math.max(0, Math.min(255, (filter.blur_x - 1) * sx + 1));
+            const by =
+                filter.blur_y <= 1
+                    ? filter.blur_y
+                    : Math.max(0, Math.min(255, (filter.blur_y - 1) * sy + 1));
             let alphaA = new Float32Array(pxCount);
             for (let i = 0; i < pxCount; i++) {
                 alphaA[i] = premul[i * 4 + 3]! / 255;
@@ -1448,7 +1460,10 @@ export class CanvasAudioBridge {
     #shapes: Map<number, StoredShape> = new Map();
     #bitmaps: Map<number, HTMLCanvasElement> = new Map();
     #vectorCaches: Map<number, StoredVectorCache> = new Map();
-    #hiDpiCacheBitmaps: Map<number, { canvas: HTMLCanvasElement; scale: number }> = new Map();
+    #hiDpiCacheBitmaps: Map<
+        number,
+        { canvas: HTMLCanvasElement; scale: number; vcRef: StoredVectorCache }
+    > = new Map();
     #vectorCacheDepth = 0;
     #clampedBitmaps: Map<number, { canvas: HTMLCanvasElement; pad: number }> = new Map();
     #shapesSnapshotCache: Map<number, StoredShape> | null = null;
@@ -2231,7 +2246,11 @@ export class CanvasAudioBridge {
         this.#vectorCaches = snapshot.vectorCaches
             ? new Map(snapshot.vectorCaches)
             : new Map();
-        this.#hiDpiCacheBitmaps.clear();
+        for (const [id, entry] of this.#hiDpiCacheBitmaps) {
+            if (this.#vectorCaches.get(id) !== entry.vcRef) {
+                this.#hiDpiCacheBitmaps.delete(id);
+            }
+        }
         this.#clampedBitmaps.clear();
         this.#shapesSnapshotCache = snapshot.shapes;
         this.#bitmapsSnapshotCache = snapshot.bitmaps;
@@ -2543,8 +2562,13 @@ export class CanvasAudioBridge {
         );
         const maxDim = Math.max(vc.width, vc.height);
         const effScale = Math.min(quantized, Math.max(1, MAX_BACKING_DIMENSION / maxDim));
+        // At 1x logical scale, SoftCanvas has already pre-rasterized and filtered this bitmap
+        // in compiled WASM, so skip redundant Canvas2D + JS filter work when the 1x bitmap exists.
+        if (effScale <= 1.001 && this.#bitmaps.has(bitmapId)) {
+            return null;
+        }
         const cached = this.#hiDpiCacheBitmaps.get(bitmapId);
-        if (cached && Math.abs(cached.scale - effScale) < 1e-3) {
+        if (cached && cached.vcRef === vc && Math.abs(cached.scale - effScale) < 1e-3) {
             return {
                 canvas: cached.canvas,
                 logicalWidth: vc.width,
@@ -2607,7 +2631,7 @@ export class CanvasAudioBridge {
             octx.putImageData(img, 0, 0);
         }
 
-        this.#hiDpiCacheBitmaps.set(bitmapId, { canvas: off, scale: effScale });
+        this.#hiDpiCacheBitmaps.set(bitmapId, { canvas: off, scale: effScale, vcRef: vc });
         this.#invalidateTintCacheForBitmap(bitmapId);
         return {
             canvas: off,
@@ -2745,25 +2769,64 @@ export class CanvasAudioBridge {
                     if (isSuppressed) {
                         break;
                     }
+                    const vcMeta = this.#vectorCaches.get(cmd.bitmap_id);
+                    const baseBmp = this.#bitmaps.get(cmd.bitmap_id);
+                    if (!vcMeta && !baseBmp) {
+                        break;
+                    }
+                    const preLogicalW = vcMeta ? vcMeta.width : (baseBmp?.width ?? 0);
+                    const preLogicalH = vcMeta ? vcMeta.height : (baseBmp?.height ?? 0);
+                    const [xMin, yMin, xMax, yMax] = cmd.region;
+                    const rw = xMax > xMin ? xMax - xMin : preLogicalW;
+                    const rh = yMax > yMin ? yMax - yMin : preLogicalH;
+                    ctx.save();
+                    const m = cmd.matrix;
+                    ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
+                    // Cull bitmaps/vector caches that project completely outside the active
+                    // backing buffer so off-screen filtered UI panels never burn CPU rasterizing.
+                    if (
+                        !capturingMask &&
+                        this.#backingWidth > 0 &&
+                        this.#backingHeight > 0 &&
+                        typeof ctx.getTransform === "function"
+                    ) {
+                        const ctm = ctx.getTransform();
+                        const x0 = ctm.e;
+                        const y0 = ctm.f;
+                        const x1 = ctm.a * rw + ctm.e;
+                        const y1 = ctm.b * rw + ctm.f;
+                        const x2 = ctm.c * rh + ctm.e;
+                        const y2 = ctm.d * rh + ctm.f;
+                        const x3 = ctm.a * rw + ctm.c * rh + ctm.e;
+                        const y3 = ctm.b * rw + ctm.d * rh + ctm.f;
+                        const minX = Math.min(x0, x1, x2, x3);
+                        const maxX = Math.max(x0, x1, x2, x3);
+                        const minY = Math.min(y0, y1, y2, y3);
+                        const maxY = Math.max(y0, y1, y2, y3);
+                        if (
+                            maxX < -2 ||
+                            minX > this.#backingWidth + 2 ||
+                            maxY < -2 ||
+                            minY > this.#backingHeight + 2
+                        ) {
+                            ctx.restore();
+                            break;
+                        }
+                    }
                     const hiCache = this.#getOrRasterizeVectorCache(
                         cmd.bitmap_id,
                         this.#renderScale,
                         alphaMaskDepth,
                     );
-                    const bmp = hiCache ? hiCache.canvas : this.#bitmaps.get(cmd.bitmap_id);
+                    const bmp = hiCache ? hiCache.canvas : baseBmp;
                     if (!bmp) {
+                        ctx.restore();
                         break;
                     }
                     const logicalW = hiCache ? hiCache.logicalWidth : bmp.width;
                     const logicalH = hiCache ? hiCache.logicalHeight : bmp.height;
-                    const [xMin, yMin, xMax, yMax] = cmd.region;
-                    const rw = xMax > xMin ? xMax - xMin : logicalW;
-                    const rh = yMax > yMin ? yMax - yMin : logicalH;
                     const scaleX = logicalW > 0 ? bmp.width / logicalW : 1;
                     const scaleY = logicalH > 0 ? bmp.height / logicalH : 1;
-                    ctx.save();
-                    const m = cmd.matrix;
-                    ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
                     if (capturingMask) {
                         ctx.rect(0, 0, rw, rh);
                     } else {

@@ -252,7 +252,7 @@ const server = http.createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
-async function runInBrowser(engineName, pagePath, fn) {
+async function runInBrowser(engineName, pagePath, fn, contextOptions = {}) {
     const launcher = playwright[engineName];
     if (!launcher) {
         throw new Error(`Unknown Playwright browser engine: ${engineName}`);
@@ -261,6 +261,7 @@ async function runInBrowser(engineName, pagePath, fn) {
     try {
         const ctx = await browser.newContext({
             viewport: { width: 800, height: 600 },
+            ...contextOptions,
         });
         const page = await ctx.newPage();
         const errs = [];
@@ -1622,6 +1623,163 @@ try {
             `SoftCanvas RGBA must be bit-identical across ${BROWSERS[0]} and ${engine}`,
         );
     }
+
+    // 5b. HiDPI (2x DPR) Visual Parity Gate: Standard Ruffle (wgpu) vs Deterministic Web (Canvas2D + CCH1)
+    console.log(
+        `\n=== Section 5b: HiDPI (2x DPR) Standard Ruffle vs Deterministic Web Visual Parity (${primaryEngine}) ===`,
+    );
+    const HIDPI_PARITY_SWFS = [
+        { rel: "avm1/color/test.swf", minPsnr: 38.0, maxMae: 1.5 },
+        { rel: "avm1/mask_with_drawing/test.swf", minPsnr: 38.0, maxMae: 1.5 },
+        { rel: "visual/cache_as_bitmap/drawing_api/test.swf", minPsnr: 26.0, maxMae: 2.0 },
+        { rel: "visual/filters/glow/test.swf", minPsnr: 31.0, maxMae: 2.0 },
+        { rel: "visual/filters/drop_shadow/test.swf", minPsnr: 29.0, maxMae: 2.0 },
+        { rel: "visual/filters/blur_scales_with_screen/test.swf", minPsnr: 33.0, maxMae: 2.0 },
+    ];
+    await runInBrowser(
+        primaryEngine,
+        "/",
+        async (page) => {
+            for (const c of HIDPI_PARITY_SWFS) {
+                // 1. Render Deterministic Web at exact stage CSS size x 2x DPR
+                const det = await page.evaluate(async (rel) => {
+                    const mount = document.getElementById("mount");
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    p.style.display = "block";
+                    p.style.width = "550px";
+                    p.style.height = "400px";
+                    mount.appendChild(p);
+                    p.configureDeterminism({
+                        seed: 0x484944500001n,
+                        startEpochMs: 1_700_000_000_000,
+                        fixedFps: 60,
+                    });
+                    await p.load({ url: "/swfs/" + rel });
+                    const meta = p.metadata;
+                    const w = Math.max(1, Math.round(meta?.width || 550));
+                    const h = Math.max(1, Math.round(meta?.height || 400));
+                    p.style.width = `${w}px`;
+                    p.style.height = `${h}px`;
+                    await new Promise((r) => requestAnimationFrame(r));
+                    p.stepFrame([], { render: true, playAudio: false });
+                    const canvas = p.shadowRoot?.querySelector("canvas");
+                    const cw = canvas?.width ?? 0;
+                    const ch = canvas?.height ?? 0;
+                    const dataUrl = canvas?.toDataURL("image/png") ?? "";
+                    p.remove();
+                    return { w, h, cw, ch, dataUrl };
+                }, c.rel);
+                assert.strictEqual(
+                    det.cw,
+                    det.w * 2,
+                    `[HiDPI] ${c.rel} det canvas width ${det.cw} !== ${det.w * 2}`,
+                );
+                assert.strictEqual(
+                    det.ch,
+                    det.h * 2,
+                    `[HiDPI] ${c.rel} det canvas height ${det.ch} !== ${det.h * 2}`,
+                );
+
+                // 2. Render Standard Ruffle (upstream wgpu) at identical CSS size x 2x DPR
+                const clip = await page.evaluate(async ({ rel, w, h }) => {
+                    const mount = document.getElementById("mount");
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    p.style.display = "block";
+                    p.style.width = `${w}px`;
+                    p.style.height = `${h}px`;
+                    mount.appendChild(p);
+                    await p.load({
+                        url: "/swfs/" + rel,
+                        autoplay: "on",
+                        unmuteOverlay: "hidden",
+                        splashScreen: false,
+                        allowNetworking: "none",
+                    });
+                    const sr = p.shadowRoot;
+                    if (sr) {
+                        const style = document.createElement("style");
+                        style.textContent =
+                            ":host > :not(#container), #container > :not(canvas), #hardware-acceleration-modal, .modal { display: none !important; }";
+                        sr.appendChild(style);
+                        const closeBtn = sr.querySelector(".close-modal");
+                        if (closeBtn instanceof HTMLElement) {
+                            closeBtn.click();
+                        }
+                    }
+                    for (let i = 0; i < 6; i++) {
+                        await new Promise((r) => requestAnimationFrame(r));
+                    }
+                    p.pause();
+                    const rect = p.getBoundingClientRect();
+                    return { x: rect.left, y: rect.top, width: w, height: h };
+                }, { rel: c.rel, w: det.w, h: det.h });
+
+                const stdPng = await page.screenshot({ clip });
+                await page.evaluate(() => {
+                    const m = document.getElementById("mount");
+                    if (m) m.innerHTML = "";
+                });
+                const diff = await page.evaluate(
+                    async ([detUrl, stdB64]) => {
+                        const load = (src) =>
+                            new Promise((res, rej) => {
+                                const img = new Image();
+                                img.onload = () => res(img);
+                                img.onerror = rej;
+                                img.src = src;
+                            });
+                        const [i1, i2] = await Promise.all([
+                            load(detUrl),
+                            load("data:image/png;base64," + stdB64),
+                        ]);
+                        const w = Math.min(i1.width, i2.width);
+                        const h = Math.min(i1.height, i2.height);
+                        const pix = (img) => {
+                            const cv = document.createElement("canvas");
+                            cv.width = w;
+                            cv.height = h;
+                            const cx = cv.getContext("2d");
+                            cx.drawImage(img, 0, 0);
+                            return cx.getImageData(0, 0, w, h).data;
+                        };
+                        const p1 = pix(i1);
+                        const p2 = pix(i2);
+                        let sumAbs = 0;
+                        let sumSq = 0;
+                        let gt8 = 0;
+                        const n = w * h;
+                        for (let i = 0; i < n * 4; i += 4) {
+                            const dr = Math.abs(p1[i] - p2[i]);
+                            const dg = Math.abs(p1[i + 1] - p2[i + 1]);
+                            const db = Math.abs(p1[i + 2] - p2[i + 2]);
+                            if (Math.max(dr, dg, db) > 8) gt8++;
+                            sumAbs += (dr + dg + db) / 3;
+                            sumSq += (dr * dr + dg * dg + db * db) / 3;
+                        }
+                        const mse = sumSq / Math.max(1, n);
+                        return {
+                            w,
+                            h,
+                            psnr: mse === 0 ? 99.9 : 10 * Math.log10((255 * 255) / mse),
+                            mae: sumAbs / Math.max(1, n),
+                            gt8Pct: (gt8 * 100) / Math.max(1, n),
+                        };
+                    },
+                    [det.dataUrl, stdPng.toString("base64")],
+                );
+                console.log(
+                    `    [${primaryEngine} 2x HiDPI] ${c.rel}: ${diff.w}x${diff.h} PSNR=${diff.psnr.toFixed(2)}dB MAE=${diff.mae.toFixed(2)} >8px=${diff.gt8Pct.toFixed(2)}%`,
+                );
+                assert.ok(
+                    diff.psnr >= c.minPsnr && diff.mae <= c.maxMae,
+                    `[HiDPI] ${c.rel} Standard Ruffle vs Deterministic Web diverged: PSNR=${diff.psnr.toFixed(2)}dB (min ${c.minPsnr}), MAE=${diff.mae.toFixed(2)} (max ${c.maxMae})`,
+                );
+            }
+        },
+        { deviceScaleFactor: 2 },
+    );
 
     // 6. Native (x86_64/ARM64) vs Browser wasm32 3-Way Cross-Target Bit-Exact Hash Parity
     if (COMPARE_NATIVE_HASHES || EXPORT_WASM_HASHES) {
