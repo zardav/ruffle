@@ -1649,7 +1649,7 @@ try {
     const HIDPI_PARITY_SWFS = [
         { rel: "avm1/color/test.swf", minPsnr: 45.0, maxMae: 0.5 },
         { rel: "avm1/mask_with_drawing/test.swf", minPsnr: 45.0, maxMae: 0.5 },
-        { rel: "visual/cache_as_bitmap/drawing_api/test.swf", minPsnr: 45.0, maxMae: 0.5 },
+        { rel: "visual/cache_as_bitmap/drawing_api/test.swf", ticks: 3, minPsnr: 45.0, maxMae: 0.5 },
         { rel: "visual/filters/glow/test.swf", minPsnr: 45.0, maxMae: 0.5 },
         { rel: "visual/filters/drop_shadow/test.swf", minPsnr: 45.0, maxMae: 0.5 },
         { rel: "visual/filters/blur_scales_with_screen/test.swf", minPsnr: 45.0, maxMae: 0.5 },
@@ -1663,7 +1663,7 @@ try {
             const parityFailures = [];
             for (const c of HIDPI_PARITY_SWFS) {
                 // 1. Render Deterministic Web at exact stage CSS size x 2x DPR
-                const det = await page.evaluate(async (rel) => {
+                const det = await page.evaluate(async ({ rel, ticks }) => {
                     const mount = document.getElementById("mount");
                     mount.innerHTML = "";
                     const p = window.RufflePlayer.newest().createPlayer();
@@ -1684,7 +1684,9 @@ try {
                     p.style.height = `${h}px`;
                     await new Promise((r) => requestAnimationFrame(r));
                     await new Promise((r) => requestAnimationFrame(r));
-                    p.stepFrame([], { render: true, playAudio: false });
+                    for (let t = 0; t < ticks; t++) {
+                        p.stepFrame([], { render: t === ticks - 1, playAudio: false });
+                    }
                     const canvas = p.shadowRoot?.querySelector("canvas");
                     const cw = canvas?.width ?? 0;
                     const ch = canvas?.height ?? 0;
@@ -1696,7 +1698,7 @@ try {
                         ch,
                         clip: { x: rect.left, y: rect.top, width: w, height: h },
                     };
-                }, c.rel);
+                }, { rel: c.rel, ticks: c.ticks ?? 1 });
                 const detPng = await page.screenshot({ clip: det.clip });
                 await page.evaluate(() => {
                     const m = document.getElementById("mount");
@@ -1740,7 +1742,7 @@ try {
                             closeBtn.click();
                         }
                     }
-                    for (let i = 0; i < 6; i++) {
+                    for (let i = 0; i < 12; i++) {
                         await new Promise((r) => requestAnimationFrame(r));
                     }
                     p.pause();

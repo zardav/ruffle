@@ -33,6 +33,46 @@ use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
 const RFD2_MAGIC: [u8; 4] = *b"RFD2";
+
+#[inline]
+fn f32_px_to_twips(px: f32) -> Twips {
+    if px.is_finite() {
+        Twips::new(
+            (f64::from(px) * f64::from(Twips::TWIPS_PER_PIXEL))
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        )
+    } else {
+        Twips::ZERO
+    }
+}
+
+#[inline]
+fn f32_to_fixed8(v: f32) -> Fixed8 {
+    if v.is_finite() {
+        Fixed8::from_bits(
+            (f64::from(v) * 256.0)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+        )
+    } else {
+        Fixed8::ZERO
+    }
+}
+
+#[inline]
+fn f32_to_fixed16(v: f32) -> Fixed16 {
+    if v.is_finite() {
+        Fixed16::from_bits(
+            (f64::from(v) * 65536.0)
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        )
+    } else {
+        Fixed16::ZERO
+    }
+}
+
 const CCH1_MAGIC: [u8; 4] = *b"CCH1";
 const MAX_SNAPSHOTS: usize = 64;
 const MAX_GPU_DIM: u32 = 4096;
@@ -302,8 +342,8 @@ impl<'a> Reader<'a> {
             b,
             c,
             d,
-            tx: Twips::from_pixels(f64::from(tx)),
-            ty: Twips::from_pixels(f64::from(ty)),
+            tx: f32_px_to_twips(tx),
+            ty: f32_px_to_twips(ty),
         })
     }
 
@@ -317,10 +357,10 @@ impl<'a> Reader<'a> {
         let b_add = self.read_i16()?;
         let a_add = self.read_i16()?;
         Ok(ColorTransform {
-            r_multiply: Fixed8::from_f32(r_mul),
-            g_multiply: Fixed8::from_f32(g_mul),
-            b_multiply: Fixed8::from_f32(b_mul),
-            a_multiply: Fixed8::from_f32(a_mul),
+            r_multiply: f32_to_fixed8(r_mul),
+            g_multiply: f32_to_fixed8(g_mul),
+            b_multiply: f32_to_fixed8(b_mul),
+            a_multiply: f32_to_fixed8(a_mul),
             r_add,
             g_add,
             b_add,
@@ -775,10 +815,10 @@ impl BitmapSource for LocalBitmapSource<'_> {
 
 fn to_swf_matrix(m: Matrix) -> swf::Matrix {
     swf::Matrix {
-        a: Fixed16::from_f32(m.a),
-        b: Fixed16::from_f32(m.b),
-        c: Fixed16::from_f32(m.c),
-        d: Fixed16::from_f32(m.d),
+        a: f32_to_fixed16(m.a),
+        b: f32_to_fixed16(m.b),
+        c: f32_to_fixed16(m.c),
+        d: f32_to_fixed16(m.d),
         tx: m.tx,
         ty: m.ty,
     }
@@ -786,10 +826,10 @@ fn to_swf_matrix(m: Matrix) -> swf::Matrix {
 
 fn to_swf_bitmap_matrix(m: Matrix) -> swf::Matrix {
     swf::Matrix {
-        a: Fixed16::from_f32(m.a * 20.0),
-        b: Fixed16::from_f32(m.b * 20.0),
-        c: Fixed16::from_f32(m.c * 20.0),
-        d: Fixed16::from_f32(m.d * 20.0),
+        a: f32_to_fixed16(m.a * 20.0),
+        b: f32_to_fixed16(m.b * 20.0),
+        c: f32_to_fixed16(m.c * 20.0),
+        d: f32_to_fixed16(m.d * 20.0),
         tx: m.tx,
         ty: m.ty,
     }
@@ -856,7 +896,7 @@ fn convert_fill_style(style: &Rfd2FillStyle, local_bitmaps: &mut Vec<u32>) -> Fi
             if focal_point.abs() > 1e-4 {
                 FillStyle::FocalGradient {
                     gradient: grad,
-                    focal_point: Fixed8::from_f32(focal_point.clamp(-0.99, 0.99)),
+                    focal_point: f32_to_fixed8(focal_point.clamp(-0.99, 0.99)),
                 }
             } else {
                 FillStyle::RadialGradient(grad)
@@ -887,10 +927,7 @@ fn convert_fill_style(style: &Rfd2FillStyle, local_bitmaps: &mut Vec<u32>) -> Fi
 }
 
 fn pt(x: f32, y: f32) -> Point<Twips> {
-    Point::new(
-        Twips::from_pixels(if x.is_finite() { f64::from(x) } else { 0.0 }),
-        Twips::from_pixels(if y.is_finite() { f64::from(y) } else { 0.0 }),
-    )
+    Point::new(f32_px_to_twips(x), f32_px_to_twips(y))
 }
 
 fn convert_ops(ops: &[Rfd2DrawOp], bounds: &mut Rectangle<Twips>) -> Vec<DrawCommand> {
@@ -1017,10 +1054,10 @@ fn register_rfd2_shape(
                 let join_style = match *join {
                     1 => LineJoinStyle::Round,
                     2 => LineJoinStyle::Bevel,
-                    _ => LineJoinStyle::Miter(Fixed8::from_f32(miter_limit.clamp(0.0, 255.0))),
+                    _ => LineJoinStyle::Miter(f32_to_fixed8(miter_limit.clamp(0.0, 255.0))),
                 };
                 let line = LineStyle::new()
-                    .with_width(Twips::from_pixels(f64::from(width.max(0.0))))
+                    .with_width(f32_px_to_twips(width.max(0.0)))
                     .with_start_cap(cap_style)
                     .with_end_cap(cap_style)
                     .with_join_style(join_style)
@@ -1192,8 +1229,8 @@ fn convert_filters(
                 blur_y,
                 passes,
             } => Filter::BlurFilter(BlurFilter {
-                blur_x: Fixed16::from_f32(*blur_x),
-                blur_y: Fixed16::from_f32(*blur_y),
+                blur_x: f32_to_fixed16(*blur_x),
+                blur_y: f32_to_fixed16(*blur_y),
                 flags: BlurFilterFlags::from_passes((*passes).min(15)),
             }),
             Rfd2Filter::Glow {
@@ -1224,11 +1261,11 @@ fn convert_filters(
                     }
                     Filter::DropShadowFilter(DropShadowFilter {
                         color: *color,
-                        blur_x: Fixed16::from_f32(*blur_x),
-                        blur_y: Fixed16::from_f32(*blur_y),
-                        angle: Fixed16::from_f32(angle),
-                        distance: Fixed16::from_f32(distance),
-                        strength: Fixed8::from_f32(*strength),
+                        blur_x: f32_to_fixed16(*blur_x),
+                        blur_y: f32_to_fixed16(*blur_y),
+                        angle: f32_to_fixed16(angle),
+                        distance: f32_to_fixed16(distance),
+                        strength: f32_to_fixed8(*strength),
                         flags: ds_flags,
                     })
                 } else {
@@ -1244,9 +1281,9 @@ fn convert_filters(
                     }
                     Filter::GlowFilter(GlowFilter {
                         color: *color,
-                        blur_x: Fixed16::from_f32(*blur_x),
-                        blur_y: Fixed16::from_f32(*blur_y),
-                        strength: Fixed8::from_f32(*strength),
+                        blur_x: f32_to_fixed16(*blur_x),
+                        blur_y: f32_to_fixed16(*blur_y),
+                        strength: f32_to_fixed8(*strength),
                         flags: g_flags,
                     })
                 }
@@ -1266,11 +1303,11 @@ fn convert_filters(
             } => Filter::BevelFilter(BevelFilter {
                 shadow_color: *shadow_color,
                 highlight_color: *highlight_color,
-                blur_x: Fixed16::from_f32(*blur_x),
-                blur_y: Fixed16::from_f32(*blur_y),
-                angle: Fixed16::from_f32(*angle),
-                distance: Fixed16::from_f32(*distance),
-                strength: Fixed8::from_f32(*strength),
+                blur_x: f32_to_fixed16(*blur_x),
+                blur_y: f32_to_fixed16(*blur_y),
+                angle: f32_to_fixed16(*angle),
+                distance: f32_to_fixed16(*distance),
+                strength: f32_to_fixed8(*strength),
                 flags: BevelFilterFlags::from_bits_truncate(*flags),
             }),
             Rfd2Filter::DisplacementMap {
