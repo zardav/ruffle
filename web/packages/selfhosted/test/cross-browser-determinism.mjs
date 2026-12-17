@@ -1831,7 +1831,7 @@ try {
             }
             assert.strictEqual(parityFailures.length, 0, parityFailures.join("; "));
         },
-        { deviceScaleFactor: 2 },
+        { viewport: { width: 800, height: 700 }, deviceScaleFactor: 2 },
     );
 
     // 6. Native (x86_64/ARM64) vs Browser wasm32 3-Way Cross-Target Bit-Exact Hash Parity

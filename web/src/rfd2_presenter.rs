@@ -22,6 +22,7 @@ use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::target::SwapChainTarget;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use swf::{
     BevelFilter, BevelFilterFlags, BlendMode, BlurFilter, BlurFilterFlags, Color,
     ColorMatrixFilter, ColorTransform, DropShadowFilter, DropShadowFilterFlags, FillStyle, Fixed8,
@@ -35,6 +36,9 @@ const RFD2_MAGIC: [u8; 4] = *b"RFD2";
 const CCH1_MAGIC: [u8; 4] = *b"CCH1";
 const MAX_SNAPSHOTS: usize = 64;
 const MAX_GPU_DIM: u32 = 4096;
+const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
+const RETESSELLATION_SCALE_THRESHOLD_INVERSE: f32 = 1.0 / RETESSELLATION_SCALE_THRESHOLD;
+const RETESSELLATION_CACHE_SIZE: usize = 4;
 
 #[derive(Clone)]
 struct Rfd2GradientStop {
@@ -948,6 +952,7 @@ fn register_rfd2_shape(
     backend: &mut WgpuRenderBackend<SwapChainTarget>,
     shape: &Rfd2Shape,
     bitmaps: &BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    scale: f32,
 ) -> ShapeHandle {
     let mut local_bitmaps = Vec::new();
     let mut owned_fills: Vec<FillStyle> = Vec::new();
@@ -1070,7 +1075,97 @@ fn register_rfd2_shape(
         local_to_global: &local_bitmaps,
         bitmaps,
     };
-    backend.register_shape(distilled, &source)
+    backend.register_shape_with_scale(distilled, &source, scale)
+}
+
+#[derive(Clone)]
+struct ShapeTessCache {
+    entries: [Option<(f32, ShapeHandle)>; RETESSELLATION_CACHE_SIZE],
+    len: usize,
+}
+
+impl ShapeTessCache {
+    fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    fn find_near_and_touch(&mut self, target_scale: f32) -> Option<ShapeHandle> {
+        let mut best_index = None;
+        let mut best_deviation = f32::INFINITY;
+        for (index, entry) in self.entries[..self.len].iter().enumerate() {
+            if let Some((cached_scale, _)) = entry {
+                let ratio = f32::abs(target_scale / cached_scale);
+                if (RETESSELLATION_SCALE_THRESHOLD_INVERSE..=RETESSELLATION_SCALE_THRESHOLD)
+                    .contains(&ratio)
+                {
+                    let deviation = f32::abs(ratio - 1.0);
+                    if deviation < best_deviation {
+                        best_deviation = deviation;
+                        best_index = Some(index);
+                    }
+                }
+            }
+        }
+        best_index.and_then(|index| self.touch_entry(index))
+    }
+
+    fn insert(&mut self, scale: f32, handle: ShapeHandle) {
+        if self.len < RETESSELLATION_CACHE_SIZE {
+            self.entries[self.len] = Some((scale, handle));
+            self.len += 1;
+            return;
+        }
+        for i in 1..self.len {
+            self.entries[i - 1] = self.entries[i].take();
+        }
+        self.entries[self.len - 1] = Some((scale, handle));
+    }
+
+    fn touch_entry(&mut self, index: usize) -> Option<ShapeHandle> {
+        if index + 1 == self.len {
+            return self.entries[index].as_ref().map(|(_, h)| h.clone());
+        }
+        let entry = self.entries[index].take()?;
+        for i in (index + 1)..self.len {
+            self.entries[i - 1] = self.entries[i].take();
+        }
+        let handle = entry.1.clone();
+        self.entries[self.len - 1] = Some(entry);
+        Some(handle)
+    }
+}
+
+struct BuildCmdCtx<'a> {
+    backend: &'a mut WgpuRenderBackend<SwapChainTarget>,
+    shape_defs: &'a BTreeMap<u32, Arc<Rfd2Shape>>,
+    shape_caches: &'a mut BTreeMap<u32, ShapeTessCache>,
+    bitmaps: &'a BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    hi_dpi_caches: &'a BTreeMap<u32, HiDpiCacheEntry>,
+}
+
+impl BuildCmdCtx<'_> {
+    fn get_or_register_shape(&mut self, shape_id: u32, current_scale: f32) -> Option<ShapeHandle> {
+        let scale = if current_scale.is_finite() && current_scale > 1e-4 {
+            current_scale
+        } else {
+            1.0
+        };
+        if let Some(cache) = self.shape_caches.get_mut(&shape_id)
+            && let Some(handle) = cache.find_near_and_touch(scale)
+        {
+            return Some(handle);
+        }
+        let shape = self.shape_defs.get(&shape_id)?;
+        let handle = register_rfd2_shape(self.backend, shape, self.bitmaps, scale);
+        self.shape_caches
+            .entry(shape_id)
+            .or_insert_with(ShapeTessCache::new)
+            .insert(scale, handle.clone());
+        Some(handle)
+    }
 }
 
 #[derive(Clone)]
@@ -1227,9 +1322,7 @@ fn convert_filters(
 
 fn build_command_list(
     cmds: &[Rfd2Command],
-    shapes: &BTreeMap<u32, ShapeHandle>,
-    bitmaps: &BTreeMap<u32, (BitmapHandle, u32, u32)>,
-    hi_dpi_caches: &BTreeMap<u32, HiDpiCacheEntry>,
+    ctx: &mut BuildCmdCtx<'_>,
     scale_x: f32,
     scale_y: f32,
 ) -> CommandList {
@@ -1241,11 +1334,14 @@ fn build_command_list(
                 shape_id,
                 transform,
             } => {
-                if let Some(handle) = shapes.get(shape_id) {
-                    let mut t = transform.clone();
-                    t.matrix = scale_mat * t.matrix;
+                let mut t = transform.clone();
+                t.matrix = scale_mat * t.matrix;
+                let sx = f32::abs(t.matrix.a + t.matrix.c);
+                let sy = f32::abs(t.matrix.b + t.matrix.d);
+                let current_scale = ((sx * sx + sy * sy) / 2.0).sqrt();
+                if let Some(handle) = ctx.get_or_register_shape(*shape_id, current_scale) {
                     out.commands.push(Command::RenderShape {
-                        shape: handle.clone(),
+                        shape: handle,
                         transform: t,
                     });
                 }
@@ -1256,7 +1352,7 @@ fn build_command_list(
                 smoothing,
                 region,
             } => {
-                if let Some(hc) = hi_dpi_caches.get(bitmap_id) {
+                if let Some(hc) = ctx.hi_dpi_caches.get(bitmap_id) {
                     let mut t = transform.clone();
                     let inv_scale = Matrix::scale(1.0 / hc.scale_x, 1.0 / hc.scale_y);
                     t.matrix = scale_mat * t.matrix * inv_scale;
@@ -1281,7 +1377,7 @@ fn build_command_list(
                         pixel_snapping: PixelSnapping::Always,
                         region: pixel_region,
                     });
-                } else if let Some((handle, bw, bh)) = bitmaps.get(bitmap_id) {
+                } else if let Some((handle, bw, bh)) = ctx.bitmaps.get(bitmap_id) {
                     let mut t = transform.clone();
                     t.matrix = scale_mat * t.matrix;
                     let pixel_region = if *region == [0, 0, 0, 0] {
@@ -1326,34 +1422,13 @@ fn build_command_list(
             Rfd2Command::DeactivateMask => out.commands.push(Command::DeactivateMask),
             Rfd2Command::PopMask => out.commands.push(Command::PopMask),
             Rfd2Command::Blend { mode, commands } => {
-                let inner = build_command_list(
-                    commands,
-                    shapes,
-                    bitmaps,
-                    hi_dpi_caches,
-                    scale_x,
-                    scale_y,
-                );
+                let inner = build_command_list(commands, ctx, scale_x, scale_y);
                 out.commands
                     .push(Command::Blend(inner, RenderBlendMode::Builtin(*mode)));
             }
             Rfd2Command::RenderAlphaMask { maskee, mask } => {
-                let maskee_commands = build_command_list(
-                    maskee,
-                    shapes,
-                    bitmaps,
-                    hi_dpi_caches,
-                    scale_x,
-                    scale_y,
-                );
-                let mask_commands = build_command_list(
-                    mask,
-                    shapes,
-                    bitmaps,
-                    hi_dpi_caches,
-                    scale_x,
-                    scale_y,
-                );
+                let maskee_commands = build_command_list(maskee, ctx, scale_x, scale_y);
+                let mask_commands = build_command_list(mask, ctx, scale_x, scale_y);
                 out.commands.push(Command::RenderAlphaMask {
                     maskee_commands,
                     mask_commands,
@@ -1366,7 +1441,8 @@ fn build_command_list(
 
 #[derive(Clone)]
 struct PresenterSnapshot {
-    shapes: BTreeMap<u32, ShapeHandle>,
+    shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
+    shape_caches: BTreeMap<u32, ShapeTessCache>,
     bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
     hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
@@ -1379,7 +1455,8 @@ struct PresenterSnapshot {
 pub struct Rfd2WgpuPresenter {
     canvas: HtmlCanvasElement,
     backend: WgpuRenderBackend<SwapChainTarget>,
-    shapes: BTreeMap<u32, ShapeHandle>,
+    shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
+    shape_caches: BTreeMap<u32, ShapeTessCache>,
     bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
     hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
@@ -1404,7 +1481,8 @@ impl Rfd2WgpuPresenter {
         Ok(Self {
             canvas,
             backend,
-            shapes: BTreeMap::new(),
+            shape_defs: BTreeMap::new(),
+            shape_caches: BTreeMap::new(),
             bitmaps: BTreeMap::new(),
             vector_caches: BTreeMap::new(),
             hi_dpi_caches: BTreeMap::new(),
@@ -1423,7 +1501,8 @@ impl Rfd2WgpuPresenter {
     }
 
     pub fn clear_resources(&mut self) {
-        self.shapes.clear();
+        self.shape_defs.clear();
+        self.shape_caches.clear();
         self.bitmaps.clear();
         self.vector_caches.clear();
         self.hi_dpi_caches.clear();
@@ -1442,7 +1521,8 @@ impl Rfd2WgpuPresenter {
         self.snapshots.insert(
             id,
             PresenterSnapshot {
-                shapes: self.shapes.clone(),
+                shape_defs: self.shape_defs.clone(),
+                shape_caches: self.shape_caches.clone(),
                 bitmaps: self.bitmaps.clone(),
                 vector_caches: self.vector_caches.clone(),
                 hi_dpi_caches: self.hi_dpi_caches.clone(),
@@ -1456,7 +1536,8 @@ impl Rfd2WgpuPresenter {
         let Some(snap) = self.snapshots.get(&snap_id).cloned() else {
             return false;
         };
-        self.shapes = snap.shapes;
+        self.shape_defs = snap.shape_defs;
+        self.shape_caches = snap.shape_caches;
         self.bitmaps = snap.bitmaps;
         self.vector_caches = snap.vector_caches;
         self.hi_dpi_caches = snap.hi_dpi_caches;
@@ -1479,7 +1560,8 @@ impl Rfd2WgpuPresenter {
             .map_err(|e| JsValue::from_str(&e))?;
 
         for id in &frame.freed_shapes {
-            self.shapes.remove(id);
+            self.shape_defs.remove(id);
+            self.shape_caches.remove(id);
         }
         for id in &frame.freed_bitmaps {
             self.bitmaps.remove(id);
@@ -1529,9 +1611,10 @@ impl Rfd2WgpuPresenter {
             }
         }
 
-        for shape in &frame.dirty_shapes {
-            let handle = register_rfd2_shape(&mut self.backend, shape, &self.bitmaps);
-            self.shapes.insert(shape.id, handle);
+        for shape in frame.dirty_shapes {
+            let id = shape.id;
+            self.shape_defs.insert(id, Arc::new(shape));
+            self.shape_caches.remove(&id);
         }
 
         for vc in frame.dirty_vector_caches {
@@ -1628,44 +1711,38 @@ impl Rfd2WgpuPresenter {
 
         // Phase 2: build GPU BitmapCacheEntry list in child-before-parent order.
         let mut cache_entries = Vec::with_capacity(dirty_vcs.len());
+        let mut cmd_ctx = BuildCmdCtx {
+            backend: &mut self.backend,
+            shape_defs: &self.shape_defs,
+            shape_caches: &mut self.shape_caches,
+            bitmaps: &self.bitmaps,
+            hi_dpi_caches: &self.hi_dpi_caches,
+        };
         for &(_, id) in &dirty_vcs {
             let Some(vc) = self.vector_caches.get(&id) else {
                 continue;
             };
-            let Some(hc) = self.hi_dpi_caches.get(&id) else {
+            let Some(hc) = cmd_ctx.hi_dpi_caches.get(&id) else {
                 continue;
             };
-            let cmds = build_command_list(
-                &vc.commands,
-                &self.shapes,
-                &self.bitmaps,
-                &self.hi_dpi_caches,
-                hc.scale_x,
-                hc.scale_y,
-            );
+            let (hc_handle, hc_sx, hc_sy) = (hc.handle.clone(), hc.scale_x, hc.scale_y);
+            let cmds = build_command_list(&vc.commands, &mut cmd_ctx, hc_sx, hc_sy);
             let filters = convert_filters(
                 &vc.filters,
-                &self.bitmaps,
-                &self.hi_dpi_caches,
-                hc.scale_x,
-                hc.scale_y,
+                cmd_ctx.bitmaps,
+                cmd_ctx.hi_dpi_caches,
+                hc_sx,
+                hc_sy,
             );
             cache_entries.push(BitmapCacheEntry {
-                handle: hc.handle.clone(),
+                handle: hc_handle,
                 commands: cmds,
                 clear: vc.clear,
                 filters,
             });
         }
 
-        let stage_cmds = build_command_list(
-            &frame.commands,
-            &self.shapes,
-            &self.bitmaps,
-            &self.hi_dpi_caches,
-            scale_x,
-            scale_y,
-        );
+        let stage_cmds = build_command_list(&frame.commands, &mut cmd_ctx, scale_x, scale_y);
         self.backend
             .submit_frame(frame.clear_color, stage_cmds, cache_entries);
         Ok(())
