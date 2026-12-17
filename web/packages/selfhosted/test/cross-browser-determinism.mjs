@@ -1660,6 +1660,7 @@ try {
         primaryEngine,
         "/",
         async (page) => {
+            const parityFailures = [];
             for (const c of HIDPI_PARITY_SWFS) {
                 // 1. Render Deterministic Web at exact stage CSS size x 2x DPR
                 const det = await page.evaluate(async (rel) => {
@@ -1780,12 +1781,29 @@ try {
                         let sumAbs = 0;
                         let sumSq = 0;
                         let gt8 = 0;
+                        let minX = w, maxX = -1, minY = h, maxY = -1;
+                        const samples = [];
                         const n = w * h;
-                        for (let i = 0; i < n * 4; i += 4) {
+                        for (let idx = 0; idx < n; idx++) {
+                            const i = idx * 4;
                             const dr = Math.abs(p1[i] - p2[i]);
                             const dg = Math.abs(p1[i + 1] - p2[i + 1]);
                             const db = Math.abs(p1[i + 2] - p2[i + 2]);
-                            if (Math.max(dr, dg, db) > 8) gt8++;
+                            const md = Math.max(dr, dg, db);
+                            if (md > 8) {
+                                gt8++;
+                                const x = idx % w;
+                                const y = (idx / w) | 0;
+                                if (x < minX) minX = x;
+                                if (x > maxX) maxX = x;
+                                if (y < minY) minY = y;
+                                if (y > maxY) maxY = y;
+                                if (samples.length < 5) {
+                                    samples.push(
+                                        `(${x},${y}) det=[${p1[i]},${p1[i + 1]},${p1[i + 2]}] std=[${p2[i]},${p2[i + 1]},${p2[i + 2]}]`,
+                                    );
+                                }
+                            }
                             sumAbs += (dr + dg + db) / 3;
                             sumSq += (dr * dr + dg * dg + db * db) / 3;
                         }
@@ -1796,18 +1814,22 @@ try {
                             psnr: mse === 0 ? 99.9 : 10 * Math.log10((255 * 255) / mse),
                             mae: sumAbs / Math.max(1, n),
                             gt8Pct: (gt8 * 100) / Math.max(1, n),
+                            bbox: maxX >= 0 ? `[${minX}..${maxX},${minY}..${maxY}]` : "none",
+                            samples,
                         };
                     },
                     ["data:image/png;base64," + detPng.toString("base64"), stdPng.toString("base64")],
                 );
                 console.log(
-                    `    [${primaryEngine} 2x HiDPI] ${c.rel}: ${diff.w}x${diff.h} PSNR=${diff.psnr.toFixed(2)}dB MAE=${diff.mae.toFixed(2)} >8px=${diff.gt8Pct.toFixed(2)}%`,
+                    `    [${primaryEngine} 2x HiDPI] ${c.rel}: ${diff.w}x${diff.h} PSNR=${diff.psnr.toFixed(2)}dB MAE=${diff.mae.toFixed(2)} >8px=${diff.gt8Pct.toFixed(2)}% bbox=${diff.bbox}${diff.samples.length ? " samples=" + diff.samples.join(" | ") : ""}`,
                 );
-                assert.ok(
-                    diff.psnr >= c.minPsnr && diff.mae <= c.maxMae,
-                    `[HiDPI] ${c.rel} Standard Ruffle vs Deterministic Web diverged: PSNR=${diff.psnr.toFixed(2)}dB (min ${c.minPsnr}), MAE=${diff.mae.toFixed(2)} (max ${c.maxMae})`,
-                );
+                if (diff.psnr < c.minPsnr || diff.mae > c.maxMae) {
+                    parityFailures.push(
+                        `[HiDPI] ${c.rel} Standard Ruffle vs Deterministic Web diverged: PSNR=${diff.psnr.toFixed(2)}dB (min ${c.minPsnr}), MAE=${diff.mae.toFixed(2)} (max ${c.maxMae})`,
+                    );
+                }
             }
+            assert.strictEqual(parityFailures.length, 0, parityFailures.join("; "));
         },
         { deviceScaleFactor: 2 },
     );
