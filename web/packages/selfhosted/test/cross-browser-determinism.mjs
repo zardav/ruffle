@@ -3223,14 +3223,16 @@ try {
                             for (let f = 0; f < 8; f++) {
                                 await p.stepFrameAsync([], { render: true, playAudio: false });
                             }
-                            const hash = p.getStateHash();
-                            const logicalHash = p.getLogicalStateHash();
+                            // Export saveStateDelta BEFORE calling WASM-invoking getLogicalStateHash()
+                            // so the saved RAM matches the pure-JS getStateHash() snapshot bit-for-bit.
                             let saveB64 = null;
                             let replayB64 = null;
                             if (exportBlobs) {
                                 saveB64 = window.__toB64(await p.saveStateDelta());
                                 replayB64 = window.__toB64(await p.exportReplay());
                             }
+                            const hash = p.getStateHash();
+                            const logicalHash = p.getLogicalStateHash();
                             p.remove();
                             return { seenUrls, traces, hash, logicalHash, saveB64, replayB64 };
                         };
