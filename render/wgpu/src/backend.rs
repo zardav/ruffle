@@ -423,6 +423,112 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             }) => unreachable!("Buffer must be Borrowed as it was set to be Borrowed earlier"),
         }
     }
+
+    /// Uploads a tightly-packed sub-rectangle of RGBA pixels directly into an
+    /// existing GPU texture at `(x, y)` without requiring a full-image shadow buffer.
+    pub fn update_texture_subrect(
+        &mut self,
+        handle: &BitmapHandle,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        sub_rgba: &[u8],
+    ) -> Result<(), BitmapError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let texture = as_texture(handle);
+        let tex_w = texture.texture.width();
+        let tex_h = texture.texture.height();
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if expected_len != Some(sub_rgba.len()) {
+            return Ok(());
+        }
+        if x.checked_add(width).is_none_or(|end| end > tex_w)
+            || y.checked_add(height).is_none_or(|end| end > tex_h)
+        {
+            return Ok(());
+        }
+
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        self.active_frame.submit_direct(&self.descriptors);
+        self.descriptors.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            sub_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: None,
+            },
+            extent,
+        );
+        Ok(())
+    }
+
+    /// Duplicates an existing GPU texture via a device-side texture copy so
+    /// copy-on-write sub-rectangle updates never mutate snapshotted textures.
+    pub fn clone_texture(&mut self, handle: &BitmapHandle) -> Result<BitmapHandle, BitmapError> {
+        let src_tex = as_texture(handle);
+        let extent = wgpu::Extent3d {
+            width: src_tex.texture.width(),
+            height: src_tex.texture.height(),
+            depth_or_array_layers: 1,
+        };
+        let texture_label = create_debug_label!("Bitmap");
+        let dst_texture = self
+            .descriptors
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: texture_label.as_deref(),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC,
+            });
+        self.active_frame.command_encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src_tex.texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &dst_texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: wgpu::TextureAspect::All,
+            },
+            extent,
+        );
+        self.active_frame.submit_direct(&self.descriptors);
+        Ok(BitmapHandle(Arc::new(Texture {
+            view: dst_texture.create_view(&Default::default()),
+            texture: dst_texture,
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
+            copy_count: Cell::new(0),
+        })))
+    }
 }
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {

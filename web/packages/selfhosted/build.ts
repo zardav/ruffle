@@ -68,8 +68,21 @@ await esbuild.build({
 
 // 5. Copy isolated deterministic VM WASM assets if built
 const detVmSrc = path.join(coreDir, "dist", "det-vm");
+const detVmDist = path.join(distDir, "det-vm");
 if (fs.existsSync(detVmSrc)) {
-    fs.cpSync(detVmSrc, path.join(distDir, "det-vm"), { recursive: true });
+    fs.cpSync(detVmSrc, detVmDist, { recursive: true });
 }
+
+// 6. Bundle off-main-thread deterministic VM Dedicated Web Worker
+fs.mkdirSync(detVmDist, { recursive: true });
+await esbuild.build({
+    entryPoints: [path.join(coreDir, "src/deterministic/worker-entry.ts")],
+    bundle: true,
+    outfile: path.join(detVmDist, "det-vm-worker.js"),
+    format: "esm",
+    minify: isProduction,
+    sourcemap: true,
+    target: "es2021",
+});
 
 console.log("ESBuild complete!");

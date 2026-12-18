@@ -10,6 +10,7 @@ import { currentScriptURL } from "../current-script.js";
 import {
     CanvasAudioBridge,
     type BridgeResourceSnapshot,
+    type CanvasBridgeRemoteObserver,
     type WgpuPresenterLike,
 } from "./canvas-bridge.js";
 import type { MovieMetadata } from "../public/player/movie-metadata.js";
@@ -590,6 +591,107 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
     get metadata(): MovieMetadata | null {
         return this.#movieMetadata;
+    }
+
+    readonly isWorkerMode = false;
+
+    setRemoteBridgeObserver(observer: CanvasBridgeRemoteObserver | null): void {
+        this.#bridge.setRemoteObserver(observer);
+    }
+
+    getInternalWasmHeapBytes(): number {
+        return this.#binding?.memory.buffer.byteLength ?? 0;
+    }
+
+    /**
+     * Executes up to `stepCount` live or replay frames in one deterministic tick
+     * (used by the off-main-thread Worker host so catch-up steps execute in a single
+     * Worker RPC round-trip with identical audio, replay, and lazy-asset pause semantics).
+     */
+    stepLiveTick(
+        liveInputs: ReplayInputEvent[],
+        stepCount: number,
+        playAudio: boolean,
+    ): { stepped: number; replayEnded: boolean; triggeredAssetResolution: boolean } {
+        if (this.#destroyed || !this.#vm) {
+            return {
+                stepped: 0,
+                replayEnded: false,
+                triggeredAssetResolution: false,
+            };
+        }
+        if (
+            this.#inFlightOps > 0 ||
+            this.#resolvingAssetsPromise !== null ||
+            (this.#isLazyAssetsEnabled() &&
+                Boolean(this.#vm.has_pending_asset_requests?.()))
+        ) {
+            return {
+                stepped: 0,
+                replayEnded: false,
+                triggeredAssetResolution: false,
+            };
+        }
+        const total = Math.max(0, Math.min(64, Math.floor(stepCount)));
+        let stepped = 0;
+        let replayEnded = false;
+        let triggeredAssetResolution = false;
+        for (let i = 0; i < total; i++) {
+            const isReplayMode = Boolean(
+                this.#loadedReplay && !this.#replayTakenOver,
+            );
+            if (isReplayMode) {
+                if (!this.#replayPlaying) {
+                    break;
+                }
+                if (this.frameIndex >= this.#loadedReplay!.total_frames) {
+                    this.#replayPlaying = false;
+                    replayEnded = true;
+                    this.#emit("replayEnd", {
+                        totalFrames: this.#loadedReplay!.total_frames,
+                    });
+                    break;
+                }
+            }
+            const isFinalReplayFrame =
+                isReplayMode &&
+                this.frameIndex + 1 >= this.#loadedReplay!.total_frames;
+            const isLastStep = i + 1 === total || isFinalReplayFrame;
+            const vmRender = playAudio ? true : isLastStep;
+            const inputs = isReplayMode
+                ? (this.#replayEventsMap.get(this.frameIndex) ?? [])
+                : i === 0
+                  ? liveInputs
+                  : [];
+            this.#assertNoInFlightOp("stepFrame");
+            this.#stepFrameInternal(
+                inputs,
+                { render: vmRender, playAudio },
+                false,
+                isLastStep,
+            );
+            stepped++;
+            if (
+                isReplayMode &&
+                this.frameIndex >= this.#loadedReplay!.total_frames
+            ) {
+                this.#replayPlaying = false;
+                replayEnded = true;
+                this.#emit("replayEnd", {
+                    totalFrames: this.#loadedReplay!.total_frames,
+                });
+                break;
+            }
+            if (
+                this.#isLazyAssetsEnabled() &&
+                this.#vm?.has_pending_asset_requests?.()
+            ) {
+                triggeredAssetResolution = true;
+                this.#triggerBackgroundAssetResolution();
+                break;
+            }
+        }
+        return { stepped, replayEnded, triggeredAssetResolution };
     }
 
     setTraceObserver(observer: ((message: string) => void) | null): void {

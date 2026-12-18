@@ -74,6 +74,7 @@ fn f32_to_fixed16(v: f32) -> Fixed16 {
 }
 
 const CCH1_MAGIC: [u8; 4] = *b"CCH1";
+const DRT1_MAGIC: [u8; 4] = *b"DRT1";
 const MAX_SNAPSHOTS: usize = 64;
 const MAX_GPU_DIM: u32 = 4096;
 const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
@@ -248,6 +249,15 @@ struct StoredVectorCache {
     filters: Vec<Rfd2Filter>,
 }
 
+struct Rfd2BitmapRect {
+    id: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
 struct DecodedPacket {
     width: u32,
     height: u32,
@@ -258,6 +268,7 @@ struct DecodedPacket {
     dirty_bitmaps: Vec<Rfd2Bitmap>,
     commands: Vec<Rfd2Command>,
     dirty_vector_caches: Vec<StoredVectorCache>,
+    dirty_bitmap_rects: Vec<Rfd2BitmapRect>,
 }
 
 struct Reader<'a> {
@@ -741,7 +752,8 @@ fn decode_rfd2_packet(
     let _ = r.read_bytes(pcm_bytes)?;
 
     let mut dirty_vector_caches = Vec::new();
-    if r.remaining() >= 8 {
+    let mut dirty_bitmap_rects = Vec::new();
+    while r.remaining() >= 8 {
         let magic = r.read_bytes(4)?;
         if magic == CCH1_MAGIC {
             let vc_count = r.read_u32()? as usize;
@@ -779,6 +791,28 @@ fn decode_rfd2_packet(
                     filters: vc_filters,
                 });
             }
+        } else if magic == DRT1_MAGIC {
+            let rect_count = r.read_u32()? as usize;
+            dirty_bitmap_rects.reserve(rect_count.min(256));
+            for _ in 0..rect_count {
+                let id = r.read_u32()?;
+                let rx = r.read_u32()?;
+                let ry = r.read_u32()?;
+                let rw = r.read_u32()?;
+                let rh = r.read_u32()?;
+                let byte_len = r.read_u32()? as usize;
+                let rgba = r.read_bytes(byte_len)?.to_vec();
+                dirty_bitmap_rects.push(Rfd2BitmapRect {
+                    id,
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                    rgba,
+                });
+            }
+        } else {
+            break;
         }
     }
 
@@ -792,6 +826,7 @@ fn decode_rfd2_packet(
         dirty_bitmaps,
         commands,
         dirty_vector_caches,
+        dirty_bitmap_rects,
     })
 }
 
@@ -1624,9 +1659,28 @@ impl Rfd2WgpuPresenter {
             self.hi_dpi_caches.remove(&bmp.id);
             self.dirty_vector_cache_ids.remove(&bmp.id);
 
+            if bmp.rgba.is_empty() {
+                // 0-byte empty transparent texture placeholder emitted by create_empty_texture.
+                if let (Some(nw), Some(nh)) = (
+                    NonZeroU32::new(bmp.width.min(MAX_GPU_DIM)),
+                    NonZeroU32::new(bmp.height.min(MAX_GPU_DIM)),
+                ) && let Ok(handle) = self.backend.create_empty_texture(nw, nh)
+                {
+                    self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                }
+                continue;
+            }
+            let expected_len = (bmp.width as usize)
+                .checked_mul(bmp.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected_len != Some(bmp.rgba.len()) {
+                continue;
+            }
+
             if let Some((existing, ew, eh)) = self.bitmaps.get(&bmp.id)
                 && *ew == bmp.width
                 && *eh == bmp.height
+                && Arc::strong_count(&existing.0) == 1
             {
                 let handle = existing.clone();
                 let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
@@ -1648,6 +1702,45 @@ impl Rfd2WgpuPresenter {
             }
         }
 
+        for rect in &frame.dirty_bitmap_rects {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let expected_len = (rect.width as usize)
+                .checked_mul(rect.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected_len != Some(rect.rgba.len()) {
+                continue;
+            }
+            let (is_shared, existing, ew, eh) = match self.bitmaps.get(&rect.id) {
+                Some((h, ew, eh)) => (Arc::strong_count(&h.0) > 1, h.clone(), *ew, *eh),
+                None => continue,
+            };
+            self.vector_caches.remove(&rect.id);
+            self.hi_dpi_caches.remove(&rect.id);
+            self.dirty_vector_cache_ids.remove(&rect.id);
+
+            let target_handle = if is_shared {
+                match self.backend.clone_texture(&existing) {
+                    Ok(cloned) => {
+                        self.bitmaps.insert(rect.id, (cloned.clone(), ew, eh));
+                        cloned
+                    }
+                    Err(_) => existing,
+                }
+            } else {
+                existing
+            };
+            let _ = self.backend.update_texture_subrect(
+                &target_handle,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                &rect.rgba,
+            );
+        }
+
         for shape in frame.dirty_shapes {
             let id = shape.id;
             self.shape_defs.insert(id, Arc::new(shape));
@@ -1656,6 +1749,7 @@ impl Rfd2WgpuPresenter {
 
         for vc in frame.dirty_vector_caches {
             let id = vc.id;
+            self.bitmaps.remove(&id);
             self.vector_caches.insert(id, vc);
             self.dirty_vector_cache_ids.insert(id);
         }
@@ -1721,7 +1815,11 @@ impl Rfd2WgpuPresenter {
             let reuse = self
                 .hi_dpi_caches
                 .get(&id)
-                .filter(|hc| hc.phys_w == phys_w && hc.phys_h == phys_h)
+                .filter(|hc| {
+                    hc.phys_w == phys_w
+                        && hc.phys_h == phys_h
+                        && Arc::strong_count(&hc.handle.0) == 1
+                })
                 .map(|hc| hc.handle.clone());
             let handle = if let Some(h) = reuse {
                 h

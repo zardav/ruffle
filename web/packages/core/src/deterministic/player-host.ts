@@ -14,6 +14,11 @@ import { createRfd2WgpuPresenter } from "../load-ruffle.js";
 import { swfFileName } from "../swf-utils.js";
 import type { WgpuPresenterLike } from "./canvas-bridge.js";
 import { DeterministicController } from "./controller.js";
+import { DeterministicWorkerClient } from "./worker-client.js";
+
+type DeterministicControllerImpl =
+    | DeterministicController
+    | DeterministicWorkerClient;
 import type {
     DeterminismConfig,
     ExportReplayOptions,
@@ -114,7 +119,7 @@ export type DeterministicHostElement = DeterministicPlayerAPI & {
 
 export class DeterministicPlayerHost implements DeterministicPlayerAPI {
     #hostElement: HTMLElement;
-    #controller: DeterministicController | null = null;
+    #controller: DeterministicControllerImpl | null = null;
     #canvas: HTMLCanvasElement | null = null;
     #gpuPresenter: WgpuPresenterLike | null = null;
     #gpuPresenterPromise: Promise<WgpuPresenterLike | null> | null = null;
@@ -511,7 +516,7 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
         URL.revokeObjectURL(url);
     }
 
-    #requireController(): DeterministicController {
+    #requireController(): DeterministicControllerImpl {
         if (!this.#controller) {
             throw new Error(
                 "Deterministic mode is not configured. Call configureDeterminism({ seed, startEpochMs, fixedFps? }) first.",
@@ -524,8 +529,19 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
         config: DeterminismConfig,
         fallbackVolume: number = 1,
     ): void {
+        const wantWorker =
+            config.worker === true && typeof Worker !== "undefined";
+        if (
+            this.#controller &&
+            this.#controller.isWorkerMode !== wantWorker
+        ) {
+            this.#controller.destroy();
+            this.#controller = null;
+        }
         if (!this.#controller) {
-            this.#controller = new DeterministicController();
+            this.#controller = wantWorker
+                ? new DeterministicWorkerClient()
+                : new DeterministicController();
             this.#controller.volume =
                 this.#pendingVolume !== null
                     ? this.#pendingVolume

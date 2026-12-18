@@ -3546,6 +3546,171 @@ try {
         }
     }
 
+    // =========================================================================
+    // 11. Off-Main-Thread Worker VM Execution Mode Across All Browsers:
+    //     - Verifies `configureDeterminism({ worker: true })` boots `det-vm-worker.js`
+    //       in a real Dedicated Web Worker in Chromium, Firefox, and WebKit
+    //     - Verifies 100% bit-identical `getStateHash()` & `getLogicalStateHash()` vs
+    //       main-thread `worker: false` peer (including async `assetResolver`, `base`,
+    //       `saveStateDelta`/`loadStateDelta`, and `exportReplay`/`seekReplay`)
+    //     - Verifies main-thread rAF responsiveness while Worker steps frames
+    // =========================================================================
+    {
+        console.log(
+            "\n[11/11] Off-main-thread Worker VM execution mode across Chromium/Firefox/WebKit...",
+        );
+        const parentSwfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/loadmovie/test.swf",
+        );
+        const childSwfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/loadmovie/target.swf",
+        );
+        const parentSwfB64 = fs.readFileSync(parentSwfPath).toString("base64");
+        const childSwfB64 = fs.readFileSync(childSwfPath).toString("base64");
+        const workerByBrowser = {};
+
+        for (const engine of BROWSERS) {
+            const res = await runInBrowser(engine, "/", async (page) => {
+                return page.evaluate(
+                    async ({ parentB64, childB64 }) => {
+                        const parentBytes = window.__fromB64(parentB64);
+                        const childBytes = window.__fromB64(childB64);
+                        const swfUrl = "https://sitelock.example.test/games/worker/preloader.swf";
+                        const baseUrl = "https://cdn.example.test/worker/v1";
+                        const expectedTarget = "https://cdn.example.test/worker/v1/target.swf";
+                        const mount = document.getElementById("mount");
+                        mount.innerHTML = "";
+
+                        // Peer A: main-thread worker: false
+                        const pMain = window.RufflePlayer.newest().createPlayer();
+                        mount.appendChild(pMain);
+                        pMain.configureDeterminism({
+                            seed: 0x574F524Bn,
+                            startEpochMs: 1710000000000,
+                            fixedFps: 30,
+                            worker: false,
+                            assetResolver: async (url) => {
+                                await new Promise((r) => setTimeout(r, 5));
+                                return url === expectedTarget ? childBytes : null;
+                            },
+                        });
+                        await pMain.load({ data: parentBytes, url: swfUrl, base: baseUrl });
+                        for (let i = 0; i < 8; i++) {
+                            await pMain.stepFrameAsync([], { render: true, playAudio: false });
+                        }
+                        const mainHash = pMain.getStateHash();
+                        const mainLogical = pMain.getLogicalStateHash();
+
+                        // Peer B: off-main-thread Dedicated Web Worker (worker: true)
+                        const pWorker = window.RufflePlayer.newest().createPlayer();
+                        mount.appendChild(pWorker);
+                        const workerResolvedUrls = [];
+                        pWorker.configureDeterminism({
+                            seed: 0x574F524Bn,
+                            startEpochMs: 1710000000000,
+                            fixedFps: 30,
+                            worker: true,
+                            assetResolver: async (url) => {
+                                workerResolvedUrls.push(url);
+                                await new Promise((r) => setTimeout(r, 15));
+                                return url === expectedTarget ? childBytes : null;
+                            },
+                        });
+
+                        // Count main-thread rAF ticks while Worker loads & steps frames
+                        let rafTicks = 0;
+                        let counting = true;
+                        const countRaf = () => {
+                            if (!counting) return;
+                            rafTicks++;
+                            requestAnimationFrame(countRaf);
+                        };
+                        requestAnimationFrame(countRaf);
+
+                        await pWorker.load({ data: parentBytes, url: swfUrl, base: baseUrl });
+                        pWorker.enableRollbackBuffer(20, 1);
+                        for (let i = 0; i < 8; i++) {
+                            await pWorker.stepFrameAsync([], { render: true, playAudio: false });
+                        }
+                        counting = false;
+
+                        const workerHash = pWorker.getStateHash();
+                        const workerLogical = pWorker.getLogicalStateHash();
+                        const saveBlob = await pWorker.saveStateDelta();
+                        const replayBlob = await pWorker.exportReplay();
+
+                        await pWorker.stepFrameAsync([], { render: true, playAudio: false });
+                        const loadRes = await pWorker.loadStateDelta(saveBlob);
+                        const restoredHash = pWorker.getStateHash();
+                        const restoredLogical = pWorker.getLogicalStateHash();
+
+                        await pWorker.loadReplay(replayBlob);
+                        await pWorker.seekReplay(8);
+                        const replayLogical = pWorker.getLogicalStateHash();
+
+                        pMain.remove();
+                        pWorker.remove();
+                        return {
+                            mainHash,
+                            mainLogical,
+                            workerHash,
+                            workerLogical,
+                            restoredHash,
+                            restoredLogical,
+                            replayLogical,
+                            loadMode: loadRes.mode,
+                            workerResolvedUrls,
+                            rafTicks,
+                        };
+                    },
+                    { parentB64: parentSwfB64, childB64: childSwfB64 },
+                );
+            });
+
+            assert.strictEqual(
+                res.workerHash,
+                res.mainHash,
+                `[${engine}] Worker RAM stateHash must match main-thread peer`,
+            );
+            assert.strictEqual(
+                res.workerLogical,
+                res.mainLogical,
+                `[${engine}] Worker logicalStateHash must match main-thread peer`,
+            );
+            assert.strictEqual(res.loadMode, "fast-delta");
+            assert.strictEqual(res.restoredHash, res.mainHash);
+            assert.strictEqual(res.restoredLogical, res.mainLogical);
+            assert.strictEqual(res.replayLogical, res.mainLogical);
+            assert.deepStrictEqual(res.workerResolvedUrls, [
+                "https://cdn.example.test/worker/v1/target.swf",
+            ]);
+            assert.ok(
+                res.rafTicks >= 1,
+                `[${engine}] Expected main-thread rAF ticks during Worker load/step (got ${res.rafTicks})`,
+            );
+            workerByBrowser[engine] = res;
+            console.log(
+                `  [${engine}] Worker VM parity PASS (hash=${res.workerHash}, logical=${res.workerLogical}, rafTicks=${res.rafTicks})`,
+            );
+        }
+
+        const refEngine = BROWSERS[0];
+        for (const engine of BROWSERS.slice(1)) {
+            assert.strictEqual(
+                workerByBrowser[engine].workerLogical,
+                workerByBrowser[refEngine].workerLogical,
+                `Cross-browser Worker logical hash mismatch: ${refEngine} vs ${engine}`,
+            );
+            assert.strictEqual(
+                workerByBrowser[engine].workerHash,
+                workerByBrowser[refEngine].workerHash,
+                `Cross-browser Worker RAM hash mismatch: ${refEngine} vs ${engine}`,
+            );
+        }
+    }
+
     console.log(
         `\nALL MULTI-BROWSER & CROSS-SESSION PLAYWRIGHT E2E TESTS PASSED (${BROWSERS.join(", ")})!`,
     );

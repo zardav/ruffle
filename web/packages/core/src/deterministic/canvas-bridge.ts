@@ -148,6 +148,14 @@ export interface DecodedFramePacket {
         height: number;
         rgba: Uint8Array;
     }>;
+    dirtyBitmapRects: Array<{
+        id: number;
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        rgba: Uint8Array;
+    }>;
     commands: ProxyCommand[];
     pcmInterleaved: Float32Array;
     dirtyVectorCaches: StoredVectorCache[];
@@ -722,42 +730,73 @@ export function decodeFramePacket(
     };
 
     const dirtyVectorCaches: StoredVectorCache[] = [];
-    if (
-        !options?.skipCch1 &&
-        pos + 8 <= len &&
-        packet[pos] === 0x43 && // 'C'
-        packet[pos + 1] === 0x43 && // 'C'
-        packet[pos + 2] === 0x48 && // 'H'
-        packet[pos + 3] === 0x31 // '1'
-    ) {
-        pos += 4;
-        const vcCount = readU32();
-        if (vcCount * 24 > len - pos) {
-            throw new Error(`RFD2 CCH1 count ${vcCount} out of bounds`);
-        }
-        for (let i = 0; i < vcCount; i++) {
-            const id = readU32();
-            const vw = readU32();
-            const vh = readU32();
-            const vcClear = readColor();
-            const vcCmdLen = readU32();
-            ensure(vcCmdLen);
-            const vcCmdEnd = pos + vcCmdLen;
-            const vcCommands = vcCmdLen >= 4 ? readCommands(0) : [];
-            pos = vcCmdEnd;
-            const vcFilterLen = readU32();
-            ensure(vcFilterLen);
-            const vcFilterEnd = pos + vcFilterLen;
-            const vcFilters = vcFilterLen >= 4 ? readFilters() : [];
-            pos = vcFilterEnd;
-            dirtyVectorCaches.push({
-                id,
-                width: vw,
-                height: vh,
-                clear: vcClear,
-                commands: vcCommands,
-                filters: vcFilters,
-            });
+    const dirtyBitmapRects: DecodedFramePacket["dirtyBitmapRects"] = [];
+    if (!options?.skipCch1) {
+        while (pos + 8 <= len) {
+            const b0 = packet[pos];
+            const b1 = packet[pos + 1];
+            const b2 = packet[pos + 2];
+            const b3 = packet[pos + 3];
+            if (b0 === 0x43 && b1 === 0x43 && b2 === 0x48 && b3 === 0x31) {
+                // 'CCH1' vector cache chunk
+                pos += 4;
+                const vcCount = readU32();
+                if (vcCount * 24 > len - pos) {
+                    throw new Error(`RFD2 CCH1 count ${vcCount} out of bounds`);
+                }
+                for (let i = 0; i < vcCount; i++) {
+                    const id = readU32();
+                    const vw = readU32();
+                    const vh = readU32();
+                    const vcClear = readColor();
+                    const vcCmdLen = readU32();
+                    ensure(vcCmdLen);
+                    const vcCmdEnd = pos + vcCmdLen;
+                    const vcCommands = vcCmdLen >= 4 ? readCommands(0) : [];
+                    pos = vcCmdEnd;
+                    const vcFilterLen = readU32();
+                    ensure(vcFilterLen);
+                    const vcFilterEnd = pos + vcFilterLen;
+                    const vcFilters = vcFilterLen >= 4 ? readFilters() : [];
+                    pos = vcFilterEnd;
+                    dirtyVectorCaches.push({
+                        id,
+                        width: vw,
+                        height: vh,
+                        clear: vcClear,
+                        commands: vcCommands,
+                        filters: vcFilters,
+                    });
+                }
+            } else if (b0 === 0x44 && b1 === 0x52 && b2 === 0x54 && b3 === 0x31) {
+                // 'DRT1' dirty bitmap sub-rectangle chunk
+                pos += 4;
+                const rectCount = readU32();
+                if (rectCount * 24 > len - pos) {
+                    throw new Error(`RFD2 DRT1 count ${rectCount} out of bounds`);
+                }
+                for (let i = 0; i < rectCount; i++) {
+                    const id = readU32();
+                    const rx = readU32();
+                    const ry = readU32();
+                    const rw = readU32();
+                    const rh = readU32();
+                    const byteLen = readU32();
+                    ensure(byteLen);
+                    const rgba = packet.subarray(pos, pos + byteLen);
+                    pos += byteLen;
+                    dirtyBitmapRects.push({
+                        id,
+                        x: rx,
+                        y: ry,
+                        width: rw,
+                        height: rh,
+                        rgba,
+                    });
+                }
+            } else {
+                break;
+            }
         }
     }
 
@@ -772,6 +811,7 @@ export function decodeFramePacket(
         freedBitmapIds,
         dirtyShapes,
         dirtyBitmaps,
+        dirtyBitmapRects,
         commands,
         pcmInterleaved,
         dirtyVectorCaches,
@@ -1529,11 +1569,27 @@ function mapSwfBlendModeToCanvas(mode: number): GlobalCompositeOperation {
     }
 }
 
+export type BridgeRemoteOp =
+    | { op: "clear" }
+    | { op: "snapshot"; id: number }
+    | { op: "restore"; id: number }
+    | {
+          op: "present";
+          packet: Uint8Array;
+          drawCanvas: boolean;
+          playAudio: boolean;
+      }
+    | { op: "rePresentLast" }
+    | { op: "syncVirtualKeyboard"; open: boolean; seq: number };
+
+export type CanvasBridgeRemoteObserver = (op: BridgeRemoteOp) => void;
+
 export interface BridgeResourceSnapshot {
     shapes: Map<number, StoredShape>;
     bitmaps: Map<number, HTMLCanvasElement>;
     vectorCaches?: Map<number, StoredVectorCache>;
     gpuSnapshotId?: number | undefined;
+    remoteSnapshotId?: number | undefined;
     lastPacket: Uint8Array | null;
     lastFrameDigests: FrameDigests | null;
 }
@@ -1568,6 +1624,9 @@ export class CanvasAudioBridge {
     #shapesSnapshotCache: Map<number, StoredShape> | null = null;
     #bitmapsSnapshotCache: Map<number, HTMLCanvasElement> | null = null;
     #vectorCachesSnapshotCache: Map<number, StoredVectorCache> | null = null;
+    #snapshottedBitmaps: WeakSet<HTMLCanvasElement> = new WeakSet();
+    #remoteObserver: CanvasBridgeRemoteObserver | null = null;
+    #nextRemoteSnapshotId = 1;
     #tintCache: Map<string, HTMLCanvasElement> = new Map();
     #tintCacheIds: Map<string, number> = new Map();
     #lastPacket: Uint8Array | null = null;
@@ -1634,7 +1693,19 @@ export class CanvasAudioBridge {
         return typeof document !== "undefined" && document.activeElement === vk;
     }
 
+    setRemoteObserver(observer: CanvasBridgeRemoteObserver | null): void {
+        this.#remoteObserver = observer;
+    }
+
     syncVirtualKeyboard(open: boolean, openSeq: number): void {
+        if (this.#remoteObserver) {
+            this.#remoteObserver({
+                op: "syncVirtualKeyboard",
+                open,
+                seq: openSeq,
+            });
+            return;
+        }
         const wasOpen = this.#virtualKeyboardOpen;
         const seqChanged = openSeq !== this.#lastVirtualKeyboardSeq;
         this.#virtualKeyboardOpen = open;
@@ -2302,6 +2373,9 @@ export class CanvasAudioBridge {
     }
 
     clearResources(): void {
+        if (this.#remoteObserver) {
+            this.#remoteObserver({ op: "clear" });
+        }
         this.#gpuPresenter?.clear_resources();
         this.#shapes.clear();
         this.#bitmaps.clear();
@@ -2323,11 +2397,26 @@ export class CanvasAudioBridge {
     }
 
     snapshotResources(): BridgeResourceSnapshot {
+        if (this.#remoteObserver) {
+            const remoteSnapshotId = this.#nextRemoteSnapshotId++;
+            this.#remoteObserver({ op: "snapshot", id: remoteSnapshotId });
+            return {
+                shapes: new Map(),
+                bitmaps: new Map(),
+                vectorCaches: new Map(),
+                remoteSnapshotId,
+                lastPacket: null,
+                lastFrameDigests: null,
+            };
+        }
         if (!this.#shapesSnapshotCache) {
             this.#shapesSnapshotCache = new Map(this.#shapes);
         }
         if (!this.#bitmapsSnapshotCache) {
             this.#bitmapsSnapshotCache = new Map(this.#bitmaps);
+            for (const canvas of this.#bitmaps.values()) {
+                this.#snapshottedBitmaps.add(canvas);
+            }
         }
         if (!this.#vectorCachesSnapshotCache) {
             this.#vectorCachesSnapshotCache = new Map(this.#vectorCaches);
@@ -2348,6 +2437,13 @@ export class CanvasAudioBridge {
     }
 
     restoreResources(snapshot: BridgeResourceSnapshot): void {
+        if (this.#remoteObserver && snapshot.remoteSnapshotId !== undefined) {
+            this.#remoteObserver({
+                op: "restore",
+                id: snapshot.remoteSnapshotId,
+            });
+            return;
+        }
         if (this.#gpuPresenter && snapshot.gpuSnapshotId !== undefined) {
             this.#gpuPresenter.restore_resources(snapshot.gpuSnapshotId);
         }
@@ -2374,6 +2470,10 @@ export class CanvasAudioBridge {
     }
 
     rePresentLastPacket(): void {
+        if (this.#remoteObserver) {
+            this.#remoteObserver({ op: "rePresentLast" });
+            return;
+        }
         if (this.#lastPacket && this.#lastPacket.byteLength > 0) {
             this.presentPacket(this.#lastPacket, { playAudio: false });
         }
@@ -2507,6 +2607,30 @@ export class CanvasAudioBridge {
     ): DecodedFramePacket {
         const drawCanvas = options?.drawCanvas ?? true;
         const playAudio = options?.playAudio ?? true;
+        if (this.#remoteObserver) {
+            this.#remoteObserver({
+                op: "present",
+                packet: packetBytes,
+                drawCanvas,
+                playAudio,
+            });
+            return {
+                width: this.#stageWidth,
+                height: this.#stageHeight,
+                clear: { r: 0, g: 0, b: 0, a: 0 },
+                frameIndex: 0,
+                renderDigest: 0n,
+                audioDigest: 0n,
+                freedShapeIds: [],
+                freedBitmapIds: [],
+                dirtyShapes: [],
+                dirtyBitmaps: [],
+                dirtyBitmapRects: [],
+                commands: [],
+                pcmInterleaved: new Float32Array(0),
+                dirtyVectorCaches: [],
+            };
+        }
         if (drawCanvas) {
             this.#lastPacket = packetBytes;
         }
@@ -2561,19 +2685,23 @@ export class CanvasAudioBridge {
             if (
                 packet.freedBitmapIds.length > 0 ||
                 packet.dirtyBitmaps.length > 0 ||
+                packet.dirtyBitmapRects.length > 0 ||
                 packet.dirtyVectorCaches.length > 0
             ) {
                 this.#bitmapsSnapshotCache = null;
                 this.#vectorCachesSnapshotCache = null;
+                const uploadedRasterBitmapIds = new Set<number>();
                 for (const id of packet.freedBitmapIds) {
                     this.#bitmaps.delete(id);
                     this.#vectorCaches.delete(id);
                     this.#hiDpiCacheBitmaps.delete(id);
+                    this.#clampedBitmaps.delete(id);
                     this.#invalidateTintCacheForBitmap(id);
                 }
                 for (const bmp of packet.dirtyBitmaps) {
                     this.#vectorCaches.delete(bmp.id);
                     this.#hiDpiCacheBitmaps.delete(bmp.id);
+                    this.#clampedBitmaps.delete(bmp.id);
                     this.#invalidateTintCacheForBitmap(bmp.id);
                     if (
                         typeof document !== "undefined" &&
@@ -2583,21 +2711,71 @@ export class CanvasAudioBridge {
                         const off = document.createElement("canvas");
                         off.width = bmp.width;
                         off.height = bmp.height;
-                        const octx = off.getContext("2d");
-                        if (octx && typeof ImageData !== "undefined") {
-                            const straight = unpremultiplyRgba(bmp.rgba);
-                            octx.putImageData(
-                                new ImageData(straight, bmp.width, bmp.height),
-                                0,
-                                0,
-                            );
+                        const expectedBytes = bmp.width * bmp.height * 4;
+                        if (bmp.rgba.byteLength === expectedBytes) {
+                            const octx = off.getContext("2d");
+                            if (octx && typeof ImageData !== "undefined") {
+                                const straight = unpremultiplyRgba(bmp.rgba);
+                                octx.putImageData(
+                                    new ImageData(straight, bmp.width, bmp.height),
+                                    0,
+                                    0,
+                                );
+                            }
+                            uploadedRasterBitmapIds.add(bmp.id);
                         }
                         this.#bitmaps.set(bmp.id, off);
                     }
                 }
+                for (const rect of packet.dirtyBitmapRects) {
+                    const expectedBytes = rect.width * rect.height * 4;
+                    if (
+                        rect.width <= 0 ||
+                        rect.height <= 0 ||
+                        rect.rgba.byteLength !== expectedBytes ||
+                        typeof document === "undefined"
+                    ) {
+                        continue;
+                    }
+                    let off = this.#bitmaps.get(rect.id);
+                    if (!off) {
+                        continue;
+                    }
+                    this.#vectorCaches.delete(rect.id);
+                    this.#hiDpiCacheBitmaps.delete(rect.id);
+                    this.#clampedBitmaps.delete(rect.id);
+                    this.#invalidateTintCacheForBitmap(rect.id);
+                    if (this.#snapshottedBitmaps.has(off)) {
+                        const copy = document.createElement("canvas");
+                        copy.width = off.width;
+                        copy.height = off.height;
+                        const cctx = copy.getContext("2d");
+                        if (cctx) {
+                            cctx.drawImage(off, 0, 0);
+                        }
+                        this.#bitmaps.set(rect.id, copy);
+                        off = copy;
+                    }
+                    const octx = off.getContext("2d");
+                    if (octx && typeof ImageData !== "undefined") {
+                        const straight = unpremultiplyRgba(rect.rgba);
+                        octx.putImageData(
+                            new ImageData(straight, rect.width, rect.height),
+                            rect.x,
+                            rect.y,
+                        );
+                    }
+                }
                 for (const vc of packet.dirtyVectorCaches) {
+                    // When CCH1 arrives without a pre-rasterized 1x SoftCanvas bitmap in the
+                    // same packet, drop any stale raster entry so Canvas2D renders CCH1 cleanly
+                    // at both 1x and HiDPI scales.
+                    if (!uploadedRasterBitmapIds.has(vc.id)) {
+                        this.#bitmaps.delete(vc.id);
+                    }
                     this.#vectorCaches.set(vc.id, vc);
                     this.#hiDpiCacheBitmaps.delete(vc.id);
+                    this.#clampedBitmaps.delete(vc.id);
                     this.#invalidateTintCacheForBitmap(vc.id);
                 }
             }

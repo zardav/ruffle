@@ -98,8 +98,11 @@ impl Drop for ProxyBitmapHandle {
         {
             st.bitmaps.remove(&self.id);
             st.dirty_bitmaps.remove(&self.id);
+            st.dirty_bitmap_rects.remove(&self.id);
+            st.uploaded_bitmaps.remove(&self.id);
             st.vector_caches.remove(&self.id);
             st.dirty_vector_caches.remove(&self.id);
+            st.deferred_cache_sources.remove(&self.id);
             st.freed_bitmaps.insert(self.id);
         }
     }
@@ -230,7 +233,7 @@ impl ProxyMatrix {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProxyColor {
     pub r: u8,
     pub g: u8,
@@ -767,6 +770,11 @@ fn encode_command_list_binary(list: &CommandList, out: &mut Vec<u8>) {
 /// remaining 100% backwards-compatible with decoders that stop after PCM.
 pub const VECTOR_CACHE_CHUNK_MAGIC: [u8; 4] = *b"CCH1";
 
+/// Optional trailing extension chunk magic (`DRT1`) appended after `CCH1` (or PCM) in `RFD2`
+/// packets carrying partial dirty-rectangle RGBA sub-updates for already-uploaded `BitmapData`
+/// textures (`[count: u32][id, x, y, w, h, rgba_len: u32, rgba_bytes]...`).
+pub const DIRTY_RECT_CHUNK_MAGIC: [u8; 4] = *b"DRT1";
+
 struct StoredVectorCache {
     id: u32,
     seq: u64,
@@ -775,6 +783,150 @@ struct StoredVectorCache {
     clear: ProxyColor,
     commands_bin: Vec<u8>,
     filters_bin: Vec<u8>,
+}
+
+/// Lightweight handle-free cache recipe retained for lazy on-demand CPU rasterization
+/// (only materialized when `render_offscreen`, `apply_filter`, `run_pixelbender_shader`,
+/// or `render_frame_rgba` actually reads CPU RGBA pixels).
+struct DeferredCacheSource {
+    clear: ProxyColor,
+    commands: Vec<ProxyCommand>,
+    filters: Vec<Filter>,
+}
+
+fn clone_filters_without_handles(filters: &[Filter]) -> Vec<Filter> {
+    filters
+        .iter()
+        .map(|f| match f {
+            Filter::DisplacementMapFilter(dm) => {
+                let mut copy = dm.clone();
+                copy.map_bitmap = None;
+                Filter::DisplacementMapFilter(copy)
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+fn collect_command_bitmap_ids(
+    commands: &[ProxyCommand],
+    shapes: &BTreeMap<u32, StoredShape>,
+    out: &mut BTreeSet<u32>,
+) {
+    for cmd in commands {
+        match cmd {
+            ProxyCommand::RenderBitmap { bitmap_id, .. } => {
+                out.insert(*bitmap_id);
+            }
+            ProxyCommand::RenderShape { shape_id, .. } => {
+                if let Some(shape) = shapes.get(shape_id) {
+                    for path in &shape.paths {
+                        let style = match path {
+                            ProxyDrawPath::Fill { style, .. } => style,
+                            ProxyDrawPath::Stroke { style, .. } => style,
+                        };
+                        if let ProxyFillStyle::Bitmap { bitmap_id, .. } = style {
+                            out.insert(*bitmap_id);
+                        }
+                    }
+                }
+            }
+            ProxyCommand::Blend { commands: sub, .. } => {
+                collect_command_bitmap_ids(sub, shapes, out);
+            }
+            ProxyCommand::RenderAlphaMask { maskee, mask } => {
+                collect_command_bitmap_ids(maskee, shapes, out);
+                collect_command_bitmap_ids(mask, shapes, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn union_pixel_region(a: PixelRegion, b: PixelRegion) -> PixelRegion {
+    PixelRegion {
+        x_min: a.x_min.min(b.x_min),
+        y_min: a.y_min.min(b.y_min),
+        x_max: a.x_max.max(b.x_max),
+        y_max: a.y_max.max(b.y_max),
+    }
+}
+
+fn mark_bitmap_dirty_rect(st: &mut ProxyRenderState, id: u32, rect: PixelRegion) {
+    if rect.x_max <= rect.x_min || rect.y_max <= rect.y_min {
+        return;
+    }
+    if !st.uploaded_bitmaps.contains(&id) || st.dirty_bitmaps.contains(&id) {
+        st.dirty_bitmap_rects.remove(&id);
+        st.dirty_bitmaps.insert(id);
+        return;
+    }
+    st.dirty_bitmap_rects
+        .entry(id)
+        .and_modify(|existing| *existing = union_pixel_region(*existing, rect))
+        .or_insert(rect);
+}
+
+/// Lazily materializes a bitmap's CPU RGBA buffer (either from a deferred `CCH1`
+/// vector cache or an unallocated transparent `create_empty_texture` placeholder).
+fn materialize_bitmap_rgba_locked(st: &mut ProxyRenderState, id: u32, depth: u8) {
+    if depth >= 8 {
+        return;
+    }
+    if let Some(src) = st.deferred_cache_sources.remove(&id) {
+        let mut deps = BTreeSet::new();
+        collect_command_bitmap_ids(&src.commands, &st.shapes, &mut deps);
+        for dep_id in deps {
+            if dep_id != id {
+                materialize_bitmap_rgba_locked(st, dep_id, depth + 1);
+            }
+        }
+        let (width, height) = match st.bitmaps.get(&id) {
+            Some(bmp) if bmp.width > 0 && bmp.height > 0 => (bmp.width, bmp.height),
+            _ => return,
+        };
+        let pixel_count = (width as usize).saturating_mul(height as usize);
+        let mut dst_rgba = vec![0u8; pixel_count.saturating_mul(4)];
+        if src.clear.a > 0 {
+            let a = u16::from(src.clear.a);
+            let pr = ((u16::from(src.clear.r) * a + 127) / 255) as u8;
+            let pg = ((u16::from(src.clear.g) * a + 127) / 255) as u8;
+            let pb = ((u16::from(src.clear.b) * a + 127) / 255) as u8;
+            let px = [pr, pg, pb, src.clear.a];
+            for chunk in dst_rgba.as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&px);
+            }
+        }
+        let bounds = PixelRegion::for_whole_size(width, height);
+        {
+            let mut canvas = SoftCanvas::new(width, height, bounds, &mut dst_rgba);
+            rasterize_commands(
+                &mut canvas,
+                &src.commands,
+                &st.shapes,
+                &st.bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+            );
+        }
+        if !src.filters.is_empty() {
+            apply_filters_to_premul_rgba(width, height, &mut dst_rgba, &src.filters);
+        }
+        if let Some(bmp) = st.bitmaps.get_mut(&id) {
+            bmp.rgba = dst_rgba;
+        }
+        return;
+    }
+    if let Some(bmp) = st.bitmaps.get_mut(&id)
+        && bmp.rgba.is_empty()
+        && bmp.width > 0
+        && bmp.height > 0
+    {
+        let byte_len = (bmp.width as usize)
+            .saturating_mul(bmp.height as usize)
+            .saturating_mul(4);
+        bmp.rgba = vec![0u8; byte_len];
+    }
 }
 
 fn encode_filters_binary(filters: &[Filter], out: &mut Vec<u8>) {
@@ -898,8 +1050,11 @@ pub struct ProxyRenderState {
     shapes: BTreeMap<u32, StoredShape>,
     bitmaps: BTreeMap<u32, StoredBitmap>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
+    deferred_cache_sources: BTreeMap<u32, DeferredCacheSource>,
+    uploaded_bitmaps: BTreeSet<u32>,
     dirty_shapes: BTreeSet<u32>,
     dirty_bitmaps: BTreeSet<u32>,
+    dirty_bitmap_rects: BTreeMap<u32, PixelRegion>,
     dirty_vector_caches: BTreeSet<u32>,
     freed_shapes: BTreeSet<u32>,
     freed_bitmaps: BTreeSet<u32>,
@@ -922,8 +1077,11 @@ impl ProxyRenderState {
             shapes: BTreeMap::new(),
             bitmaps: BTreeMap::new(),
             vector_caches: BTreeMap::new(),
+            deferred_cache_sources: BTreeMap::new(),
+            uploaded_bitmaps: BTreeSet::new(),
             dirty_shapes: BTreeSet::new(),
             dirty_bitmaps: BTreeSet::new(),
+            dirty_bitmap_rects: BTreeMap::new(),
             dirty_vector_caches: BTreeSet::new(),
             freed_shapes: BTreeSet::new(),
             freed_bitmaps: BTreeSet::new(),
@@ -953,6 +1111,8 @@ pub struct ProxyRenderHandle {
 impl ProxyRenderHandle {
     pub fn mark_all_resources_dirty(&self) {
         let mut st = self.state.lock().unwrap();
+        st.uploaded_bitmaps.clear();
+        st.dirty_bitmap_rects.clear();
         let shape_ids: Vec<u32> = st.shapes.keys().copied().collect();
         let bitmap_ids: Vec<u32> = st.bitmaps.keys().copied().collect();
         let vc_ids: Vec<u32> = st.vector_caches.keys().copied().collect();
@@ -960,7 +1120,9 @@ impl ProxyRenderHandle {
             st.dirty_shapes.insert(id);
         }
         for id in bitmap_ids {
-            st.dirty_bitmaps.insert(id);
+            if !st.vector_caches.contains_key(&id) {
+                st.dirty_bitmaps.insert(id);
+            }
         }
         for id in vc_ids {
             st.dirty_vector_caches.insert(id);
@@ -1014,6 +1176,11 @@ impl ProxyRenderHandle {
             for chunk in rgba.as_chunks_mut::<4>().0 {
                 chunk.copy_from_slice(&px);
             }
+        }
+        let mut deps = BTreeSet::new();
+        collect_command_bitmap_ids(&commands, &st.shapes, &mut deps);
+        for dep_id in deps {
+            materialize_bitmap_rgba_locked(&mut st, dep_id, 0);
         }
         let bounds = PixelRegion::for_whole_size(width, height);
         {
@@ -1070,8 +1237,46 @@ impl ProxyRenderHandle {
 
         let dirty_shape_ids: Vec<u32> = st.dirty_shapes.iter().copied().collect();
         st.dirty_shapes.clear();
-        let dirty_bitmap_ids: Vec<u32> = st.dirty_bitmaps.iter().copied().collect();
-        st.dirty_bitmaps.clear();
+        let mut dirty_bitmap_ids: BTreeSet<u32> = std::mem::take(&mut st.dirty_bitmaps);
+        let raw_dirty_rects = std::mem::take(&mut st.dirty_bitmap_rects);
+        let mut dirty_rects: Vec<(u32, PixelRegion)> = Vec::new();
+        for (id, rect) in raw_dirty_rects {
+            if st.vector_caches.contains_key(&id) || dirty_bitmap_ids.contains(&id) {
+                continue;
+            }
+            if let Some(bmp) = st.bitmaps.get(&id) {
+                let x0 = rect.x_min.min(bmp.width);
+                let y0 = rect.y_min.min(bmp.height);
+                let x1 = rect.x_max.clamp(x0, bmp.width);
+                let y1 = rect.y_max.clamp(y0, bmp.height);
+                let rw = x1 - x0;
+                let rh = y1 - y0;
+                if rw == 0 || rh == 0 {
+                    continue;
+                }
+                let full_area = (bmp.width as u64).saturating_mul(bmp.height as u64);
+                let sub_area = (rw as u64).saturating_mul(rh as u64);
+                if !st.uploaded_bitmaps.contains(&id)
+                    || bmp.rgba.is_empty()
+                    || sub_area.saturating_mul(2) >= full_area
+                {
+                    dirty_bitmap_ids.insert(id);
+                } else {
+                    dirty_rects.push((
+                        id,
+                        PixelRegion {
+                            x_min: x0,
+                            y_min: y0,
+                            x_max: x1,
+                            y_max: y1,
+                        },
+                    ));
+                }
+            }
+        }
+        // Never upload raw RGBA for bitmaps currently backed by CCH1 vector caches.
+        dirty_bitmap_ids.retain(|id| !st.vector_caches.contains_key(id));
+        let dirty_bitmap_ids: Vec<u32> = dirty_bitmap_ids.into_iter().collect();
         let dirty_vc_ids: Vec<u32> = st.dirty_vector_caches.iter().copied().collect();
         st.dirty_vector_caches.clear();
 
@@ -1107,13 +1312,15 @@ impl ProxyRenderHandle {
             shape.write_binary(&mut out);
         }
 
-        // Dirty bitmaps (raw RGBA)
+        // Dirty bitmaps (raw RGBA; 0 bytes for untouched transparent placeholders)
+        let mut uploaded_now: Vec<u32> = Vec::with_capacity(dirty_bitmap_ids.len());
         let dirty_bitmaps: Vec<&StoredBitmap> = dirty_bitmap_ids
             .iter()
             .filter_map(|id| st.bitmaps.get(id))
             .collect();
         out.extend_from_slice(&(dirty_bitmaps.len() as u32).to_le_bytes());
         for bmp in dirty_bitmaps {
+            uploaded_now.push(bmp.id);
             out.extend_from_slice(&bmp.id.to_le_bytes());
             out.extend_from_slice(&bmp.width.to_le_bytes());
             out.extend_from_slice(&bmp.height.to_le_bytes());
@@ -1154,6 +1361,38 @@ impl ProxyRenderHandle {
                 out.extend_from_slice(&(vc.filters_bin.len() as u32).to_le_bytes());
                 out.extend_from_slice(&vc.filters_bin);
             }
+        }
+
+        if !dirty_rects.is_empty() {
+            out.extend_from_slice(&DIRTY_RECT_CHUNK_MAGIC);
+            out.extend_from_slice(&(dirty_rects.len() as u32).to_le_bytes());
+            for (id, rect) in dirty_rects {
+                if let Some(bmp) = st.bitmaps.get(&id) {
+                    let rw = rect.x_max - rect.x_min;
+                    let rh = rect.y_max - rect.y_min;
+                    let row_bytes = (rw as usize) * 4;
+                    let total_bytes = row_bytes * (rh as usize);
+                    out.extend_from_slice(&id.to_le_bytes());
+                    out.extend_from_slice(&rect.x_min.to_le_bytes());
+                    out.extend_from_slice(&rect.y_min.to_le_bytes());
+                    out.extend_from_slice(&rw.to_le_bytes());
+                    out.extend_from_slice(&rh.to_le_bytes());
+                    out.extend_from_slice(&(total_bytes as u32).to_le_bytes());
+                    let stride = (bmp.width as usize) * 4;
+                    let x_off = (rect.x_min as usize) * 4;
+                    for y in rect.y_min..rect.y_max {
+                        let start = (y as usize) * stride + x_off;
+                        let end = start + row_bytes;
+                        if end <= bmp.rgba.len() {
+                            out.extend_from_slice(&bmp.rgba[start..end]);
+                        }
+                    }
+                }
+            }
+        }
+
+        for id in uploaded_now {
+            st.uploaded_bitmaps.insert(id);
         }
 
         out
@@ -1236,6 +1475,11 @@ impl ProxyRenderBackend {
         )
     }
 
+    /// Records `cacheAsBitmap` / filtered textures as compact `CCH1` vector caches
+    /// without eagerly CPU-rasterizing multi-megabyte RGBA buffers on every frame.
+    /// CPU RGBA pixels are materialized lazily on demand only when a CPU pixel consumer
+    /// (`render_offscreen`, `apply_filter`, `run_pixelbender_shader`, or `render_frame_rgba`)
+    /// actually reads this texture.
     fn rasterize_cache_entries_locked(
         st: &mut ProxyRenderState,
         entries: &[BitmapCacheEntry],
@@ -1252,43 +1496,45 @@ impl ProxyRenderBackend {
                 Some(bmp) if bmp.width > 0 && bmp.height > 0 => (bmp.width, bmp.height),
                 _ => continue,
             };
-            let converted_cache = convert_command_list(&entry.commands);
-            let pixel_count = (width as usize) * (height as usize);
-            let mut dst_rgba = vec![0u8; pixel_count * 4];
-            if entry.clear.a > 0 {
-                let a = u16::from(entry.clear.a);
-                let pr = ((u16::from(entry.clear.r) * a + 127) / 255) as u8;
-                let pg = ((u16::from(entry.clear.g) * a + 127) / 255) as u8;
-                let pb = ((u16::from(entry.clear.b) * a + 127) / 255) as u8;
-                let px = [pr, pg, pb, entry.clear.a];
-                for chunk in dst_rgba.as_chunks_mut::<4>().0 {
-                    chunk.copy_from_slice(&px);
-                }
-            }
-            let bounds = PixelRegion::for_whole_size(width, height);
-            {
-                let mut canvas = SoftCanvas::new(width, height, bounds, &mut dst_rgba);
-                rasterize_commands(
-                    &mut canvas,
-                    &converted_cache,
-                    &st.shapes,
-                    &st.bitmaps,
-                    ProxyMatrix::identity(),
-                    BlendMode::Normal as u8,
-                );
-            }
-            if !entry.filters.is_empty() {
-                apply_filters_to_premul_rgba(width, height, &mut dst_rgba, &entry.filters);
-            }
+            let clear_proxy: ProxyColor = entry.clear.into();
             let mut commands_bin = Vec::new();
             encode_command_list_binary(&entry.commands, &mut commands_bin);
             let mut filters_bin = Vec::new();
             encode_filters_binary(&entry.filters, &mut filters_bin);
+
+            // Unchanged-cache skip: if the exact vector commands, clear color, and filters
+            // match the previously recorded cache entry, skip re-dirtying CCH1 and host GPU work.
+            if let Some(prev) = st.vector_caches.get(&id)
+                && prev.width == width
+                && prev.height == height
+                && prev.clear == clear_proxy
+                && prev.commands_bin == commands_bin
+                && prev.filters_bin == filters_bin
+            {
+                st.dirty_bitmaps.remove(&id);
+                st.dirty_bitmap_rects.remove(&id);
+                continue;
+            }
+
+            let converted_cache = convert_command_list(&entry.commands);
+            let cloned_filters = clone_filters_without_handles(&entry.filters);
             if let Some(bmp) = st.bitmaps.get_mut(&id) {
-                bmp.rgba = dst_rgba;
+                // Release any stale CPU RGBA buffer so multi-MB cacheAsBitmap targets don't bloat
+                // WASM linear memory or get serialized into RFD2 `dirtyBitmaps`.
+                bmp.rgba = Vec::new();
                 let seq = st.next_vector_cache_seq;
                 st.next_vector_cache_seq = st.next_vector_cache_seq.wrapping_add(1);
-                st.dirty_bitmaps.insert(id);
+                st.dirty_bitmaps.remove(&id);
+                st.dirty_bitmap_rects.remove(&id);
+                st.uploaded_bitmaps.remove(&id);
+                st.deferred_cache_sources.insert(
+                    id,
+                    DeferredCacheSource {
+                        clear: clear_proxy,
+                        commands: converted_cache,
+                        filters: cloned_filters,
+                    },
+                );
                 st.vector_caches.insert(
                     id,
                     StoredVectorCache {
@@ -1296,7 +1542,7 @@ impl ProxyRenderBackend {
                         seq,
                         width,
                         height,
-                        clear: entry.clear.into(),
+                        clear: clear_proxy,
                         commands_bin,
                         filters_bin,
                     },
@@ -3331,6 +3577,8 @@ impl RenderBackend for ProxyRenderBackend {
         }
 
         let mut st = self.state.lock().unwrap();
+        materialize_bitmap_rgba_locked(&mut st, src_id, 0);
+        materialize_bitmap_rgba_locked(&mut st, dst_id, 0);
         let mut filtered = vec![0u8; (sw as usize).saturating_mul(sh as usize).saturating_mul(4)];
         {
             let src_bmp = st.bitmaps.get(&src_id)?;
@@ -3377,7 +3625,17 @@ impl RenderBackend for ProxyRenderBackend {
         };
         st.vector_caches.remove(&dst_id);
         st.dirty_vector_caches.remove(&dst_id);
-        st.dirty_bitmaps.insert(dst_id);
+        st.deferred_cache_sources.remove(&dst_id);
+        mark_bitmap_dirty_rect(
+            &mut st,
+            dst_id,
+            PixelRegion {
+                x_min: final_dest_x,
+                y_min: final_dest_y,
+                x_max: final_dest_x.saturating_add(copy_w),
+                y_max: final_dest_y.saturating_add(copy_h),
+            },
+        );
         Some(Box::new(sync))
     }
 
@@ -3393,11 +3651,28 @@ impl RenderBackend for ProxyRenderBackend {
         let converted = convert_command_list(&commands);
 
         let mut st = self.state.lock().unwrap();
+        materialize_bitmap_rgba_locked(&mut st, id, 0);
+        let mut deps = BTreeSet::new();
+        collect_command_bitmap_ids(&converted, &st.shapes, &mut deps);
+        for dep_id in &deps {
+            if *dep_id != id {
+                materialize_bitmap_rgba_locked(&mut st, *dep_id, 0);
+            }
+        }
+        let self_referenced = deps.contains(&id);
         let (width, height, mut dst_rgba) = {
-            let bmp = st.bitmaps.get(&id)?;
-            (bmp.width, bmp.height, bmp.rgba.clone())
+            let bmp = st.bitmaps.get_mut(&id)?;
+            let rgba = if self_referenced {
+                bmp.rgba.clone()
+            } else {
+                std::mem::take(&mut bmp.rgba)
+            };
+            (bmp.width, bmp.height, rgba)
         };
         if width == 0 || height == 0 {
+            if !self_referenced && let Some(bmp) = st.bitmaps.get_mut(&id) {
+                bmp.rgba = dst_rgba;
+            }
             return None;
         }
 
@@ -3431,7 +3706,17 @@ impl RenderBackend for ProxyRenderBackend {
             bmp.rgba = dst_rgba;
             st.vector_caches.remove(&id);
             st.dirty_vector_caches.remove(&id);
-            st.dirty_bitmaps.insert(id);
+            st.deferred_cache_sources.remove(&id);
+            mark_bitmap_dirty_rect(
+                &mut st,
+                id,
+                PixelRegion {
+                    x_min: x0,
+                    y_min: y0,
+                    x_max: x1,
+                    y_max: y1,
+                },
+            );
         }
 
         Some(Box::new(ProxySyncHandle {
@@ -3507,8 +3792,7 @@ impl RenderBackend for ProxyRenderBackend {
     ) -> Result<BitmapHandle, Error> {
         let w = width.get();
         let h = height.get();
-        let byte_len = validate_texture_rgba_len(w, h)?;
-        let rgba = vec![0u8; byte_len];
+        let _ = validate_texture_rgba_len(w, h)?;
         let weak_state = Arc::downgrade(&self.state);
         let mut st = self.state.lock().unwrap();
         let id = st.next_bitmap_id;
@@ -3519,7 +3803,9 @@ impl RenderBackend for ProxyRenderBackend {
                 id,
                 width: w,
                 height: h,
-                rgba,
+                // Lazily allocated: stays empty (0 bytes in WASM RAM & RFD2) if claimed by CCH1
+                // or untouched transparent placeholder; allocated on first CPU pixel write/read.
+                rgba: Vec::new(),
             },
         );
         st.dirty_bitmaps.insert(id);
@@ -3569,6 +3855,14 @@ impl RenderBackend for ProxyRenderBackend {
         let src_w = rgba_bmp.width() as usize;
         let src = rgba_bmp.data();
         let mut st = self.state.lock().unwrap();
+        let had_vc = st.vector_caches.contains_key(&id);
+        let was_empty = st.bitmaps.get(&id).is_some_and(|b| b.rgba.is_empty());
+        materialize_bitmap_rgba_locked(&mut st, id, 0);
+        let mut changed = had_vc || was_empty;
+        let mut dirty_x0 = u32::MAX;
+        let mut dirty_y0 = u32::MAX;
+        let mut dirty_x1 = 0u32;
+        let mut dirty_y1 = 0u32;
         if let Some(dst) = st.bitmaps.get_mut(&id) {
             let dst_w = dst.width as usize;
             let dst_h = dst.height as usize;
@@ -3581,17 +3875,48 @@ impl RenderBackend for ProxyRenderBackend {
                     break;
                 }
                 let copy_px = x_max.saturating_sub(x_min).min(src_w.saturating_sub(x_min));
+                if copy_px == 0 {
+                    continue;
+                }
                 let dst_off = (y * dst_w + x_min) * 4;
                 let src_off = (y * src_w + x_min) * 4;
                 let byte_len = copy_px * 4;
                 if dst_off + byte_len <= dst.rgba.len() && src_off + byte_len <= src.len() {
-                    dst.rgba[dst_off..dst_off + byte_len]
-                        .copy_from_slice(&src[src_off..src_off + byte_len]);
+                    let dst_slice = &mut dst.rgba[dst_off..dst_off + byte_len];
+                    let src_slice = &src[src_off..src_off + byte_len];
+                    if dst_slice != src_slice {
+                        dst_slice.copy_from_slice(src_slice);
+                        changed = true;
+                        dirty_x0 = dirty_x0.min(x_min as u32);
+                        dirty_y0 = dirty_y0.min(y as u32);
+                        dirty_x1 = dirty_x1.max((x_min + copy_px) as u32);
+                        dirty_y1 = dirty_y1.max((y + 1) as u32);
+                    }
                 }
             }
+        }
+        if had_vc {
             st.vector_caches.remove(&id);
             st.dirty_vector_caches.remove(&id);
-            st.dirty_bitmaps.insert(id);
+            st.deferred_cache_sources.remove(&id);
+            st.uploaded_bitmaps.remove(&id);
+        }
+        if changed {
+            if dirty_x1 > dirty_x0 && dirty_y1 > dirty_y0 {
+                mark_bitmap_dirty_rect(
+                    &mut st,
+                    id,
+                    PixelRegion {
+                        x_min: dirty_x0,
+                        y_min: dirty_y0,
+                        x_max: dirty_x1,
+                        y_max: dirty_y1,
+                    },
+                );
+            } else {
+                st.dirty_bitmap_rects.remove(&id);
+                st.dirty_bitmaps.insert(id);
+            }
         }
         Ok(())
     }
@@ -3628,7 +3953,8 @@ impl RenderBackend for ProxyRenderBackend {
         match target {
             PixelBenderTarget::Bitmap(bmp_handle) => {
                 let (width, rgba) = if let Some(id) = extract_bitmap_id(bmp_handle) {
-                    let st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap();
+                    materialize_bitmap_rgba_locked(&mut st, id, 0);
                     if let Some(bmp) = st.bitmaps.get(&id) {
                         (bmp.width, bmp.rgba.clone())
                     } else {
@@ -5043,15 +5369,25 @@ mod tests {
         handle.set_suppress_frame_submit(false);
         assert_eq!(handle.last_render_digest(), real_digest);
 
-        // Next rendered submit_frame MUST flush the deferred cache_bmp (even with empty new cache_entries),
-        // rasterizing opaque green pixels and marking it dirty, while updating last_render_digest!
+        // Next rendered submit_frame MUST flush the deferred cache_bmp into CCH1 without
+        // wasting CPU SoftCanvas rasterization or raw RGBA dirty_bitmaps upload, while
+        // lazily materializing opaque green pixels on demand when a CPU reader inspects it!
         backend.submit_frame(Color::WHITE, CommandList::new(), Vec::new());
         {
-            let st = backend.state.lock().unwrap();
+            let mut st = backend.state.lock().unwrap();
             assert!(
-                st.dirty_bitmaps.contains(&cache_id),
-                "deferred cache bitmap must be marked dirty after rendered submit_frame"
+                st.dirty_vector_caches.contains(&cache_id),
+                "deferred cache bitmap must be emitted via CCH1 after rendered submit_frame"
             );
+            assert!(
+                !st.dirty_bitmaps.contains(&cache_id),
+                "CCH1-backed cache bitmap must NOT be redundantly uploaded in dirty_bitmaps"
+            );
+            assert!(
+                st.bitmaps.get(&cache_id).unwrap().rgba.is_empty(),
+                "CCH1-backed cache bitmap must defer CPU RGBA allocation until needed"
+            );
+            materialize_bitmap_rgba_locked(&mut st, cache_id, 0);
             let stored = st.bitmaps.get(&cache_id).unwrap();
             // Pixel (2, 2) should be opaque green (r=0, g=255, b=0, a=255)
             let off = (2 * 8 + 2) * 4;
@@ -5805,5 +6141,239 @@ mod tests {
             b"OK_999".to_vec(),
         );
         assert!(matches!(post_b.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn cache_as_bitmap_defers_cpu_rasterization_skips_unchanged_and_materializes_lazily() {
+        let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions {
+            width: 64,
+            height: 64,
+            scale_factor: 1.0,
+        });
+
+        // 1. create_empty_texture must NOT eagerly allocate RGBA bytes in WASM RAM
+        let cache_bmp = backend
+            .create_empty_texture(NonZeroU32::new(32).unwrap(), NonZeroU32::new(16).unwrap())
+            .unwrap();
+        let cache_id = extract_bitmap_id(&cache_bmp).unwrap();
+        {
+            let st = handle.state.lock().unwrap();
+            let stored = st.bitmaps.get(&cache_id).unwrap();
+            assert!(
+                stored.rgba.is_empty(),
+                "create_empty_texture must keep 0-byte placeholder until drawn/uploaded"
+            );
+        }
+
+        // 2. Submit frame 1 with a BitmapCacheEntry: emits CCH1 only, 0 bytes in dirty_bitmaps,
+        //    and leaves stored.rgba empty (deferred CPU rasterization)
+        let mut cache_cmds = CommandList::new();
+        cache_cmds.commands.push(Command::DrawRect {
+            color: Color {
+                r: 20,
+                g: 180,
+                b: 90,
+                a: 255,
+            },
+            matrix: Matrix::scale(32.0, 16.0),
+        });
+        let mut stage_cmds = CommandList::new();
+        stage_cmds.commands.push(Command::RenderBitmap {
+            bitmap: cache_bmp.clone(),
+            transform: Transform::default(),
+            smoothing: false,
+            pixel_snapping: PixelSnapping::Never,
+        });
+        backend.submit_frame(
+            Color::WHITE,
+            stage_cmds.clone(),
+            vec![BitmapCacheEntry {
+                handle: cache_bmp.clone(),
+                commands: cache_cmds.clone(),
+                clear: Color::from_rgba(0),
+                filters: Vec::new(),
+            }],
+        );
+        let pkt1 = handle.encode_frame_packet(1, &[], 0);
+        assert!(
+            pkt1.windows(4).any(|w| w == VECTOR_CACHE_CHUNK_MAGIC),
+            "frame 1 must emit CCH1 vector cache chunk"
+        );
+        {
+            let st = handle.state.lock().unwrap();
+            let stored = st.bitmaps.get(&cache_id).unwrap();
+            assert!(
+                stored.rgba.is_empty(),
+                "cacheAsBitmap must defer CPU SoftCanvas rasterization on submit_frame"
+            );
+            assert!(st.deferred_cache_sources.contains_key(&cache_id));
+            assert!(st.vector_caches.contains_key(&cache_id));
+        }
+
+        // 3. Submit frame 2 with identical cache commands: unchanged-cache skip emits 0 CCH1!
+        backend.submit_frame(
+            Color::WHITE,
+            stage_cmds.clone(),
+            vec![BitmapCacheEntry {
+                handle: cache_bmp.clone(),
+                commands: cache_cmds.clone(),
+                clear: Color::from_rgba(0),
+                filters: Vec::new(),
+            }],
+        );
+        let pkt2 = handle.encode_frame_packet(2, &[], 0);
+        assert!(
+            !pkt2.windows(4).any(|w| w == VECTOR_CACHE_CHUNK_MAGIC),
+            "identical cacheAsBitmap entry must be skipped without re-emitting CCH1"
+        );
+
+        // 4. Submit frame 3 with modified cache commands: CCH1 re-emits!
+        let mut cache_cmds_v2 = CommandList::new();
+        cache_cmds_v2.commands.push(Command::DrawRect {
+            color: Color {
+                r: 12,
+                g: 34,
+                b: 220,
+                a: 255,
+            },
+            matrix: Matrix::scale(32.0, 16.0),
+        });
+        backend.submit_frame(
+            Color::WHITE,
+            stage_cmds,
+            vec![BitmapCacheEntry {
+                handle: cache_bmp.clone(),
+                commands: cache_cmds_v2,
+                clear: Color::from_rgba(0),
+                filters: Vec::new(),
+            }],
+        );
+        let pkt3 = handle.encode_frame_packet(3, &[], 0);
+        assert!(
+            pkt3.windows(4).any(|w| w == VECTOR_CACHE_CHUNK_MAGIC),
+            "modified cacheAsBitmap entry must re-emit CCH1"
+        );
+
+        // 5. Lazy CPU materialization on render_offscreen reading the cached bitmap produces exact pixels
+        let dest_bmp = backend
+            .create_empty_texture(NonZeroU32::new(32).unwrap(), NonZeroU32::new(16).unwrap())
+            .unwrap();
+        let dest_id = extract_bitmap_id(&dest_bmp).unwrap();
+        let mut draw_cached = CommandList::new();
+        draw_cached.commands.push(Command::RenderBitmap {
+            bitmap: cache_bmp,
+            transform: Transform::default(),
+            smoothing: false,
+            pixel_snapping: PixelSnapping::Never,
+        });
+        let _ = backend.render_offscreen(
+            dest_bmp,
+            draw_cached,
+            StageQuality::High,
+            PixelRegion::for_whole_size(32, 16),
+        );
+        let st = handle.state.lock().unwrap();
+        let dest_rgba = &st.bitmaps.get(&dest_id).unwrap().rgba;
+        assert_eq!(dest_rgba.len(), 32 * 16 * 4);
+        assert_eq!(&dest_rgba[0..4], &[12, 34, 220, 255]);
+    }
+
+    #[test]
+    fn dirty_bitmap_rects_skip_unchanged_emit_drt1_and_promote_large_updates() {
+        let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions {
+            width: 64,
+            height: 64,
+            scale_factor: 1.0,
+        });
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        let bmp = backend
+            .register_bitmap(Bitmap::new(64, 64, BitmapFormat::Rgba, pixels.clone()))
+            .unwrap();
+        let bmp_id = extract_bitmap_id(&bmp).unwrap();
+
+        // Frame 1: initial full bitmap upload (marks bmp_id in uploaded_bitmaps)
+        let pkt1 = handle.encode_frame_packet(1, &[], 0);
+        assert!(pkt1.len() >= 64 * 64 * 4);
+        assert!(!pkt1.windows(4).any(|w| w == DIRTY_RECT_CHUNK_MAGIC));
+
+        // Frame 2: identical update_texture -> 0 dirty_bitmaps AND 0 DRT1!
+        backend
+            .update_texture(
+                &bmp,
+                Bitmap::new(64, 64, BitmapFormat::Rgba, pixels.clone()),
+                PixelRegion::for_whole_size(64, 64),
+            )
+            .unwrap();
+        let pkt2 = handle.encode_frame_packet(2, &[], 0);
+        assert!(
+            pkt2.len() < 128,
+            "unchanged update_texture must emit 0 bitmap bytes (got {} bytes)",
+            pkt2.len()
+        );
+        assert!(!pkt2.windows(4).any(|w| w == DIRTY_RECT_CHUNK_MAGIC));
+
+        // Frame 3: small 8x8 sub-rect update (<50% area) -> emits DRT1 instead of full 16 KB bitmap!
+        for y in 4..12 {
+            for x in 6..14 {
+                let off = (y * 64 + x) * 4;
+                pixels[off..off + 4].copy_from_slice(&[250, 128, 64, 255]);
+            }
+        }
+        backend
+            .update_texture(
+                &bmp,
+                Bitmap::new(64, 64, BitmapFormat::Rgba, pixels.clone()),
+                PixelRegion { x_min: 6, y_min: 4, x_max: 14, y_max: 12 },
+            )
+            .unwrap();
+        let pkt3 = handle.encode_frame_packet(3, &[], 0);
+        assert!(
+            pkt3.windows(4).any(|w| w == DIRTY_RECT_CHUNK_MAGIC),
+            "small sub-rect update on uploaded bitmap must emit DRT1 chunk"
+        );
+        assert!(
+            pkt3.len() < 1024,
+            "DRT1 packet for 8x8 patch should be tiny (got {} bytes)",
+            pkt3.len()
+        );
+        // Verify DRT1 payload encodes exact (bmp_id, x=6, y=4, w=8, h=8, len=256)
+        let drt_pos = pkt3
+            .windows(4)
+            .position(|w| w == DIRTY_RECT_CHUNK_MAGIC)
+            .unwrap();
+        let u32_at = |off: usize| -> u32 {
+            u32::from_le_bytes(pkt3[off..off + 4].try_into().unwrap())
+        };
+        assert_eq!(u32_at(drt_pos + 4), 1); // rect count
+        assert_eq!(u32_at(drt_pos + 8), bmp_id);
+        assert_eq!(u32_at(drt_pos + 12), 6);
+        assert_eq!(u32_at(drt_pos + 16), 4);
+        assert_eq!(u32_at(drt_pos + 20), 8);
+        assert_eq!(u32_at(drt_pos + 24), 8);
+        assert_eq!(u32_at(drt_pos + 28), 8 * 8 * 4);
+
+        // Frame 4: large 50x50 update (>=50% area) -> promotes to full dirty_bitmaps, 0 DRT1!
+        for y in 0..50 {
+            for x in 0..50 {
+                let off = (y * 64 + x) * 4;
+                pixels[off..off + 4].copy_from_slice(&[99, 88, 77, 255]);
+            }
+        }
+        backend
+            .update_texture(
+                &bmp,
+                Bitmap::new(64, 64, BitmapFormat::Rgba, pixels),
+                PixelRegion { x_min: 0, y_min: 0, x_max: 50, y_max: 50 },
+            )
+            .unwrap();
+        let pkt4 = handle.encode_frame_packet(4, &[], 0);
+        assert!(
+            !pkt4.windows(4).any(|w| w == DIRTY_RECT_CHUNK_MAGIC),
+            "large >=50% update must promote to full dirty_bitmap without DRT1"
+        );
+        assert!(pkt4.len() >= 64 * 64 * 4);
     }
 }

@@ -5,7 +5,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     CanvasAudioBridge,
     DeterministicController,
+    DeterministicWorkerClient,
+    attachDeterministicWorkerHost,
     type WgpuPresenterLike,
+    type WorkerPortLike,
     applyPageDeltaToWasmMemory,
     clearDetVmModuleCache,
     compileDetVmModule,
@@ -7199,5 +7202,460 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         manualFailCtrl.destroy();
         arrCtrl.destroy();
         staleCtrl.destroy();
+    });
+
+    it("decodes and presents 0-byte empty placeholders, CCH1-only caches at 1x/2x DPR, and DRT1 dirty rects with rollback COW", function () {
+        const pushU32 = (arr: number[], v: number): void => {
+            arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+        };
+        const pushF32 = (arr: number[], v: number): void => {
+            const b = new ArrayBuffer(4);
+            new DataView(b).setFloat32(0, v, true);
+            arr.push(...new Uint8Array(b));
+        };
+        const pushIdentityMatrix = (arr: number[]): void => {
+            pushF32(arr, 1);
+            pushF32(arr, 0);
+            pushF32(arr, 0);
+            pushF32(arr, 1);
+            pushF32(arr, 0);
+            pushF32(arr, 0);
+        };
+        const pushIdentityCt = (arr: number[]): void => {
+            pushF32(arr, 1);
+            pushF32(arr, 1);
+            pushF32(arr, 1);
+            pushF32(arr, 1);
+            pushF32(arr, 0);
+            pushF32(arr, 0);
+            pushF32(arr, 0);
+            pushF32(arr, 0);
+        };
+
+        const buildRfd2 = (opts: {
+            frameIndex: number;
+            dirtyBitmaps?: Array<{ id: number; w: number; h: number; rgba: Uint8Array }>;
+            cch1?: Array<{ id: number; w: number; h: number; fillRgba: [number, number, number, number] }>;
+            drt1?: Array<{ id: number; x: number; y: number; w: number; h: number; rgba: Uint8Array }>;
+            drawBitmapId?: number;
+        }): Uint8Array => {
+            const bytes: number[] = [0x52, 0x46, 0x44, 0x32]; // RFD2
+            pushU32(bytes, 32); // stage w
+            pushU32(bytes, 32); // stage h
+            bytes.push(0, 0, 0, 255); // clear
+            pushU32(bytes, opts.frameIndex);
+            pushU32(bytes, 0);
+            pushU32(bytes, 0); // render digest
+            pushU32(bytes, 0);
+            pushU32(bytes, 0); // audio digest
+            pushU32(bytes, 0); // freed shapes
+            pushU32(bytes, 0); // freed bitmaps
+            pushU32(bytes, 0); // dirty shapes
+
+            const bmps = opts.dirtyBitmaps ?? [];
+            pushU32(bytes, bmps.length);
+            for (const b of bmps) {
+                pushU32(bytes, b.id);
+                pushU32(bytes, b.w);
+                pushU32(bytes, b.h);
+                pushU32(bytes, b.rgba.byteLength);
+                bytes.push(...b.rgba);
+            }
+
+            const stageCmds: number[] = [];
+            if (opts.drawBitmapId !== undefined) {
+                pushU32(stageCmds, 1); // 1 command
+                stageCmds.push(2); // RenderBitmap
+                pushU32(stageCmds, opts.drawBitmapId);
+                pushIdentityMatrix(stageCmds);
+                pushIdentityCt(stageCmds);
+                stageCmds.push(0); // smoothing
+                pushU32(stageCmds, 0);
+                pushU32(stageCmds, 0);
+                pushU32(stageCmds, 0);
+                pushU32(stageCmds, 0);
+            }
+            pushU32(bytes, stageCmds.length);
+            bytes.push(...stageCmds);
+            pushU32(bytes, 0); // pcm count
+
+            if (opts.cch1 && opts.cch1.length > 0) {
+                bytes.push(0x43, 0x43, 0x48, 0x31); // CCH1
+                pushU32(bytes, opts.cch1.length);
+                for (const vc of opts.cch1) {
+                    pushU32(bytes, vc.id);
+                    pushU32(bytes, vc.w);
+                    pushU32(bytes, vc.h);
+                    bytes.push(0, 0, 0, 0); // clear
+                    const vcCmds: number[] = [];
+                    pushU32(vcCmds, 1); // 1 DrawRect
+                    vcCmds.push(3); // DrawRect
+                    vcCmds.push(...vc.fillRgba);
+                    pushF32(vcCmds, vc.w);
+                    pushF32(vcCmds, 0);
+                    pushF32(vcCmds, 0);
+                    pushF32(vcCmds, vc.h);
+                    pushF32(vcCmds, 0);
+                    pushF32(vcCmds, 0);
+                    pushU32(bytes, vcCmds.length);
+                    bytes.push(...vcCmds);
+                    pushU32(bytes, 0); // 0 filter bytes
+                }
+            }
+
+            if (opts.drt1 && opts.drt1.length > 0) {
+                bytes.push(0x44, 0x52, 0x54, 0x31); // DRT1
+                pushU32(bytes, opts.drt1.length);
+                for (const r of opts.drt1) {
+                    pushU32(bytes, r.id);
+                    pushU32(bytes, r.x);
+                    pushU32(bytes, r.y);
+                    pushU32(bytes, r.w);
+                    pushU32(bytes, r.h);
+                    pushU32(bytes, r.rgba.byteLength);
+                    bytes.push(...r.rgba);
+                }
+            }
+
+            return new Uint8Array(bytes);
+        };
+
+        // 1. Decode 0-byte placeholder + CCH1 + DRT1 together in one packet
+        const patchRgba = new Uint8Array(4 * 4 * 4);
+        for (let i = 0; i < patchRgba.length; i += 4) {
+            patchRgba[i] = 200;
+            patchRgba[i + 1] = 100;
+            patchRgba[i + 2] = 50;
+            patchRgba[i + 3] = 255;
+        }
+        const comboPkt = buildRfd2({
+            frameIndex: 1,
+            dirtyBitmaps: [{ id: 10, w: 8, h: 8, rgba: new Uint8Array(0) }],
+            cch1: [{ id: 20, w: 12, h: 10, fillRgba: [0, 255, 0, 255] }],
+            drt1: [{ id: 10, x: 2, y: 3, w: 4, h: 4, rgba: patchRgba }],
+        });
+        const decoded = decodeFramePacket(comboPkt);
+        assert.strictEqual(decoded.dirtyBitmaps.length, 1);
+        assert.strictEqual(decoded.dirtyBitmaps[0]!.rgba.byteLength, 0);
+        assert.strictEqual(decoded.dirtyVectorCaches.length, 1);
+        assert.strictEqual(decoded.dirtyVectorCaches[0]!.id, 20);
+        assert.strictEqual(decoded.dirtyBitmapRects.length, 1);
+        assert.deepStrictEqual(
+            {
+                id: decoded.dirtyBitmapRects[0]!.id,
+                x: decoded.dirtyBitmapRects[0]!.x,
+                y: decoded.dirtyBitmapRects[0]!.y,
+                width: decoded.dirtyBitmapRects[0]!.width,
+                height: decoded.dirtyBitmapRects[0]!.height,
+                len: decoded.dirtyBitmapRects[0]!.rgba.byteLength,
+            },
+            { id: 10, x: 2, y: 3, width: 4, height: 4, len: 64 },
+        );
+
+        // 2. CanvasAudioBridge: verify CCH1-only renders at 1x DPR and DRT1 patches COW-safely
+        const origDocument = (globalThis as Record<string, unknown>)["document"];
+        const origWindow = (globalThis as Record<string, unknown>)["window"];
+        const origImageData = (globalThis as Record<string, unknown>)["ImageData"];
+        type FakeCanvas = {
+            width: number;
+            height: number;
+            pixels: Uint8ClampedArray;
+            putCalls: Array<{ x: number; y: number; w: number; h: number }>;
+            getContext: () => unknown;
+            addEventListener: () => void;
+            removeEventListener: () => void;
+            getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+            style: Record<string, string>;
+        };
+        const makeFakeCanvas = (): FakeCanvas => {
+            const c: FakeCanvas = {
+                width: 32,
+                height: 32,
+                pixels: new Uint8ClampedArray(32 * 32 * 4),
+                putCalls: [],
+                style: {},
+                addEventListener: () => {},
+                removeEventListener: () => {},
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: 32, height: 32 }),
+                getContext: () => ({
+                    fillStyle: "",
+                    imageSmoothingEnabled: true,
+                    imageSmoothingQuality: "high",
+                    save: () => {},
+                    restore: () => {},
+                    setTransform: () => {},
+                    transform: () => {},
+                    fillRect: (x: number, y: number, w: number, h: number) => {
+                        if (c.pixels.length !== c.width * c.height * 4) {
+                            c.pixels = new Uint8ClampedArray(c.width * c.height * 4);
+                        }
+                        for (let py = Math.max(0, y); py < Math.min(c.height, y + h); py++) {
+                            for (let px = Math.max(0, x); px < Math.min(c.width, x + w); px++) {
+                                const off = (py * c.width + px) * 4;
+                                c.pixels[off] = 1;
+                                c.pixels[off + 3] = 255;
+                            }
+                        }
+                    },
+                    drawImage: (src: FakeCanvas) => {
+                        if (c.pixels.length !== c.width * c.height * 4) {
+                            c.pixels = new Uint8ClampedArray(c.width * c.height * 4);
+                        }
+                        if (src && src.pixels && src.pixels.length === c.pixels.length) {
+                            c.pixels.set(src.pixels);
+                        }
+                    },
+                    putImageData: (img: { data: Uint8ClampedArray; width: number; height: number }, dx: number, dy: number) => {
+                        if (c.pixels.length !== c.width * c.height * 4) {
+                            c.pixels = new Uint8ClampedArray(c.width * c.height * 4);
+                        }
+                        c.putCalls.push({ x: dx, y: dy, w: img.width, h: img.height });
+                        for (let ry = 0; ry < img.height; ry++) {
+                            for (let rx = 0; rx < img.width; rx++) {
+                                const srcOff = (ry * img.width + rx) * 4;
+                                const dstOff = ((dy + ry) * c.width + (dx + rx)) * 4;
+                                c.pixels[dstOff] = img.data[srcOff]!;
+                                c.pixels[dstOff + 1] = img.data[srcOff + 1]!;
+                                c.pixels[dstOff + 2] = img.data[srcOff + 2]!;
+                                c.pixels[dstOff + 3] = img.data[srcOff + 3]!;
+                            }
+                        }
+                    },
+                }),
+            };
+            return c;
+        };
+        const createdCanvases: FakeCanvas[] = [];
+        try {
+            (globalThis as Record<string, unknown>)["ImageData"] = class FakeImageData {
+                data: Uint8ClampedArray;
+                width: number;
+                height: number;
+                constructor(data: Uint8ClampedArray, w: number, h: number) {
+                    this.data = data;
+                    this.width = w;
+                    this.height = h;
+                }
+            };
+            (globalThis as Record<string, unknown>)["window"] = {
+                devicePixelRatio: 1,
+                addEventListener: () => {},
+                removeEventListener: () => {},
+            };
+            (globalThis as Record<string, unknown>)["document"] = {
+                createElement: () => {
+                    const c = makeFakeCanvas();
+                    createdCanvases.push(c);
+                    return c;
+                },
+            };
+
+            const mainCanvas = makeFakeCanvas();
+            const bridge = new CanvasAudioBridge();
+            bridge.attachCanvas(mainCanvas as unknown as HTMLCanvasElement, () => {});
+
+            // Present 0-byte empty placeholder for bitmap 10, snapshot, then patch via DRT1
+            const emptyPkt = buildRfd2({
+                frameIndex: 1,
+                dirtyBitmaps: [{ id: 10, w: 8, h: 8, rgba: new Uint8Array(0) }],
+            });
+            bridge.presentPacket(emptyPkt, { drawCanvas: true, playAudio: false });
+            const origCanvas10 = createdCanvases[createdCanvases.length - 1]!;
+            assert.strictEqual(origCanvas10.putCalls.length, 0, "0-byte placeholder must not call putImageData");
+
+            const snapBeforePatch = bridge.snapshotResources();
+            const patchPkt = buildRfd2({
+                frameIndex: 2,
+                drt1: [{ id: 10, x: 2, y: 3, w: 4, h: 4, rgba: patchRgba }],
+            });
+            bridge.presentPacket(patchPkt, { drawCanvas: true, playAudio: false });
+            // Because snapBeforePatch captured origCanvas10, COW must preserve origCanvas10 untouched!
+            assert.strictEqual(
+                origCanvas10.putCalls.length,
+                0,
+                "DRT1 COW must not mutate snapshotted bitmap canvas",
+            );
+            const cowCanvas10 = createdCanvases[createdCanvases.length - 1]!;
+            assert.notStrictEqual(cowCanvas10, origCanvas10);
+            assert.deepStrictEqual(cowCanvas10.putCalls, [{ x: 2, y: 3, w: 4, h: 4 }]);
+            assert.strictEqual(cowCanvas10.pixels[(3 * 8 + 2) * 4], 200);
+
+            // Rollback restores untouched origCanvas10
+            bridge.restoreResources(snapBeforePatch);
+            assert.strictEqual(origCanvas10.pixels[(3 * 8 + 2) * 4], 0);
+
+            // CCH1-only (no dirtyBitmap in packet) must render cleanly even at 1x DPR
+            const cchOnlyPkt = buildRfd2({
+                frameIndex: 3,
+                cch1: [{ id: 20, w: 12, h: 10, fillRgba: [0, 255, 0, 255] }],
+                drawBitmapId: 20,
+            });
+            const countBeforeCch = createdCanvases.length;
+            bridge.presentPacket(cchOnlyPkt, { drawCanvas: true, playAudio: false });
+            assert.ok(
+                createdCanvases.length > countBeforeCch,
+                "CCH1-only packet must rasterize vector cache canvas even at 1x DPR",
+            );
+            bridge.detachCanvas();
+        } finally {
+            if (origDocument === undefined) {
+                delete (globalThis as Record<string, unknown>)["document"];
+            } else {
+                (globalThis as Record<string, unknown>)["document"] = origDocument;
+            }
+            if (origWindow === undefined) {
+                delete (globalThis as Record<string, unknown>)["window"];
+            } else {
+                (globalThis as Record<string, unknown>)["window"] = origWindow;
+            }
+            if (origImageData === undefined) {
+                delete (globalThis as Record<string, unknown>)["ImageData"];
+            } else {
+                (globalThis as Record<string, unknown>)["ImageData"] = origImageData;
+            }
+        }
+    });
+
+    it("runs off-main-thread Worker host/client protocol with bit-identical stateHash, save/replay/rollback, and bridged async assetResolver", async function () {
+        this.timeout(30_000);
+        const parentSwf = new Uint8Array(
+            fs.readFileSync(
+                path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/test.swf"),
+            ),
+        );
+        const childSwf = new Uint8Array(
+            fs.readFileSync(
+                path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/target.swf"),
+            ),
+        );
+        const swfUrl = "https://sitelock.example.test/games/worker/preloader.swf";
+        const baseUrl = "https://cdn.example.test/worker/v1";
+        const expectedTargetUrl = "https://cdn.example.test/worker/v1/target.swf";
+
+        // Build an in-process asynchronous paired WorkerPortLike mimicking postMessage delivery
+        const createPortPair = (): { mainPort: WorkerPortLike; workerPort: WorkerPortLike } => {
+            const mainListeners = new Set<(ev: MessageEvent | ErrorEvent) => void>();
+            const workerListeners = new Set<(ev: MessageEvent | ErrorEvent) => void>();
+            let terminated = false;
+            const deliver = (
+                targets: Set<(ev: MessageEvent | ErrorEvent) => void>,
+                data: unknown,
+            ): void => {
+                queueMicrotask(() => {
+                    if (terminated) return;
+                    const ev = { data } as MessageEvent;
+                    for (const l of [...targets]) {
+                        l(ev);
+                    }
+                });
+            };
+            const mainPort: WorkerPortLike = {
+                postMessage: (msg) => deliver(workerListeners, msg),
+                addEventListener: (type, l) => {
+                    if (type === "message") mainListeners.add(l);
+                },
+                removeEventListener: (type, l) => {
+                    if (type === "message") mainListeners.delete(l);
+                },
+                terminate: () => {
+                    terminated = true;
+                    mainListeners.clear();
+                    workerListeners.clear();
+                },
+            };
+            const workerPort: WorkerPortLike = {
+                postMessage: (msg) => deliver(mainListeners, msg),
+                addEventListener: (type, l) => {
+                    if (type === "message") workerListeners.add(l);
+                },
+                removeEventListener: (type, l) => {
+                    if (type === "message") workerListeners.delete(l);
+                },
+            };
+            return { mainPort, workerPort };
+        };
+
+        // Direct main-thread reference controller
+        const direct = new DeterministicController();
+        const directTraces: string[] = [];
+        direct.setTraceObserver((m) => directTraces.push(m));
+        direct.configureDeterminism({
+            seed: 0x574F524Bn,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async (url) => {
+                await new Promise((r) => setTimeout(r, 4));
+                return url === expectedTargetUrl ? childSwf : null;
+            },
+        });
+        await direct.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        direct.enableRollbackBuffer(20, 1);
+
+        // Worker-backed client <-> host pair
+        const { mainPort, workerPort } = createPortPair();
+        const detachHost = attachDeterministicWorkerHost(workerPort, {
+            wasmLoader: makeNodeWasmLoader(),
+        });
+        const workerClient = new DeterministicWorkerClient({
+            workerFactory: () => mainPort,
+        });
+        const workerTraces: string[] = [];
+        const resolverCalls: string[] = [];
+        workerClient.setTraceObserver((m) => workerTraces.push(m));
+        workerClient.configureDeterminism({
+            seed: 0x574F524Bn,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            assetResolver: async (url) => {
+                resolverCalls.push(url);
+                await new Promise((r) => setTimeout(r, 12));
+                return url === expectedTargetUrl ? childSwf : null;
+            },
+        });
+        await workerClient.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        workerClient.enableRollbackBuffer(20, 1);
+
+        // Step 8 frames and verify 100% bit-identical RAM hash, logical hash, traces, and return packets
+        for (let f = 0; f < 8; f++) {
+            const pDirect = await direct.stepFrameAsync([], { render: true, playAudio: false });
+            const pWorker = await workerClient.stepFrameAsync([], { render: true, playAudio: false });
+            assert.ok(pDirect && pDirect.byteLength >= 36);
+            assert.ok(pWorker && pWorker.byteLength >= 36);
+            assert.strictEqual(workerClient.getFrameIndex(), direct.getFrameIndex());
+        }
+
+        const directHash = direct.getStateHash();
+        const directLogical = direct.getLogicalStateHash();
+        const workerHash = workerClient.getStateHash();
+        const workerLogical = workerClient.getLogicalStateHash();
+        assert.strictEqual(workerHash, directHash, "Worker RAM stateHash must match direct controller bit-for-bit");
+        assert.strictEqual(workerLogical, directLogical, "Worker logicalStateHash must match direct controller");
+        assert.deepStrictEqual(workerTraces, directTraces, "Worker trace messages must match direct controller");
+        assert.deepStrictEqual(resolverCalls, [expectedTargetUrl]);
+
+        // Verify saveStateDelta -> loadStateDelta + exportReplay -> loadReplay -> seekReplay + rollback
+        const saveBlob = await workerClient.saveStateDelta();
+        const replayBlob = await workerClient.exportReplay();
+        await workerClient.stepFrameAsync([], { render: true, playAudio: false });
+        assert.strictEqual(workerClient.getFrameIndex(), 9);
+        const loadRes = await workerClient.loadStateDelta(saveBlob);
+        assert.strictEqual(loadRes.mode, "fast-delta");
+        assert.strictEqual(workerClient.getFrameIndex(), 8);
+        assert.strictEqual(workerClient.getStateHash(), directHash);
+
+        await workerClient.rollbackAndResimulate(3, {}, { renderIntermediate: true });
+        assert.strictEqual(workerClient.getLogicalStateHash(), directLogical);
+
+        await workerClient.loadReplay(replayBlob);
+        await workerClient.seekReplay(8);
+        assert.strictEqual(workerClient.getLogicalStateHash(), directLogical);
+
+        // Synchronous stepFrame() must reject clearly in worker mode
+        assert.throws(() => workerClient.stepFrame(), /stepFrameAsync/);
+
+        workerClient.destroy();
+        detachHost();
+        direct.destroy();
     });
 });

@@ -156,6 +156,20 @@ export interface DeterminismConfig {
      * canvas inputs whenever playback is paused.
      */
     captureInputsWhilePaused?: boolean;
+    /**
+     * When `true` (and Dedicated Web Workers are available), executes the deterministic
+     * WASM VM off the main UI thread inside a Dedicated Web Worker so multi-second AS3
+     * Frame-0 preloads and heavy simulation frames never freeze browser UI or trigger
+     * slow-script dialogs. Rendering (`Rfd2WgpuPresenter` / Canvas2D), WebAudio, DOM input
+     * capture, and `assetResolver` callbacks remain on the main thread with zero-copy
+     * `Transferable` `RFD2` packet transfer.
+     */
+    worker?: boolean;
+    /**
+     * Optional explicit URL for the deterministic VM worker entry script
+     * (`det-vm-worker.js`). Defaults to `det-vm/det-vm-worker.js` next to the Ruffle bundle.
+     */
+    workerUrl?: string;
 }
 
 export type ReplayInputEventBase =

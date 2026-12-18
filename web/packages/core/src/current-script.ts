@@ -5,6 +5,8 @@ export let isExtension = false;
 
 try {
     if (
+        typeof document !== "undefined" &&
+        typeof HTMLScriptElement !== "undefined" &&
         document.currentScript instanceof HTMLScriptElement &&
         document.currentScript.src !== ""
     ) {
