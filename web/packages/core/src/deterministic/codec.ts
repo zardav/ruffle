@@ -1748,6 +1748,7 @@ export function parseSaveStateEnvelope(
     let timezoneOffsetSecs: number | null = null;
     let parameters: Array<[string, string]> = [];
     let swfUrl: string | null = null;
+    let baseUrl: string | null = null;
     let maxTimeoutChecks: number | null = null;
     if (pos < bytes.length) {
         const tlvCount = readVarUint();
@@ -1798,6 +1799,8 @@ export function parseSaveStateEnvelope(
                 const dv = new DataView(val.buffer, val.byteOffset, 4);
                 const v = dv.getUint32(0, true);
                 maxTimeoutChecks = v > 0 ? v : null;
+            } else if (tag === 0x000A) {
+                baseUrl = decoder.decode(val);
             }
         }
         if (pos !== bytes.length) {
@@ -1823,6 +1826,7 @@ export function parseSaveStateEnvelope(
             timezone_offset_secs: timezoneOffsetSecs,
             parameters,
             swf_url: swfUrl,
+            base_url: baseUrl,
             max_timeout_checks: maxTimeoutChecks,
             raw_mem_len: rawMemLen,
             state_hash: stateHash,
@@ -2406,6 +2410,7 @@ export interface EncodeReplayEnvelopeOptions {
     timezoneOffsetSecs?: number | undefined;
     parameters?: Array<[string, string]> | undefined;
     swfUrl?: string | undefined;
+    baseUrl?: string | undefined;
     maxTimeoutChecks?: number | undefined;
     compression?: "gzip" | "none" | undefined;
 }
@@ -2505,6 +2510,9 @@ export async function encodeReplayEnvelope(
         const capBuf = new Uint8Array(4);
         new DataView(capBuf.buffer).setUint32(0, normalizedCap, true);
         tlvs.push([0x0009, capBuf]);
+    }
+    if (opts.baseUrl && opts.baseUrl.trim().length > 0) {
+        tlvs.push([0x000A, textEncoder.encode(opts.baseUrl.trim())]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);
@@ -2761,6 +2769,7 @@ export async function parseReplayEnvelope(
     let timezoneOffsetSecs: number | null = null;
     let parameters: Array<[string, string]> = [];
     let swfUrl: string | null = null;
+    let baseUrl: string | null = null;
     let maxTimeoutChecks: number | null = null;
     if (pos < payload.byteLength) {
         const tlvCount = readVarUint();
@@ -2803,6 +2812,8 @@ export async function parseReplayEnvelope(
                 const dv = new DataView(val.buffer, val.byteOffset, 4);
                 const v = dv.getUint32(0, true);
                 maxTimeoutChecks = v > 0 ? v : null;
+            } else if (tag === 0x000A) {
+                baseUrl = decoder.decode(val);
             }
         }
         if (pos !== payload.byteLength) {
@@ -2839,6 +2850,7 @@ export async function parseReplayEnvelope(
             timezone_offset_secs: timezoneOffsetSecs,
             parameters,
             swf_url: swfUrl,
+            base_url: baseUrl,
             max_timeout_checks: maxTimeoutChecks,
             total_frames: totalFrames,
             event_count: stampedEvents.length,
@@ -2872,6 +2884,7 @@ export interface EncodeSaveStateEnvelopeOptions {
     timezoneOffsetSecs?: number | undefined;
     parameters?: Array<[string, string]> | undefined;
     swfUrl?: string | undefined;
+    baseUrl?: string | undefined;
     maxTimeoutChecks?: number | undefined;
 }
 
@@ -2968,6 +2981,9 @@ export async function encodeSaveStateEnvelope(
         const capBuf = new Uint8Array(4);
         new DataView(capBuf.buffer).setUint32(0, normalizedCap, true);
         tlvs.push([0x0009, capBuf]);
+    }
+    if (opts.baseUrl && opts.baseUrl.trim().length > 0) {
+        tlvs.push([0x000A, textEncoder.encode(opts.baseUrl.trim())]);
     }
     if (tlvs.length > 0) {
         w.writeVarUint(tlvs.length);

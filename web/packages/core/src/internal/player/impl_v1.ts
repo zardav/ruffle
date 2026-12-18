@@ -44,7 +44,11 @@ export class PlayerV1Impl
     }
 
     async load(
-        options: string | URLLoadOptions | DataLoadOptions,
+        options:
+            | string
+            | URLLoadOptions
+            | DataLoadOptions
+            | (DataLoadOptions & { url?: string }),
         isPolyfillElement: boolean = false,
     ): Promise<void> {
         await this.#detHost.load(options, isPolyfillElement);

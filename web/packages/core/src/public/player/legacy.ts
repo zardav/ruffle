@@ -103,7 +103,13 @@ export interface LegacyRuffleAPI {
      * This method may be replaced by Flash and is not guaranteed to exist.
      * A direct replacement is {@link PlayerV1.load}
      */
-    load(options: string | URLLoadOptions | DataLoadOptions): Promise<void>;
+    load(
+        options:
+            | string
+            | URLLoadOptions
+            | DataLoadOptions
+            | (DataLoadOptions & { url?: string }),
+    ): Promise<void>;
 
     /**
      * Resumes the movie from suspension.

@@ -36,12 +36,67 @@ import type {
     StepFramesOptions,
     StepUntilOptions,
     StepUntilPredicate,
+    VirtualAssetRequest,
     VirtualTimeSnapshot,
 } from "./types.js";
 
+export type DeterministicLoadOptions =
+    | string
+    | URLLoadOptions
+    | DataLoadOptions
+    | (DataLoadOptions & { url?: string });
+
+function resolveLoadBaseUrl(
+    rawBase: string | null | undefined,
+    swfUrlHint: string | undefined,
+): string {
+    const trimmed = typeof rawBase === "string" ? rawBase.trim() : "";
+    if (!trimmed) {
+        return "";
+    }
+    const docBase =
+        typeof document !== "undefined" &&
+        typeof document.baseURI === "string" &&
+        document.baseURI.length > 0 &&
+        document.baseURI !== "about:blank"
+            ? document.baseURI
+            : undefined;
+    if (trimmed === ".") {
+        if (swfUrlHint) {
+            try {
+                const resolvedSwf = docBase
+                    ? new URL(swfUrlHint, docBase)
+                    : new URL(swfUrlHint);
+                return new URL(".", resolvedSwf).href;
+            } catch {
+                return ".";
+            }
+        }
+        if (docBase) {
+            try {
+                return new URL(".", docBase).href;
+            } catch {
+                return ".";
+            }
+        }
+        return ".";
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+        return trimmed;
+    }
+    if (docBase) {
+        try {
+            return new URL(trimmed, docBase).href;
+        } catch {
+            return trimmed;
+        }
+    }
+    return trimmed;
+}
+
 export type DeterministicHostElement = DeterministicPlayerAPI & {
     load(
-        options: string | URLLoadOptions | DataLoadOptions,
+        options: DeterministicLoadOptions,
         isPolyfillElement?: boolean,
     ): Promise<void>;
     reload(): Promise<void>;
@@ -70,7 +125,7 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
     #fsCommandHandlers: Array<(command: string, args: string) => void> = [];
     #legacyFSCommandHandler: ((command: string, args: string) => void) | null =
         null;
-    #lastLoadOptions: string | URLLoadOptions | DataLoadOptions | null = null;
+    #lastLoadOptions: DeterministicLoadOptions | null = null;
     #swfBytes: Uint8Array | null = null;
     #swfFilename = "movie.swf";
     #pendingVolume: number | null = null;
@@ -192,7 +247,7 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
     }
 
     async load(
-        options: string | URLLoadOptions | DataLoadOptions,
+        options: DeterministicLoadOptions,
     ): Promise<void> {
         const controller = this.#requireController();
         this.#lastLoadOptions = options;
@@ -210,7 +265,10 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
         try {
             let swfBytes: Uint8Array;
             let swfFilename = "movie.swf";
+            let explicitSwfUrl = "";
+            let fetchUrl = "";
             if (typeof options === "string") {
+                fetchUrl = options;
                 try {
                     const base =
                         typeof document !== "undefined"
@@ -231,7 +289,36 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                 }
                 swfBytes = new Uint8Array(await resp.arrayBuffer());
             } else if ("data" in options && options.data !== undefined) {
-                swfFilename = options.swfFileName || "movie.swf";
+                const optUrl =
+                    "url" in options &&
+                    typeof (options as { url?: unknown }).url === "string"
+                        ? (options as { url: string }).url.trim()
+                        : "";
+                if (optUrl.length > 0) {
+                    explicitSwfUrl = optUrl;
+                } else if (
+                    typeof options.swfFileName === "string" &&
+                    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(
+                        options.swfFileName.trim(),
+                    )
+                ) {
+                    explicitSwfUrl = options.swfFileName.trim();
+                }
+                if (options.swfFileName) {
+                    swfFilename = options.swfFileName;
+                } else if (explicitSwfUrl) {
+                    try {
+                        const base =
+                            typeof document !== "undefined"
+                                ? document.baseURI
+                                : "https://ruffle.det/";
+                        swfFilename = swfFileName(
+                            new URL(explicitSwfUrl, base),
+                        );
+                    } catch {
+                        swfFilename = "movie.swf";
+                    }
+                }
                 const raw = options.data;
                 if (raw instanceof Uint8Array) {
                     swfBytes = raw;
@@ -247,6 +334,7 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                     swfBytes = new Uint8Array(raw);
                 }
             } else if ("url" in options && options.url) {
+                fetchUrl = options.url;
                 try {
                     const base =
                         typeof document !== "undefined"
@@ -270,6 +358,20 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                 throw new Error(
                     "Deterministic load requires a SWF URL or data bytes",
                 );
+            }
+
+            const rawBase =
+                typeof options !== "string" && "base" in options
+                    ? options.base
+                    : undefined;
+            let effectiveBaseUrl = "";
+            if (typeof rawBase === "string" && rawBase.trim().length > 0) {
+                effectiveBaseUrl = resolveLoadBaseUrl(
+                    rawBase,
+                    explicitSwfUrl || fetchUrl || undefined,
+                );
+            } else if (fetchUrl.length > 0 && controller.hasAssetResolver()) {
+                effectiveBaseUrl = resolveLoadBaseUrl(".", fetchUrl);
             }
 
             if (isStale()) {
@@ -339,10 +441,16 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
             if (isStale()) {
                 return;
             }
-            // Pass empty `swfUrl` so the deterministic VM uses `config.swfUrl` if explicitly
-            // configured or derives the canonical content-addressed URL
-            // `https://ruffle.det/<swf_sha256>/movie.swf` for cross-origin / `data:` parity.
-            await controller.loadSwf(swfBytes, "", [], loadParams);
+            // Pass `explicitSwfUrl` when provided alongside `data` (sitelocks / custom URL),
+            // or empty `swfUrl` for URL-fetched loads so cross-origin & `data:` parity is preserved
+            // unless `config.swfUrl` is explicitly set. Always forward resolved `base` URL.
+            await controller.loadSwf(
+                swfBytes,
+                explicitSwfUrl,
+                [],
+                loadParams,
+                effectiveBaseUrl,
+            );
             if (!isStale()) {
                 this.#swfBytes = new Uint8Array(swfBytes);
                 this.#swfFilename = swfFilename;
@@ -427,6 +535,36 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
         options?: StepFrameOptions,
     ): Uint8Array | null {
         return this.#requireController().stepFrame(inputs, options);
+    }
+
+    async stepFrameAsync(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+    ): Promise<Uint8Array | null> {
+        return this.#requireController().stepFrameAsync(inputs, options);
+    }
+
+    hasPendingAssetRequests(): boolean {
+        return this.#requireController().hasPendingAssetRequests();
+    }
+
+    getPendingAssetRequests(): VirtualAssetRequest[] {
+        return this.#requireController().getPendingAssetRequests();
+    }
+
+    async resolvePendingAssets(): Promise<number> {
+        return this.#requireController().resolvePendingAssets();
+    }
+
+    provideVirtualAsset(
+        url: string,
+        data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+    ): void {
+        this.#requireController().provideVirtualAsset(url, data);
+    }
+
+    failVirtualAsset(url: string, errorMessage?: string): void {
+        this.#requireController().failVirtualAsset(url, errorMessage);
     }
 
     async saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array> {
@@ -649,6 +787,36 @@ export abstract class DeterministicElementBase
         return this._detHost.stepFrame(inputs, options);
     }
 
+    stepFrameAsync(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+    ): Promise<Uint8Array | null> {
+        return this._detHost.stepFrameAsync(inputs, options);
+    }
+
+    hasPendingAssetRequests(): boolean {
+        return this._detHost.hasPendingAssetRequests();
+    }
+
+    getPendingAssetRequests(): VirtualAssetRequest[] {
+        return this._detHost.getPendingAssetRequests();
+    }
+
+    resolvePendingAssets(): Promise<number> {
+        return this._detHost.resolvePendingAssets();
+    }
+
+    provideVirtualAsset(
+        url: string,
+        data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+    ): void {
+        this._detHost.provideVirtualAsset(url, data);
+    }
+
+    failVirtualAsset(url: string, errorMessage?: string): void {
+        this._detHost.failVirtualAsset(url, errorMessage);
+    }
+
     saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array> {
         return this._detHost.saveStateDelta(options);
     }
@@ -853,6 +1021,36 @@ export class DeterministicApiForwarder implements DeterministicPlayerAPI {
         options?: StepFrameOptions,
     ): Uint8Array | null {
         return this.#apiTarget.stepFrame(inputs, options);
+    }
+
+    stepFrameAsync(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+    ): Promise<Uint8Array | null> {
+        return this.#apiTarget.stepFrameAsync(inputs, options);
+    }
+
+    hasPendingAssetRequests(): boolean {
+        return this.#apiTarget.hasPendingAssetRequests();
+    }
+
+    getPendingAssetRequests(): VirtualAssetRequest[] {
+        return this.#apiTarget.getPendingAssetRequests();
+    }
+
+    resolvePendingAssets(): Promise<number> {
+        return this.#apiTarget.resolvePendingAssets();
+    }
+
+    provideVirtualAsset(
+        url: string,
+        data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+    ): void {
+        this.#apiTarget.provideVirtualAsset(url, data);
+    }
+
+    failVirtualAsset(url: string, errorMessage?: string): void {
+        this.#apiTarget.failVirtualAsset(url, errorMessage);
     }
 
     saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array> {

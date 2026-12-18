@@ -45,11 +45,14 @@ use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle, Pi
 use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -3937,13 +3940,183 @@ impl SuccessResponse for VirtualSuccessResponse {
     }
 }
 
+/// Metadata for an on-demand external asset request queued by `VirtualNavigatorBackend`
+/// when `lazy_assets_enabled` is true.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAssetRequest {
+    pub raw_url: String,
+    pub resolved_url: String,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+struct VirtualAssetStore {
+    assets: BTreeMap<String, Vec<u8>>,
+    failed_assets: BTreeMap<String, String>,
+    pending_requests: Vec<PendingAssetRequest>,
+}
+
+fn resolve_virtual_base_url(swf_url: &str, base_url: Option<&str>) -> Url {
+    let swf_base = Url::parse(swf_url)
+        .unwrap_or_else(|_| Url::parse("https://ruffle.local/movie.swf").unwrap());
+    if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        // Match stock Ruffle (`web/src/navigator.rs`): append a trailing slash so
+        // `Url::join` preserves the final directory segment.
+        let mut normalized = raw_base.to_string();
+        if !normalized.ends_with('/') {
+            normalized.push('/');
+        }
+        Url::parse(&normalized)
+            .ok()
+            .or_else(|| swf_base.join(&normalized).ok())
+            .unwrap_or(swf_base)
+    } else {
+        swf_base
+    }
+}
+
+fn resolve_url_against(base_url: &Url, url: &str) -> Result<Url, ParseError> {
+    match Url::parse(url) {
+        Ok(parsed) => Ok(parsed),
+        Err(ParseError::RelativeUrlWithoutBase) => base_url.join(url),
+        Err(e) => Err(e),
+    }
+}
+
+fn lookup_asset_in_map(
+    assets: &BTreeMap<String, Vec<u8>>,
+    base_url: &Url,
+    raw_url: &str,
+) -> Option<(String, Vec<u8>)> {
+    if let Some(bytes) = assets.get(raw_url) {
+        return Some((raw_url.to_string(), bytes.clone()));
+    }
+    if let Ok(resolved) = resolve_url_against(base_url, raw_url) {
+        let full = resolved.as_str();
+        if let Some(bytes) = assets.get(full) {
+            return Some((full.to_string(), bytes.clone()));
+        }
+        let mut stripped = resolved.clone();
+        stripped.set_query(None);
+        stripped.set_fragment(None);
+        if let Some(bytes) = assets.get(stripped.as_str()) {
+            return Some((full.to_string(), bytes.clone()));
+        }
+        let rel_path = stripped.path().trim_start_matches('/');
+        if let Some(bytes) = assets.get(rel_path) {
+            return Some((full.to_string(), bytes.clone()));
+        }
+        if let Some((base_dir, _)) = base_url.path().rsplit_once('/') {
+            let trimmed_dir = base_dir.trim_start_matches('/');
+            if !trimmed_dir.is_empty()
+                && let Some(dir_rel) = rel_path.strip_prefix(&format!("{trimmed_dir}/"))
+                && let Some(bytes) = assets.get(dir_rel)
+            {
+                return Some((full.to_string(), bytes.clone()));
+            }
+        }
+        if let Some(file_name) = rel_path.rsplit('/').next()
+            && !file_name.is_empty()
+        {
+            let suffix = format!("/{file_name}");
+            let mut matched: Option<&Vec<u8>> = None;
+            let mut match_count = 0usize;
+            for (k, v) in assets.iter() {
+                if k == file_name || k.ends_with(&suffix) {
+                    matched = Some(v);
+                    match_count += 1;
+                    if match_count > 1 {
+                        break;
+                    }
+                }
+            }
+            if match_count == 1
+                && let Some(bytes) = matched
+            {
+                return Some((full.to_string(), bytes.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn lookup_failure_in_map(
+    failed: &BTreeMap<String, String>,
+    base_url: &Url,
+    raw_url: &str,
+) -> Option<String> {
+    if let Some(msg) = failed.get(raw_url) {
+        return Some(msg.clone());
+    }
+    if let Ok(resolved) = resolve_url_against(base_url, raw_url) {
+        if let Some(msg) = failed.get(resolved.as_str()) {
+            return Some(msg.clone());
+        }
+        let mut stripped = resolved;
+        stripped.set_query(None);
+        stripped.set_fragment(None);
+        if let Some(msg) = failed.get(stripped.as_str()) {
+            return Some(msg.clone());
+        }
+    }
+    None
+}
+
+/// Pure-Rust future that stays `Poll::Pending` inside `VirtualNavigatorHandle::tasks`
+/// until the host supplies bytes via `provide_asset()` or marks the URL failed via `fail_asset()`.
+/// Holds zero JS handles or `externref`s so WASM linear-memory snapshots remain 100% pure Rust.
+struct PendingAssetFuture {
+    store: Arc<Mutex<VirtualAssetStore>>,
+    base_url: Url,
+    raw_url: String,
+    resolved_url: String,
+}
+
+impl Future for PendingAssetFuture {
+    type Output = Result<Box<dyn SuccessResponse>, ErrorResponse>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let guard = self.store.lock().unwrap();
+        if let Some((url, data)) = lookup_asset_in_map(&guard.assets, &self.base_url, &self.raw_url)
+            .or_else(|| lookup_asset_in_map(&guard.assets, &self.base_url, &self.resolved_url))
+        {
+            let resp: Box<dyn SuccessResponse> = Box::new(VirtualSuccessResponse {
+                url,
+                data,
+                offset: 0,
+            });
+            return Poll::Ready(Ok(resp));
+        }
+        if let Some(err_msg) =
+            lookup_failure_in_map(&guard.failed_assets, &self.base_url, &self.raw_url).or_else(
+                || lookup_failure_in_map(&guard.failed_assets, &self.base_url, &self.resolved_url),
+            )
+        {
+            return Poll::Ready(Err(create_specific_fetch_error(
+                err_msg,
+                self.raw_url.clone(),
+                "",
+            )));
+        }
+        Poll::Pending
+    }
+}
+
 /// Handle used by [`crate::vm::DeterministicVm`] to poll queued navigator futures
-/// synchronously on every frame and query the deterministic asset manifest digest.
+/// synchronously on every frame, fulfill lazy asset requests, and query the
+/// initial `T0` deterministic asset manifest digest.
 #[derive(Clone)]
 pub struct VirtualNavigatorHandle {
     tasks: Arc<Mutex<VecDeque<OwnedFuture<(), LoaderError>>>>,
+    store: Arc<Mutex<VirtualAssetStore>>,
+    base_url: Url,
     manifest_sha256: [u8; 32],
     has_assets: bool,
+    lazy_assets_enabled: bool,
 }
 
 impl VirtualNavigatorHandle {
@@ -3953,6 +4126,66 @@ impl VirtualNavigatorHandle {
 
     pub fn has_assets(&self) -> bool {
         self.has_assets
+    }
+
+    pub fn base_url_str(&self) -> &str {
+        self.base_url.as_str()
+    }
+
+    pub fn lazy_assets_enabled(&self) -> bool {
+        self.lazy_assets_enabled
+    }
+
+    pub fn has_pending_asset_requests(&self) -> bool {
+        !self.store.lock().unwrap().pending_requests.is_empty()
+    }
+
+    pub fn pending_asset_requests(&self) -> Vec<PendingAssetRequest> {
+        self.store.lock().unwrap().pending_requests.clone()
+    }
+
+    /// Inserts an on-demand fetched asset into the virtual store and clears any
+    /// matching queued pending requests so the next `poll_tasks()` resolves them.
+    pub fn provide_asset(&self, url: &str, bytes: Vec<u8>) {
+        let resolved = resolve_url_against(&self.base_url, url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| url.to_string());
+        let mut guard = self.store.lock().unwrap();
+        let store = &mut *guard;
+        store.failed_assets.remove(url);
+        store.failed_assets.remove(&resolved);
+        store.assets.insert(resolved, bytes);
+        let base = &self.base_url;
+        let assets = &store.assets;
+        store.pending_requests.retain(|req| {
+            lookup_asset_in_map(assets, base, &req.raw_url).is_none()
+                && lookup_asset_in_map(assets, base, &req.resolved_url).is_none()
+        });
+    }
+
+    /// Marks an on-demand asset URL as failed so waiting `PendingAssetFuture`s
+    /// resolve to a deterministic `ErrorResponse` on the next `poll_tasks()`.
+    pub fn fail_asset(&self, url: &str, error_message: &str) {
+        let resolved = resolve_url_against(&self.base_url, url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| url.to_string());
+        let msg = if error_message.trim().is_empty() {
+            "Virtual asset fetch failed".to_string()
+        } else {
+            error_message.to_string()
+        };
+        let mut guard = self.store.lock().unwrap();
+        let store = &mut *guard;
+        store.failed_assets.insert(resolved.clone(), msg.clone());
+        if url != resolved {
+            store.failed_assets.insert(url.to_string(), msg);
+        }
+        let base = &self.base_url;
+        let failed = &store.failed_assets;
+        store.pending_requests.retain(|req| {
+            lookup_failure_in_map(failed, base, &req.raw_url).is_none()
+                && lookup_failure_in_map(failed, base, &req.resolved_url).is_none()
+        });
     }
 
     /// Synchronously polls all queued navigator tasks in deterministic FIFO order.
@@ -3993,12 +4226,14 @@ impl VirtualNavigatorHandle {
     }
 }
 
-/// Pure-Rust deterministic `NavigatorBackend` backed by an immutable virtual asset
-/// bundle (`BTreeMap<String, Vec<u8>>`). Never performs live network/filesystem I/O.
+/// Pure-Rust deterministic `NavigatorBackend` backed by a virtual asset map
+/// (`BTreeMap<String, Vec<u8>>`) with optional host-driven lazy asset fulfillment.
+/// Never performs live network/filesystem I/O inside WASM.
 pub struct VirtualNavigatorBackend {
     base_url: Url,
-    assets: Arc<BTreeMap<String, Vec<u8>>>,
+    store: Arc<Mutex<VirtualAssetStore>>,
     tasks: Arc<Mutex<VecDeque<OwnedFuture<(), LoaderError>>>>,
+    lazy_assets_enabled: bool,
 }
 
 impl VirtualNavigatorBackend {
@@ -4007,77 +4242,42 @@ impl VirtualNavigatorBackend {
         swf_url: &str,
         assets: BTreeMap<String, Vec<u8>>,
     ) -> (Self, VirtualNavigatorHandle) {
-        let base_url = Url::parse(swf_url)
-            .unwrap_or_else(|_| Url::parse("https://ruffle.local/movie.swf").unwrap());
+        Self::new_with_options(swf_url, None, assets, false)
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub fn new_with_options(
+        swf_url: &str,
+        base_url: Option<&str>,
+        assets: BTreeMap<String, Vec<u8>>,
+        lazy_assets_enabled: bool,
+    ) -> (Self, VirtualNavigatorHandle) {
+        let resolved_base = resolve_virtual_base_url(swf_url, base_url);
         let manifest_sha256 = compute_asset_manifest_sha256(&assets);
         let has_assets = !assets.is_empty();
+        let store = Arc::new(Mutex::new(VirtualAssetStore {
+            assets,
+            failed_assets: BTreeMap::new(),
+            pending_requests: Vec::new(),
+        }));
         let tasks = Arc::new(Mutex::new(VecDeque::new()));
         let handle = VirtualNavigatorHandle {
             tasks: Arc::clone(&tasks),
+            store: Arc::clone(&store),
+            base_url: resolved_base.clone(),
             manifest_sha256,
             has_assets,
+            lazy_assets_enabled,
         };
         (
             Self {
-                base_url,
-                assets: Arc::new(assets),
+                base_url: resolved_base,
+                store,
                 tasks,
+                lazy_assets_enabled,
             },
             handle,
         )
-    }
-
-    fn lookup_asset(&self, raw_url: &str) -> Option<(String, Vec<u8>)> {
-        if let Some(bytes) = self.assets.get(raw_url) {
-            return Some((raw_url.to_string(), bytes.clone()));
-        }
-        if let Ok(resolved) = self.resolve_url(raw_url) {
-            let full = resolved.as_str();
-            if let Some(bytes) = self.assets.get(full) {
-                return Some((full.to_string(), bytes.clone()));
-            }
-            let mut stripped = resolved.clone();
-            stripped.set_query(None);
-            stripped.set_fragment(None);
-            if let Some(bytes) = self.assets.get(stripped.as_str()) {
-                return Some((full.to_string(), bytes.clone()));
-            }
-            let rel_path = stripped.path().trim_start_matches('/');
-            if let Some(bytes) = self.assets.get(rel_path) {
-                return Some((full.to_string(), bytes.clone()));
-            }
-            if let Some((base_dir, _)) = self.base_url.path().rsplit_once('/') {
-                let trimmed_dir = base_dir.trim_start_matches('/');
-                if !trimmed_dir.is_empty()
-                    && let Some(dir_rel) = rel_path.strip_prefix(&format!("{trimmed_dir}/"))
-                    && let Some(bytes) = self.assets.get(dir_rel)
-                {
-                    return Some((full.to_string(), bytes.clone()));
-                }
-            }
-            if let Some(file_name) = rel_path.rsplit('/').next()
-                && !file_name.is_empty()
-            {
-                let suffix = format!("/{file_name}");
-                let mut matched: Option<&Vec<u8>> = None;
-                let mut match_count = 0usize;
-                for (k, v) in self.assets.iter() {
-                    if k == file_name || k.ends_with(&suffix) {
-                        matched = Some(v);
-                        match_count += 1;
-                        if match_count > 1 {
-                            break;
-                        }
-                    }
-                }
-                if match_count == 1
-                    && let Some(bytes) = matched
-                {
-                    return Some((full.to_string(), bytes.clone()));
-                }
-            }
-        }
-        None
     }
 }
 
@@ -4091,28 +4291,71 @@ impl NavigatorBackend for VirtualNavigatorBackend {
     }
 
     fn fetch(&self, request: Request) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
-        if let Some((url, data)) = self.lookup_asset(request.url()) {
+        let raw_url = request.url().to_string();
+        let resolved_url = resolve_url_against(&self.base_url, &raw_url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| raw_url.clone());
+
+        let mut guard = self.store.lock().unwrap();
+        if let Some((url, data)) = lookup_asset_in_map(&guard.assets, &self.base_url, &raw_url)
+            .or_else(|| lookup_asset_in_map(&guard.assets, &self.base_url, &resolved_url))
+        {
             let resp: Box<dyn SuccessResponse> = Box::new(VirtualSuccessResponse {
                 url,
                 data,
                 offset: 0,
             });
-            async_return(Ok(resp))
-        } else {
-            async_return(Err(create_specific_fetch_error(
-                "Virtual asset not found in deterministic bundle",
-                request.url(),
-                "",
-            )))
+            return async_return(Ok(resp));
         }
+
+        if !self.lazy_assets_enabled {
+            return async_return(Err(create_specific_fetch_error(
+                "Virtual asset not found in deterministic bundle",
+                raw_url,
+                "",
+            )));
+        }
+
+        if let Some(err_msg) =
+            lookup_failure_in_map(&guard.failed_assets, &self.base_url, &raw_url).or_else(
+                || lookup_failure_in_map(&guard.failed_assets, &self.base_url, &resolved_url),
+            )
+        {
+            return async_return(Err(create_specific_fetch_error(err_msg, raw_url, "")));
+        }
+
+        if !guard
+            .pending_requests
+            .iter()
+            .any(|req| req.resolved_url == resolved_url)
+        {
+            let method = match request.method() {
+                NavigationMethod::Get => "GET".to_string(),
+                NavigationMethod::Post => "POST".to_string(),
+            };
+            let (body, content_type) = match request.body() {
+                Some((bytes, mime)) => (Some(bytes.clone()), Some(mime.clone())),
+                None => (None, None),
+            };
+            guard.pending_requests.push(PendingAssetRequest {
+                raw_url: raw_url.clone(),
+                resolved_url: resolved_url.clone(),
+                method,
+                body,
+                content_type,
+            });
+        }
+
+        Box::pin(PendingAssetFuture {
+            store: Arc::clone(&self.store),
+            base_url: self.base_url.clone(),
+            raw_url,
+            resolved_url,
+        })
     }
 
     fn resolve_url(&self, url: &str) -> Result<Url, ParseError> {
-        match Url::parse(url) {
-            Ok(parsed) => Ok(parsed),
-            Err(ParseError::RelativeUrlWithoutBase) => self.base_url.join(url),
-            Err(e) => Err(e),
-        }
+        resolve_url_against(&self.base_url, url)
     }
 
     fn spawn_future(&mut self, future: OwnedFuture<(), LoaderError>) {
@@ -5252,5 +5495,57 @@ mod tests {
         // Dropping handle clears vector_caches cleanly as well
         drop(cache_bmp);
         assert!(backend.state.lock().unwrap().vector_caches.is_empty());
+    }
+
+    #[test]
+    fn virtual_navigator_respects_custom_base_url_and_lazy_asset_resolution() {
+        let (nav, handle) = VirtualNavigatorBackend::new_with_options(
+            "https://sitelock.example/games/preloader.swf",
+            Some("https://cdn.example/hw/v1_87"),
+            BTreeMap::new(),
+            true,
+        );
+        // Trailing slash is normalized like upstream Ruffle (`web/src/navigator.rs`).
+        assert_eq!(handle.base_url_str(), "https://cdn.example/hw/v1_87/");
+        assert_eq!(
+            nav.resolve_url("game_e_v1_87_g.swf").unwrap().as_str(),
+            "https://cdn.example/hw/v1_87/game_e_v1_87_g.swf"
+        );
+        assert!(!handle.has_pending_asset_requests());
+
+        // Fetch queues a PendingAssetRequest and stays Pending until provided.
+        let mut fut = nav.fetch(Request::get("game_e_v1_87_g.swf".to_string()));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(handle.has_pending_asset_requests());
+        let pending = handle.pending_asset_requests();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].raw_url, "game_e_v1_87_g.swf");
+        assert_eq!(
+            pending[0].resolved_url,
+            "https://cdn.example/hw/v1_87/game_e_v1_87_g.swf"
+        );
+
+        handle.provide_asset(
+            "https://cdn.example/hw/v1_87/game_e_v1_87_g.swf",
+            b"CWS_DUMMY".to_vec(),
+        );
+        assert!(!handle.has_pending_asset_requests());
+        let resp = match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(r)) => r,
+            _ => panic!("expected PendingAssetFuture to resolve Ok after provide_asset"),
+        };
+        assert_eq!(
+            resp.url(),
+            "https://cdn.example/hw/v1_87/game_e_v1_87_g.swf"
+        );
+
+        // Failing a lazy request resolves deterministically to Err.
+        let mut fail_fut = nav.fetch(Request::get("missing.xml".to_string()));
+        assert!(matches!(fail_fut.as_mut().poll(&mut cx), Poll::Pending));
+        handle.fail_asset("https://cdn.example/hw/v1_87/missing.xml", "404 Not Found");
+        assert!(!handle.has_pending_asset_requests());
+        assert!(matches!(fail_fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     }
 }

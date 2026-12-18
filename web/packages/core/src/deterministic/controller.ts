@@ -65,6 +65,9 @@ import type {
     StepFramesOptions,
     StepUntilOptions,
     StepUntilPredicate,
+    VirtualAssetRequest,
+    VirtualAssetResolver,
+    VirtualAssetResolverResult,
     VirtualTimeSnapshot,
     WasmDetVmInstance,
 } from "./types.js";
@@ -342,6 +345,75 @@ function alignWasmMemoryBytes(byteLen: number): number {
     return Math.ceil(byteLen / WASM_PAGE_BYTES) * WASM_PAGE_BYTES;
 }
 
+interface RawPendingAssetRequest {
+    rawUrl: string;
+    resolvedUrl: string;
+    method: string;
+    body?: number[];
+    contentType?: string;
+}
+
+type LazyAssetFetchOutcome =
+    | { ok: true; data: Uint8Array; url: string }
+    | { ok: false; error: string };
+
+function isPromiseLike<T>(val: unknown): val is PromiseLike<T> {
+    return (
+        val !== null &&
+        (typeof val === "object" || typeof val === "function") &&
+        typeof (val as { then?: unknown }).then === "function"
+    );
+}
+
+function normalizeAssetBytes(
+    raw: Uint8Array | ArrayBuffer | ArrayLike<number>,
+): Uint8Array {
+    if (raw instanceof Uint8Array) {
+        return raw;
+    }
+    if (raw instanceof ArrayBuffer) {
+        return new Uint8Array(raw);
+    }
+    if (ArrayBuffer.isView(raw)) {
+        return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    }
+    return Uint8Array.from(raw);
+}
+
+function normalizeAssetResolverResult(
+    result: VirtualAssetResolverResult,
+): { data: Uint8Array; url?: string } | null {
+    if (result === null || result === undefined) {
+        return null;
+    }
+    if (
+        result instanceof Uint8Array ||
+        result instanceof ArrayBuffer ||
+        ArrayBuffer.isView(result)
+    ) {
+        return { data: normalizeAssetBytes(result as Uint8Array | ArrayBuffer) };
+    }
+    if (
+        typeof result === "object" &&
+        "data" in result &&
+        result.data !== undefined &&
+        result.data !== null
+    ) {
+        const data = normalizeAssetBytes(result.data);
+        return typeof result.url === "string" && result.url.length > 0
+            ? { data, url: result.url }
+            : { data };
+    }
+    if (
+        typeof result === "object" &&
+        "length" in result &&
+        typeof (result as ArrayLike<number>).length === "number"
+    ) {
+        return { data: Uint8Array.from(result as ArrayLike<number>) };
+    }
+    return null;
+}
+
 export class DeterministicController implements DeterministicPlayerAPI {
     #config: DeterminismConfig | null = null;
     #binding: DetVmWasmBinding | null = null;
@@ -349,6 +421,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #vm: WasmDetVmInstance | null = null;
     #swfBytes: Uint8Array | null = null;
     #swfUrl = "";
+    #baseUrl = "";
+    #lazyAssetCache = new Map<string, Uint8Array>();
+    #lazyAssetFailures = new Map<string, string>();
+    #inFlightAssetFetches = new Map<string, Promise<LazyAssetFetchOutcome>>();
+    #resolvingAssetsPromise: Promise<number> | null = null;
     #configParameters: Array<[string, string]> = [];
     #configInitialSols: Array<[string, number[]]> = [];
     #parameters: Array<[string, string]> = [];
@@ -703,6 +780,25 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * Loads a SWF into a freshly instantiated, isolated deterministic WASM VM,
      * preloads to frame 0, and automatically captures the post-preload `T0` baseline.
      */
+    hasAssetResolver(): boolean {
+        return this.#getAssetResolver() !== null;
+    }
+
+    #getAssetResolver(): VirtualAssetResolver | null {
+        return (
+            this.#config?.assetResolver ??
+            this.#config?.assetFetcher ??
+            null
+        );
+    }
+
+    #isLazyAssetsEnabled(cfg: DeterminismConfig | null = this.#config): boolean {
+        if (!cfg) {
+            return false;
+        }
+        return Boolean(cfg.assetResolver || cfg.assetFetcher || cfg.lazyAssets);
+    }
+
     async loadSwf(
         swfBytes: Uint8Array,
         swfUrl: string = "",
@@ -713,6 +809,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             | URLSearchParams
             | string
             | null,
+        baseUrl: string = "",
     ): Promise<void> {
         const bytesCopy = new Uint8Array(swfBytes);
         const solsCopy = initialSols.map(([k, v]): [string, number[]] => [
@@ -720,6 +817,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
             [...v],
         ]);
         const loadParams = normalizeFlashParameters(parameters);
+        const normalizedSwfUrl = swfUrl.trim();
+        const normalizedBaseUrl = baseUrl.trim();
         return this.#runExclusive(async () => {
             if (!this.#config) {
                 throw new Error(
@@ -736,7 +835,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
             );
             this.#parameters = mergedParams;
             this.#swfBytes = bytesCopy;
-            this.#swfUrl = swfUrl;
+            this.#swfUrl = normalizedSwfUrl;
+            this.#baseUrl = normalizedBaseUrl;
+            this.#lazyAssetCache.clear();
+            this.#lazyAssetFailures.clear();
+            this.#inFlightAssetFetches.clear();
             this.#initialSols = mergedSols;
             this.#recordedInputsByFrame.clear();
             this.#recordedCheckpoints = [];
@@ -788,7 +891,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const solsJson =
             initialSols.length > 0 ? JSON.stringify(initialSols) : "";
         const assetsBin = packAssetsBundle(cfg.virtualAssets);
-        const effectiveSwfUrl = cfg.swfUrl ?? this.#swfUrl;
+        const effectiveSwfUrl = (this.#swfUrl || cfg.swfUrl || "").trim();
+        const effectiveBaseUrl = (this.#baseUrl || cfg.baseUrl || "").trim();
+        const lazyAssetsEnabled = this.#isLazyAssetsEnabled(cfg);
         const timezoneOffsetSecs =
             cfg.timezoneOffsetSecs !== undefined &&
             Number.isFinite(cfg.timezoneOffsetSecs)
@@ -820,6 +925,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     assetsBin,
                     paramsJson,
                     normalizedBootCap,
+                    effectiveBaseUrl.length > 0 ? effectiveBaseUrl : undefined,
+                    lazyAssetsEnabled ? true : undefined,
                 );
             } else if (
                 assetsBin.byteLength > 0 &&
@@ -859,6 +966,21 @@ export class DeterministicController implements DeterministicPlayerAPI {
         // trailing `maxTimeoutChecks` argument in `new_with_options`.
         if (typeof this.#vm.set_max_timeout_checks === "function") {
             this.#vm.set_max_timeout_checks(normalizedBootCap ?? 0);
+        }
+        if (
+            typeof this.#vm.has_pending_asset_requests === "function" &&
+            this.#vm.has_pending_asset_requests()
+        ) {
+            this.#drainSyncPendingAssets(this.#vm, suppressObservers);
+            if (
+                this.#vm.has_pending_asset_requests() &&
+                this.#getAssetResolver()
+            ) {
+                await this.#resolvePendingAssetsInternal(suppressObservers);
+            }
+            if (!this.#vm.has_pending_asset_requests()) {
+                this.#vm.prepare_for_snapshot();
+            }
         }
         this.#lastPresentedFrame = -1;
         this.#memoryGrewDuringSyncPreview = false;
@@ -1061,6 +1183,441 @@ export class DeterministicController implements DeterministicPlayerAPI {
         return this.#stepFrameInternal(inputs, options, false);
     }
 
+    /**
+     * Advances 1 deterministic logical frame and awaits any on-demand external
+     * assets queued by `assetResolver` / `assetFetcher` before returning.
+     */
+    async stepFrameAsync(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+    ): Promise<Uint8Array | null> {
+        return this.#runExclusive(async () => {
+            const packet = this.#stepFrameInternal(inputs, options, false);
+            if (
+                this.#vm &&
+                typeof this.#vm.has_pending_asset_requests === "function" &&
+                this.#vm.has_pending_asset_requests() &&
+                this.#getAssetResolver()
+            ) {
+                await this.#resolvePendingAssetsInternal(false);
+            }
+            return packet;
+        });
+    }
+
+    hasPendingAssetRequests(): boolean {
+        return Boolean(this.#vm?.has_pending_asset_requests?.());
+    }
+
+    getPendingAssetRequests(): VirtualAssetRequest[] {
+        if (!this.#vm || typeof this.#vm.pending_asset_requests_json !== "function") {
+            return [];
+        }
+        return this.#parsePendingAssetRequests(this.#vm);
+    }
+
+    provideVirtualAsset(
+        url: string,
+        data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+    ): void {
+        const { vm } = this.#requireReady();
+        const bytes = new Uint8Array(normalizeAssetBytes(data));
+        this.#lazyAssetFailures.delete(url);
+        this.#lazyAssetCache.set(url, bytes);
+        if (typeof vm.provide_virtual_asset === "function") {
+            this.#withHostObserverCallbacks(() => {
+                vm.provide_virtual_asset!(url, bytes);
+            });
+        }
+    }
+
+    failVirtualAsset(
+        url: string,
+        errorMessage: string = "Virtual asset fetch failed",
+    ): void {
+        const { vm } = this.#requireReady();
+        const msg = errorMessage || "Virtual asset fetch failed";
+        this.#lazyAssetFailures.set(url, msg);
+        if (typeof vm.fail_virtual_asset === "function") {
+            this.#withHostObserverCallbacks(() => {
+                vm.fail_virtual_asset!(url, msg);
+            });
+        }
+    }
+
+    async resolvePendingAssets(): Promise<number> {
+        return this.#runExclusive(async () => {
+            return this.#resolvePendingAssetsInternal(false);
+        });
+    }
+
+    #parsePendingAssetRequests(vm: WasmDetVmInstance): VirtualAssetRequest[] {
+        if (typeof vm.pending_asset_requests_json !== "function") {
+            return [];
+        }
+        const rawJson = vm.pending_asset_requests_json();
+        if (!rawJson || rawJson === "[]") {
+            return [];
+        }
+        let parsed: RawPendingAssetRequest[];
+        try {
+            parsed = JSON.parse(rawJson) as RawPendingAssetRequest[];
+        } catch {
+            return [];
+        }
+        const swfUrl =
+            typeof vm.swf_url === "function"
+                ? vm.swf_url()
+                : (this.#swfUrl || this.#config?.swfUrl || "");
+        const baseUrl =
+            typeof vm.base_url === "function"
+                ? vm.base_url()
+                : (this.#baseUrl || this.#config?.baseUrl || swfUrl);
+        return parsed.map((item) => {
+            const req: VirtualAssetRequest = {
+                rawUrl: item.rawUrl,
+                resolvedUrl: item.resolvedUrl,
+                method: item.method,
+                baseUrl,
+                swfUrl,
+            };
+            if (Array.isArray(item.body)) {
+                req.body = Uint8Array.from(item.body);
+            }
+            if (typeof item.contentType === "string") {
+                req.contentType = item.contentType;
+            }
+            return req;
+        });
+    }
+
+    #applyAssetOutcome(
+        vm: WasmDetVmInstance,
+        resolvedUrl: string,
+        outcome: LazyAssetFetchOutcome,
+        suppressObservers: boolean,
+    ): void {
+        const deliver = (): void => {
+            if (outcome.ok) {
+                vm.provide_virtual_asset?.(outcome.url, outcome.data);
+                if (outcome.url !== resolvedUrl) {
+                    vm.provide_virtual_asset?.(resolvedUrl, outcome.data);
+                }
+            } else {
+                vm.fail_virtual_asset?.(resolvedUrl, outcome.error);
+            }
+        };
+        if (suppressObservers) {
+            this.#withHostObserverCallbacksSuppressed(deliver);
+        } else {
+            this.#withHostObserverCallbacks(deliver);
+        }
+    }
+
+    /**
+     * Synchronously fulfills any pending lazy asset requests that are already
+     * in `#lazyAssetCache` / `#lazyAssetFailures` (zero-latency rollback & seek)
+     * or answered synchronously by a non-Promise `assetResolver`. If the resolver
+     * returns a Promise, deduplicates and tracks it in `#inFlightAssetFetches`
+     * without invoking the resolver a second time.
+     */
+    #drainSyncPendingAssets(
+        vm: WasmDetVmInstance,
+        suppressObservers: boolean,
+    ): number {
+        if (
+            typeof vm.has_pending_asset_requests !== "function" ||
+            !vm.has_pending_asset_requests()
+        ) {
+            return 0;
+        }
+        const resolver = this.#getAssetResolver();
+        let resolvedTotal = 0;
+        for (let round = 0; round < 16; round++) {
+            if (!vm.has_pending_asset_requests()) {
+                break;
+            }
+            const pending = this.#parsePendingAssetRequests(vm);
+            if (pending.length === 0) {
+                break;
+            }
+            let madeProgress = false;
+            for (const req of pending) {
+                const key = req.resolvedUrl;
+                const cached = this.#lazyAssetCache.get(key);
+                if (cached) {
+                    this.#applyAssetOutcome(
+                        vm,
+                        key,
+                        { ok: true, data: cached, url: key },
+                        suppressObservers,
+                    );
+                    resolvedTotal++;
+                    madeProgress = true;
+                    continue;
+                }
+                const failedMsg = this.#lazyAssetFailures.get(key);
+                if (failedMsg !== undefined) {
+                    this.#applyAssetOutcome(
+                        vm,
+                        key,
+                        { ok: false, error: failedMsg },
+                        suppressObservers,
+                    );
+                    resolvedTotal++;
+                    madeProgress = true;
+                    continue;
+                }
+                if (!resolver || this.#inFlightAssetFetches.has(key)) {
+                    continue;
+                }
+                try {
+                    const maybe = resolver(key, req);
+                    if (isPromiseLike<VirtualAssetResolverResult>(maybe)) {
+                        const wrapped = Promise.resolve(maybe)
+                            .then((res): LazyAssetFetchOutcome => {
+                                const normalized =
+                                    normalizeAssetResolverResult(res);
+                                if (!normalized) {
+                                    const err = `Asset resolver returned no data for ${key}`;
+                                    this.#lazyAssetFailures.set(key, err);
+                                    return { ok: false, error: err };
+                                }
+                                const copy = new Uint8Array(normalized.data);
+                                const finalUrl = normalized.url ?? key;
+                                this.#lazyAssetFailures.delete(key);
+                                this.#lazyAssetCache.set(key, copy);
+                                if (finalUrl !== key) {
+                                    this.#lazyAssetCache.set(finalUrl, copy);
+                                }
+                                return { ok: true, data: copy, url: finalUrl };
+                            })
+                            .catch((err): LazyAssetFetchOutcome => {
+                                const msg =
+                                    err instanceof Error
+                                        ? err.message
+                                        : String(err);
+                                this.#lazyAssetFailures.set(key, msg);
+                                return { ok: false, error: msg };
+                            })
+                            .finally(() => {
+                                this.#inFlightAssetFetches.delete(key);
+                            });
+                        this.#inFlightAssetFetches.set(key, wrapped);
+                    } else {
+                        const normalized = normalizeAssetResolverResult(maybe);
+                        if (!normalized) {
+                            const err = `Asset resolver returned no data for ${key}`;
+                            this.#lazyAssetFailures.set(key, err);
+                            this.#applyAssetOutcome(
+                                vm,
+                                key,
+                                { ok: false, error: err },
+                                suppressObservers,
+                            );
+                        } else {
+                            const copy = new Uint8Array(normalized.data);
+                            const finalUrl = normalized.url ?? key;
+                            this.#lazyAssetFailures.delete(key);
+                            this.#lazyAssetCache.set(key, copy);
+                            if (finalUrl !== key) {
+                                this.#lazyAssetCache.set(finalUrl, copy);
+                            }
+                            this.#applyAssetOutcome(
+                                vm,
+                                key,
+                                { ok: true, data: copy, url: finalUrl },
+                                suppressObservers,
+                            );
+                        }
+                        resolvedTotal++;
+                        madeProgress = true;
+                    }
+                } catch (err) {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    this.#lazyAssetFailures.set(key, msg);
+                    this.#applyAssetOutcome(
+                        vm,
+                        key,
+                        { ok: false, error: msg },
+                        suppressObservers,
+                    );
+                    resolvedTotal++;
+                    madeProgress = true;
+                }
+            }
+            if (!madeProgress) {
+                break;
+            }
+        }
+        return resolvedTotal;
+    }
+
+    async #resolvePendingAssetsInternal(
+        suppressObservers: boolean = false,
+    ): Promise<number> {
+        const vm = this.#vm;
+        if (
+            !vm ||
+            typeof vm.has_pending_asset_requests !== "function" ||
+            !vm.has_pending_asset_requests()
+        ) {
+            return 0;
+        }
+        const resolver = this.#getAssetResolver();
+        let resolvedTotal = this.#drainSyncPendingAssets(vm, suppressObservers);
+
+        for (let round = 0; round < 32; round++) {
+            this.#assertNotDestroyed();
+            const curVm = this.#vm;
+            if (
+                !curVm ||
+                typeof curVm.has_pending_asset_requests !== "function" ||
+                !curVm.has_pending_asset_requests()
+            ) {
+                break;
+            }
+            const pending = this.#parsePendingAssetRequests(curVm);
+            if (pending.length === 0) {
+                break;
+            }
+            const tasks: Array<
+                Promise<{ key: string; outcome: LazyAssetFetchOutcome }>
+            > = [];
+            for (const req of pending) {
+                const key = req.resolvedUrl;
+                const cached = this.#lazyAssetCache.get(key);
+                if (cached) {
+                    tasks.push(
+                        Promise.resolve({
+                            key,
+                            outcome: { ok: true, data: cached, url: key },
+                        }),
+                    );
+                    continue;
+                }
+                const failedMsg = this.#lazyAssetFailures.get(key);
+                if (failedMsg !== undefined) {
+                    tasks.push(
+                        Promise.resolve({
+                            key,
+                            outcome: { ok: false, error: failedMsg },
+                        }),
+                    );
+                    continue;
+                }
+                let inFlight = this.#inFlightAssetFetches.get(key);
+                if (!inFlight) {
+                    if (!resolver) {
+                        continue;
+                    }
+                    inFlight = Promise.resolve()
+                        .then(() => resolver(key, req))
+                        .then((res): LazyAssetFetchOutcome => {
+                            const normalized =
+                                normalizeAssetResolverResult(res);
+                            if (!normalized) {
+                                const err = `Asset resolver returned no data for ${key}`;
+                                this.#lazyAssetFailures.set(key, err);
+                                return { ok: false, error: err };
+                            }
+                            const copy = new Uint8Array(normalized.data);
+                            const finalUrl = normalized.url ?? key;
+                            this.#lazyAssetFailures.delete(key);
+                            this.#lazyAssetCache.set(key, copy);
+                            if (finalUrl !== key) {
+                                this.#lazyAssetCache.set(finalUrl, copy);
+                            }
+                            return { ok: true, data: copy, url: finalUrl };
+                        })
+                        .catch((err): LazyAssetFetchOutcome => {
+                            const msg =
+                                err instanceof Error
+                                    ? err.message
+                                    : String(err);
+                            this.#lazyAssetFailures.set(key, msg);
+                            return { ok: false, error: msg };
+                        })
+                        .finally(() => {
+                            this.#inFlightAssetFetches.delete(key);
+                        });
+                    this.#inFlightAssetFetches.set(key, inFlight);
+                }
+                tasks.push(inFlight.then((outcome) => ({ key, outcome })));
+            }
+            if (tasks.length === 0) {
+                break;
+            }
+            const outcomes = await Promise.all(tasks);
+            this.#assertNotDestroyed();
+            const targetVm = this.#vm;
+            if (!targetVm) {
+                break;
+            }
+            for (const { key, outcome } of outcomes) {
+                this.#applyAssetOutcome(
+                    targetVm,
+                    key,
+                    outcome,
+                    suppressObservers,
+                );
+                resolvedTotal++;
+            }
+            resolvedTotal += this.#drainSyncPendingAssets(
+                targetVm,
+                suppressObservers,
+            );
+        }
+
+        // Capture a deferred auto-checkpoint if the frame that triggered this lazy load
+        // landed on a checkpoint interval boundary.
+        const finalVm = this.#vm;
+        if (
+            resolvedTotal > 0 &&
+            finalVm &&
+            !finalVm.has_pending_asset_requests?.() &&
+            this.#checkpointIntervalFrames > 0 &&
+            this.#baselineT0
+        ) {
+            const frameNow = finalVm.frame_index();
+            if (
+                frameNow > 0 &&
+                frameNow > this.#suppressAutoCheckpointUntilFrame &&
+                frameNow % this.#checkpointIntervalFrames === 0 &&
+                !this.#recordedCheckpoints.some(
+                    (cp) => cp.frameIndex === frameNow,
+                )
+            ) {
+                this.captureReplayCheckpoint();
+            }
+        }
+        return resolvedTotal;
+    }
+
+    #triggerBackgroundAssetResolution(): void {
+        if (
+            this.#resolvingAssetsPromise !== null ||
+            this.#destroyed ||
+            !this.#getAssetResolver()
+        ) {
+            return;
+        }
+        const promise = this.#runExclusive(async () => {
+            return this.#resolvePendingAssetsInternal(false);
+        })
+            .catch((error) => {
+                this.#emit("error", { error, context: "assetResolver" });
+                return 0;
+            })
+            .finally(() => {
+                if (this.#resolvingAssetsPromise === promise) {
+                    this.#resolvingAssetsPromise = null;
+                }
+            });
+        this.#resolvingAssetsPromise = promise;
+    }
+
     #stepFrameInternal(
         inputs?: ReplayInputEvent[],
         options?: StepFrameOptions,
@@ -1165,8 +1722,19 @@ export class DeterministicController implements DeterministicPlayerAPI {
             }
         }
 
-        const frameAfter = vm.frame_index();
         if (
+            typeof vm.has_pending_asset_requests === "function" &&
+            vm.has_pending_asset_requests()
+        ) {
+            this.#drainSyncPendingAssets(vm, internalResim);
+        }
+
+        const frameAfter = vm.frame_index();
+        const hasPendingAssetsAfterStep =
+            typeof vm.has_pending_asset_requests === "function" &&
+            vm.has_pending_asset_requests();
+        if (
+            !hasPendingAssetsAfterStep &&
             this.#checkpointIntervalFrames > 0 &&
             this.#baselineT0 &&
             frameAfter > 0 &&
@@ -1396,6 +1964,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                   timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
                   parameters: this.#parameters,
                   swfUrl: customSwfUrl,
+                  baseUrl: this.#customBaseUrlForEnvelope(),
                   maxTimeoutChecks: this.#config.maxTimeoutChecks,
                   compression,
               })
@@ -1420,6 +1989,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
             parameters: this.#parameters,
             swfUrl: customSwfUrl,
+            baseUrl: this.#customBaseUrlForEnvelope(),
             maxTimeoutChecks: this.#config.maxTimeoutChecks,
         });
         });
@@ -1482,12 +2052,20 @@ export class DeterministicController implements DeterministicPlayerAPI {
             );
             const desiredSwfUrl =
                 header.swf_url ?? recipeHeader?.swf_url ?? undefined;
+            const desiredBaseUrl =
+                header.base_url ?? recipeHeader?.base_url ?? undefined;
             const canonicalSwfUrl = `https://ruffle.det/${currentSha}/movie.swf`;
             const currentEffectiveSwfUrl =
-                (this.#config?.swfUrl ?? this.#swfUrl).trim() ||
+                (this.#swfUrl || this.#config?.swfUrl || "").trim() ||
                 canonicalSwfUrl;
             const desiredEffectiveSwfUrl =
                 (desiredSwfUrl ?? "").trim() || canonicalSwfUrl;
+            const currentEffectiveBaseUrl = (
+                this.#baseUrl ||
+                this.#config?.baseUrl ||
+                ""
+            ).trim();
+            const desiredEffectiveBaseUrl = (desiredBaseUrl ?? "").trim();
             const rawDesiredCap =
                 header.max_timeout_checks ??
                 recipeHeader?.max_timeout_checks ??
@@ -1504,6 +2082,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     desiredMaxTimeoutChecks ||
                 !parametersEqual(this.#parameters, desiredParams) ||
                 currentEffectiveSwfUrl !== desiredEffectiveSwfUrl ||
+                currentEffectiveBaseUrl !== desiredEffectiveBaseUrl ||
                 !solsEqual(this.#initialSols, desiredInitialSols);
 
             const currentBuildId = this.#wasmBuildId;
@@ -1578,6 +2157,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         } else {
                             delete syncedConfig.swfUrl;
                         }
+                        if (desiredBaseUrl && desiredBaseUrl.trim().length > 0) {
+                            syncedConfig.baseUrl = desiredBaseUrl;
+                        } else {
+                            delete syncedConfig.baseUrl;
+                        }
                         if (desiredMaxTimeoutChecks !== undefined) {
                             syncedConfig.maxTimeoutChecks =
                                 desiredMaxTimeoutChecks;
@@ -1585,6 +2169,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             delete syncedConfig.maxTimeoutChecks;
                         }
                         this.#swfUrl = "";
+                        this.#baseUrl = "";
                         this.#config = syncedConfig;
                         this.#parameters = desiredParams;
                         this.#initialSols = desiredInitialSols;
@@ -1783,12 +2368,17 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * as a compressed `RFRP` v1 blob in pure JS (allocates 0 bytes in WASM linear memory).
      */
     #customSwfUrlForEnvelope(): string | undefined {
-        const effective = (this.#config?.swfUrl ?? this.#swfUrl).trim();
+        const effective = (this.#swfUrl || this.#config?.swfUrl || "").trim();
         if (!effective || !this.#swfSha256Hex) {
             return undefined;
         }
         const canonical = `https://ruffle.det/${this.#swfSha256Hex}/movie.swf`;
         return effective !== canonical ? effective : undefined;
+    }
+
+    #customBaseUrlForEnvelope(): string | undefined {
+        const effective = (this.#baseUrl || this.#config?.baseUrl || "").trim();
+        return effective.length > 0 ? effective : undefined;
     }
 
     async exportReplay(options?: ExportReplayOptions): Promise<Uint8Array> {
@@ -1839,6 +2429,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             timezoneOffsetSecs: this.#config.timezoneOffsetSecs,
             parameters: this.#parameters,
             swfUrl: this.#customSwfUrlForEnvelope(),
+            baseUrl: this.#customBaseUrlForEnvelope(),
             maxTimeoutChecks: this.#config.maxTimeoutChecks,
             compression,
         });
@@ -1947,6 +2538,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     } {
         const prevConfig = this.#config ? { ...this.#config } : null;
         const prevSwfUrl = this.#swfUrl;
+        const prevBaseUrl = this.#baseUrl;
         const prevHistoryStartFrame = this.#historyStartFrame;
         const prevParameters = this.#parameters.map(
             ([k, v]): [string, string] => [k, v],
@@ -2009,6 +2601,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 restored = true;
                 this.#config = prevConfig;
                 this.#swfUrl = prevSwfUrl;
+                this.#baseUrl = prevBaseUrl;
                 this.#historyStartFrame = prevHistoryStartFrame;
                 this.#parameters = prevParameters;
                 this.#movieMetadata = prevMetadata;
@@ -2224,7 +2817,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 !hasBetterForwardCp
             ) {
                 this.#clearRollbackRing();
-                this.#stepReplayRangeFast(
+                await this.#stepReplayRangeAsync(
                     curActiveFrame,
                     clamped,
                     this.#replayEventsMap,
@@ -2337,7 +2930,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             bestFrame,
                         );
 
-                        this.#stepReplayRangeFast(
+                        await this.#stepReplayRangeAsync(
                             bestFrame,
                             clamped,
                             this.#replayEventsMap,
@@ -2655,7 +3248,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#suppressAutoCheckpointUntilFrame = normalizedTarget;
                 try {
                     if (!renderIntermediate) {
-                        this.#stepReplayRangeFast(
+                        await this.#stepReplayRangeAsync(
                             startFrame,
                             currentFrame,
                             this.#recordedInputsByFrame,
@@ -2675,6 +3268,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 },
                                 true,
                             );
+                            if (
+                                this.#vm?.has_pending_asset_requests?.() &&
+                                this.#getAssetResolver()
+                            ) {
+                                await this.#resolvePendingAssetsInternal(true);
+                            }
                         }
                     }
                 } finally {
@@ -2971,6 +3570,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 },
                                 true,
                             );
+                            if (
+                                this.#vm?.has_pending_asset_requests?.() &&
+                                this.#getAssetResolver()
+                            ) {
+                                await this.#resolvePendingAssetsInternal(true);
+                            }
                         }
                     } finally {
                         this.#suppressAutoCheckpointUntilFrame = -1;
@@ -3221,6 +3826,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             renderLastOnly &&
             !hasFrameListeners &&
             !needsLegacyOobDrain &&
+            !this.#isLazyAssetsEnabled() &&
             steps >= 2 &&
             this.#vm &&
             typeof this.#vm.step_frames_batch === "function"
@@ -3358,6 +3964,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         { render: renderLastOnly ? isLast : true, playAudio },
                         false,
                     );
+                    if (
+                        this.#vm?.has_pending_asset_requests?.() &&
+                        this.#getAssetResolver()
+                    ) {
+                        await this.#resolvePendingAssetsInternal(false);
+                    }
                 }
                 return this.frameIndex;
             }
@@ -3385,6 +3997,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     { render: !renderLastOnly, playAudio },
                     false,
                 );
+                if (
+                    this.#vm?.has_pending_asset_requests?.() &&
+                    this.#getAssetResolver()
+                ) {
+                    await this.#resolvePendingAssetsInternal(false);
+                }
                 stepped++;
                 if (targetOrPredicate(makeCtx())) {
                     break;
@@ -3557,9 +4175,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#rafId = null;
                 return;
             }
-            if (this.#inFlightOps > 0) {
-                // Pause stepping while an async VM transition is active so rAF never
-                // mutates WASM RAM or host logs across an `await` boundary.
+            if (
+                this.#inFlightOps > 0 ||
+                this.#resolvingAssetsPromise !== null
+            ) {
+                // Pause stepping while an async VM transition or lazy asset fetch is
+                // active so rAF never mutates WASM RAM or advances past an unresolved asset.
                 this.#accumulatorMs = 0;
                 this.#rafId = requestAnimationFrame(tick);
                 return;
@@ -3656,6 +4277,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 isLastStep,
                             );
                         }
+                        if (this.#vm?.has_pending_asset_requests?.()) {
+                            this.#accumulatorMs = 0;
+                            this.#triggerBackgroundAssetResolution();
+                            break;
+                        }
                     }
                     // Prevent accumulator spiral when falling behind at high playback speeds
                     // or on slow devices by capping leftover debt to 1 frame.
@@ -3747,6 +4373,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
         } else {
             delete cfg.swfUrl;
         }
+        if (replay.base_url && replay.base_url.trim().length > 0) {
+            cfg.baseUrl = replay.base_url;
+        } else {
+            delete cfg.baseUrl;
+        }
         const normalizedReplayCap = normalizeMaxTimeoutChecks(
             replay.max_timeout_checks,
         );
@@ -3762,9 +4393,15 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const prevEffectiveFps = this.#vm ? this.#vm.effective_fps() : NaN;
         const canonicalSwfUrl = `https://ruffle.det/${this.#swfSha256Hex}/movie.swf`;
         const prevEffectiveSwfUrl =
-            (prevCfg?.swfUrl ?? this.#swfUrl).trim() || canonicalSwfUrl;
+            (this.#swfUrl || prevCfg?.swfUrl || "").trim() || canonicalSwfUrl;
         const nextEffectiveSwfUrl =
             (cfg.swfUrl ?? "").trim() || canonicalSwfUrl;
+        const prevEffectiveBaseUrl = (
+            this.#baseUrl ||
+            prevCfg?.baseUrl ||
+            ""
+        ).trim();
+        const nextEffectiveBaseUrl = (cfg.baseUrl ?? "").trim();
         const canReuseBaselineT0 =
             this.#vm !== null &&
             this.#binding !== null &&
@@ -3782,9 +4419,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 (cfg.maxTimeoutChecks ?? undefined) &&
             parametersEqual(this.#parameters, nextParams) &&
             prevEffectiveSwfUrl === nextEffectiveSwfUrl &&
+            prevEffectiveBaseUrl === nextEffectiveBaseUrl &&
             solsEqual(this.#initialSols, nextInitialSols);
 
         this.#swfUrl = "";
+        this.#baseUrl = "";
         this.#config = cfg;
         this.#parameters = nextParams;
         this.#initialSols = nextInitialSols;
@@ -3812,7 +4451,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             0,
             Math.min(targetFrame, replay.total_frames),
         );
-        this.#stepReplayRangeFast(
+        await this.#stepReplayRangeAsync(
             0,
             clampedTarget,
             evMap,
@@ -3881,6 +4520,65 @@ export class DeterministicController implements DeterministicPlayerAPI {
      * FFI overhead and intermediate per-frame hash recomputations while preserving
      * bit-exact memory, host event logs, rollback slots, and checkpoints.
      */
+    async #stepReplayRangeAsync(
+        startFrame: number,
+        endFrame: number,
+        eventsMap: Map<number, ReplayInputEvent[]> | null,
+        renderLast: boolean,
+        playAudio: boolean,
+        internalResim: boolean,
+        useWasmBatch: boolean = false,
+        recordRollback: boolean = true,
+    ): Promise<void> {
+        if (endFrame <= startFrame) {
+            return;
+        }
+        if (!this.#isLazyAssetsEnabled()) {
+            this.#stepReplayRangeFast(
+                startFrame,
+                endFrame,
+                eventsMap,
+                renderLast,
+                playAudio,
+                internalResim,
+                useWasmBatch,
+                recordRollback,
+            );
+            return;
+        }
+        const sameInputsMap = eventsMap === this.#recordedInputsByFrame;
+        for (let f = startFrame; f < endFrame; f++) {
+            const evs = eventsMap?.get(f) ?? [];
+            if (!sameInputsMap) {
+                if (evs.length > 0) {
+                    this.#recordedInputsByFrame.set(f, [...evs]);
+                } else if (this.#recordedInputsByFrame.size > 0) {
+                    this.#recordedInputsByFrame.delete(f);
+                }
+            }
+            const isLast = f + 1 === endFrame;
+            const prevCap = this.#rollbackCapacity;
+            if (!recordRollback) {
+                this.#rollbackCapacity = 0;
+            }
+            try {
+                this.#stepFrameInternal(
+                    evs,
+                    { render: isLast && renderLast, playAudio },
+                    internalResim,
+                );
+            } finally {
+                this.#rollbackCapacity = prevCap;
+            }
+            if (
+                this.#vm?.has_pending_asset_requests?.() &&
+                this.#getAssetResolver()
+            ) {
+                await this.#resolvePendingAssetsInternal(internalResim);
+            }
+        }
+    }
+
     #stepReplayRangeFast(
         startFrame: number,
         endFrame: number,
@@ -3941,6 +4639,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             ? JSON.stringify(evs!.map(stripPlayerId))
                             : "[]";
                         packet = vm.step_frame(inputsJson, doRender);
+                    }
+                    if (
+                        typeof vm.has_pending_asset_requests === "function" &&
+                        vm.has_pending_asset_requests()
+                    ) {
+                        this.#drainSyncPendingAssets(vm, internalResim);
                     }
                     const frameAfter = vm.frame_index();
                     if (
@@ -4373,6 +5077,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#loadedReplay = null;
         this.#loadedReplayCheckpointDeltas = [];
         this.#replayEventsMap.clear();
+        this.#lazyAssetCache.clear();
+        this.#lazyAssetFailures.clear();
+        this.#inFlightAssetFetches.clear();
+        this.#resolvingAssetsPromise = null;
     }
 
     destroy(): void {

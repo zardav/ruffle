@@ -129,14 +129,21 @@ export class RufflePlayerElement
     }
 
     async load(
-        options: string | URLLoadOptions | DataLoadOptions,
+        options:
+            | string
+            | URLLoadOptions
+            | DataLoadOptions
+            | (DataLoadOptions & { url?: string }),
         isPolyfillElement: boolean = false,
     ): Promise<void> {
         if (this._detHost.active) {
             await this._detHost.load(options);
             return;
         }
-        await this.#inner.load(options, isPolyfillElement);
+        await this.#inner.load(
+            options as string | URLLoadOptions | DataLoadOptions,
+            isPolyfillElement,
+        );
     }
 
     play(): void {

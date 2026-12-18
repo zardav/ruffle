@@ -76,7 +76,13 @@ export interface PlayerV1 extends DeterministicPlayerAPI {
      * The options will be defaulted by the {@link config} field, which itself
      * is defaulted by a global `window.RufflePlayer.config`.
      */
-    load(options: string | URLLoadOptions | DataLoadOptions): Promise<void>;
+    load(
+        options:
+            | string
+            | URLLoadOptions
+            | DataLoadOptions
+            | (DataLoadOptions & { url?: string }),
+    ): Promise<void>;
 
     /**
      * Returns the master volume of the player.

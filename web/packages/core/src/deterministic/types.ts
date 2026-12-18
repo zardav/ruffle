@@ -3,6 +3,39 @@
  * cross-machine portable save states, virtual asset bundles, and rollback frame stepping.
  */
 
+export interface VirtualAssetRequest {
+    /** Original URL string requested by the SWF (may be relative). */
+    rawUrl: string;
+    /** Resolved URL computed against the active `baseUrl` / `swfUrl`. */
+    resolvedUrl: string;
+    /** HTTP method (`"GET"` or `"POST"`). */
+    method: string;
+    /** Optional POST body bytes, if present. */
+    body?: Uint8Array;
+    /** Optional MIME content-type for the POST body, if present. */
+    contentType?: string;
+    /** Active base URL used to resolve relative sub-asset paths. */
+    baseUrl: string;
+    /** Active canonical or custom SWF URL. */
+    swfUrl: string;
+}
+
+export type VirtualAssetResolverResult =
+    | Uint8Array
+    | ArrayBuffer
+    | ArrayLike<number>
+    | {
+          data: Uint8Array | ArrayBuffer | ArrayLike<number>;
+          url?: string;
+      }
+    | null
+    | undefined;
+
+export type VirtualAssetResolver = (
+    url: string,
+    request: VirtualAssetRequest,
+) => VirtualAssetResolverResult | Promise<VirtualAssetResolverResult>;
+
 export interface DeterminismConfig {
     /** Explicit 64-bit PRNG seed for AVM1/AVM2 Math.random() & crypto.generateRandomBytes(). */
     seed: bigint;
@@ -46,6 +79,25 @@ export interface DeterminismConfig {
      * multi-SWF `Loader`/`loadMovie` and `URLLoader` requests.
      */
     virtualAssets?: Record<string, Uint8Array>;
+    /**
+     * Optional on-demand external asset resolver for multi-file SWFs (`Loader`/`loadMovie`
+     * and `URLLoader`) that fetch secondary `.swf`/`.xml`/`.dat` files lazily instead of
+     * pre-packing them upfront into `virtualAssets`.
+     *
+     * Live playback pauses frame progression while async fetches are in flight and caches
+     * resolved bytes on the host so every peer and rollback resimulation delivers the
+     * asset at the exact same deterministic logical frame boundary.
+     */
+    assetResolver?: VirtualAssetResolver;
+    /** Alias for `assetResolver`. */
+    assetFetcher?: VirtualAssetResolver;
+    /**
+     * Enables host-driven lazy external asset queuing even when no `assetResolver`
+     * callback is provided (useful when manually polling `getPendingAssetRequests()`
+     * and calling `provideVirtualAsset()` / `failVirtualAsset()`). Automatically
+     * enabled whenever `assetResolver` or `assetFetcher` is configured.
+     */
+    lazyAssets?: boolean;
     /** Optional JSON-serializable replay metadata stored in TLV tag `0x0002`. */
     replayMetadata?: Record<string, unknown>;
     /**
@@ -55,6 +107,11 @@ export interface DeterminismConfig {
      * `T0` baselines and `.sol` SharedObject storage keys.
      */
     swfUrl?: string;
+    /**
+     * Optional base URL used to resolve relative sub-asset paths in `Loader`/`URLLoader`
+     * (mirrors stock Ruffle's `base` option). Persisted in `RFRP`/`RFSS` TLV tag `0x000A`.
+     */
+    baseUrl?: string;
     /**
      * Fixed virtual UTC timezone offset in seconds for `Date.getTimezoneOffset()`
      * (default `0` = UTC). Persisted in `RFRP`/`RFSS` TLV tag `0x0006`.
@@ -149,6 +206,7 @@ export interface SaveStateHeader {
     timezone_offset_secs?: number | null;
     parameters?: Array<[string, string]>;
     swf_url?: string | null;
+    base_url?: string | null;
     max_timeout_checks?: number | null;
     raw_mem_len: number;
     state_hash: string;
@@ -183,6 +241,7 @@ export interface ReplayHeader {
     timezone_offset_secs?: number | null;
     parameters?: Array<[string, string]>;
     swf_url?: string | null;
+    base_url?: string | null;
     max_timeout_checks?: number | null;
     total_frames: number;
     event_count: number;
@@ -428,6 +487,13 @@ export interface WasmDetVmInstance {
     bitmap_count?(): number;
     virtual_elapsed_ms?(): number;
     virtual_epoch_ms?(): number;
+    swf_url?(): string;
+    base_url?(): string;
+    explicit_base_url?(): string | undefined;
+    has_pending_asset_requests?(): boolean;
+    pending_asset_requests_json?(): string;
+    provide_virtual_asset?(url: string, bytes: Uint8Array): void;
+    fail_virtual_asset?(url: string, errorMessage: string): void;
     free(): void;
 }
 
@@ -469,6 +535,8 @@ export interface WasmDetVmConstructor {
         assetsBin: Uint8Array,
         parametersJson: string,
         maxTimeoutChecks?: number | undefined,
+        baseUrl?: string | undefined,
+        lazyAssets?: boolean | undefined,
     ): WasmDetVmInstance;
 }
 
@@ -498,6 +566,18 @@ export interface DeterministicPlayerAPI {
         inputs?: ReplayInputEvent[],
         options?: StepFrameOptions,
     ): Uint8Array | null;
+    stepFrameAsync(
+        inputs?: ReplayInputEvent[],
+        options?: StepFrameOptions,
+    ): Promise<Uint8Array | null>;
+    hasPendingAssetRequests(): boolean;
+    getPendingAssetRequests(): VirtualAssetRequest[];
+    resolvePendingAssets(): Promise<number>;
+    provideVirtualAsset(
+        url: string,
+        data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+    ): void;
+    failVirtualAsset(url: string, errorMessage?: string): void;
     saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array>;
     loadStateDelta(blob: Uint8Array): Promise<LoadStateResult>;
     getStateHash(): string;

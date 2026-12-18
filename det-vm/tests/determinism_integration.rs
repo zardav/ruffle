@@ -1800,3 +1800,104 @@ fn interleaved_avm1_vms_have_isolated_property_ids() {
     assert_eq!(vm_a.last_render_digest(), vm_solo.last_render_digest());
     assert_eq!(vm_b.last_render_digest(), vm_solo.last_render_digest());
 }
+
+#[test]
+fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
+    let parent_swf = repo_swf("avm1/loadmovie/test.swf");
+    let child_swf = repo_swf("avm1/loadmovie/target.swf");
+    let swf_url = "https://sitelock.example.test/games/hw/preloader.swf";
+    let base_url = "https://cdn.example.test/hw/assets";
+    let cfg = DeterministicConfig::new(0x4C41_5A59, 1_700_000_000_000).with_fixed_fps(Some(30.0));
+
+    let mut vm = DeterministicVm::new_with_full_options(
+        &parent_swf,
+        swf_url,
+        Some(base_url),
+        cfg,
+        Vec::new(),
+        BTreeMap::new(),
+        true,
+        Vec::new(),
+        "build-lazy".into(),
+        "commit-lazy".into(),
+    )
+    .expect("boot lazy vm");
+    vm.set_capture_traces(true);
+    assert_eq!(vm.swf_url(), swf_url);
+    assert_eq!(vm.base_url(), Some(base_url));
+    assert_eq!(vm.effective_base_url(), "https://cdn.example.test/hw/assets/");
+
+    let mut resolved_urls = Vec::new();
+    let mut traces = Vec::new();
+    for _ in 0..8 {
+        vm.step_frame(&[], true);
+        while vm.has_pending_asset_requests() {
+            for req in vm.pending_asset_requests() {
+                resolved_urls.push(req.resolved_url.clone());
+                assert_eq!(
+                    req.resolved_url,
+                    "https://cdn.example.test/hw/assets/target.swf"
+                );
+                vm.provide_virtual_asset(&req.resolved_url, &child_swf);
+            }
+        }
+        traces.extend(vm.drain_traces());
+    }
+    assert_eq!(
+        resolved_urls,
+        vec!["https://cdn.example.test/hw/assets/target.swf".to_string()],
+        "child SWF must be resolved lazily against custom base_url"
+    );
+    assert!(
+        traces.iter().any(|t| t.contains("Child movie loaded!")),
+        "expected child SWF trace after lazy provide_virtual_asset, got: {traces:?}"
+    );
+
+    // Export RFRP and RFSS and verify TLV_BASE_URL (0x000A) persists and restores.
+    let rep_env = vm.export_replay_envelope();
+    assert_eq!(rep_env.swf_url(), Some(swf_url));
+    assert_eq!(rep_env.base_url(), Some(base_url));
+    let rep_bytes = rep_env.encode().expect("encode replay");
+    let rep_dec = ReplayEnvelope::decode(&rep_bytes).expect("decode replay");
+    assert_eq!(rep_dec.base_url(), Some(base_url));
+
+    let save_env = vm
+        .export_save_state_envelope(None, 0, None)
+        .expect("export save");
+    assert_eq!(save_env.swf_url(), Some(swf_url));
+    assert_eq!(save_env.base_url(), Some(base_url));
+    let save_bytes = save_env.encode().expect("encode save");
+    let save_dec = SaveStateEnvelope::decode(&save_bytes).expect("decode save");
+    assert_eq!(save_dec.base_url(), Some(base_url));
+
+    // Rebuilding with pre-packed assets keyed under the custom base_url restores base_url cleanly.
+    let mut assets = BTreeMap::new();
+    assets.insert(
+        "https://cdn.example.test/hw/assets/target.swf".to_string(),
+        child_swf,
+    );
+    let rebuilt_rep = DeterministicVm::rebuild_from_replay_with_assets(
+        &parent_swf,
+        "",
+        &rep_dec,
+        8,
+        assets.clone(),
+        "build-lazy".into(),
+        "commit-lazy".into(),
+    )
+    .expect("rebuild from replay with base_url");
+    assert_eq!(rebuilt_rep.swf_url(), swf_url);
+    assert_eq!(rebuilt_rep.base_url(), Some(base_url));
+
+    let rebuilt_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
+        &parent_swf,
+        "",
+        &save_dec,
+        assets,
+        "build-lazy".into(),
+        "commit-lazy".into(),
+    )
+    .expect("rebuild from save recipe with base_url");
+    assert_eq!(rebuilt_save.swf_url(), swf_url);
+    assert_eq!(rebuilt_save.base_url(), Some(base_url));
+}

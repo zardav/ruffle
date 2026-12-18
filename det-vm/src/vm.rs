@@ -2,15 +2,15 @@
 
 use crate::backends::{
     CaptureFsCommandHandle, CaptureFsCommandProvider, CaptureLogBackend, CaptureLogHandle,
-    DeterministicUiBackend, DeterministicUiHandle, ProxyRenderBackend, ProxyRenderHandle, SyncAudioBackend,
-    SyncAudioHandle, TrackedStorageBackend, TrackedStorageHandle, VirtualNavigatorBackend,
-    VirtualNavigatorHandle,
+    DeterministicUiBackend, DeterministicUiHandle, PendingAssetRequest, ProxyRenderBackend,
+    ProxyRenderHandle, SyncAudioBackend, SyncAudioHandle, TrackedStorageBackend,
+    TrackedStorageHandle, VirtualNavigatorBackend, VirtualNavigatorHandle,
 };
 use crate::format::{
     REPLAY_FORMAT_VERSION, ReplayCheckpoint, ReplayEnvelope, ReplayInputEvent,
     SAVESTATE_FORMAT_VERSION, SaveStateEnvelope, StampedEvent, TLV_ASSET_MANIFEST_SHA256,
-    TLV_MAX_TIMEOUT_CHECKS, TLV_PARAMETERS_JSON, TLV_REPLAY_METADATA_JSON, TLV_SWF_URL,
-    TLV_TIMEZONE_OFFSET_SECS,
+    TLV_BASE_URL, TLV_MAX_TIMEOUT_CHECKS, TLV_PARAMETERS_JSON, TLV_REPLAY_METADATA_JSON,
+    TLV_SWF_URL, TLV_TIMEZONE_OFFSET_SECS,
     decode_input_batch,
     format_hex_bytes, format_hex_u64, xxhash64,
 };
@@ -76,6 +76,7 @@ pub struct DeterministicVm {
     frame_index: u32,
     swf_sha256: [u8; 32],
     swf_url: String,
+    base_url: Option<String>,
     parameters: Vec<(String, String)>,
     metadata: MovieMetadata,
     wasm_build_id: String,
@@ -158,7 +159,40 @@ impl DeterministicVm {
         wasm_build_id: String,
         ruffle_commit: String,
     ) -> Result<Self, String> {
+        Self::new_with_full_options(
+            swf_bytes,
+            swf_url,
+            None,
+            config,
+            initial_sols,
+            virtual_assets,
+            false,
+            parameters,
+            wasm_build_id,
+            ruffle_commit,
+        )
+    }
+
+    /// Boots a SWF deterministically with explicit `base_url` resolution and optional
+    /// host-driven on-demand (`lazy_assets_enabled`) external asset loading.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_full_options(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        base_url: Option<&str>,
+        config: DeterministicConfig,
+        initial_sols: Vec<(String, Vec<u8>)>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        lazy_assets_enabled: bool,
+        parameters: Vec<(String, String)>,
+        wasm_build_id: String,
+        ruffle_commit: String,
+    ) -> Result<Self, String> {
         let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
+        let explicit_base_url = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let effective_swf_url = if swf_url.trim().is_empty() {
             format!(
                 "https://ruffle.det/{}/movie.swf",
@@ -201,8 +235,12 @@ impl DeterministicVm {
         let (renderer, render_handle) = ProxyRenderBackend::new(dimensions);
         let (audio, audio_handle) = SyncAudioBackend::new();
         let (storage, storage_handle) = TrackedStorageBackend::new(&initial_sols);
-        let (navigator, navigator_handle) =
-            VirtualNavigatorBackend::new(&effective_swf_url, virtual_assets);
+        let (navigator, navigator_handle) = VirtualNavigatorBackend::new_with_options(
+            &effective_swf_url,
+            explicit_base_url.as_deref(),
+            virtual_assets,
+            lazy_assets_enabled,
+        );
         let (log_backend, log_handle) = CaptureLogBackend::new();
         let (fscommand_provider, fscommand_handle) = CaptureFsCommandProvider::new();
         let (ui_backend, ui_handle) = DeterministicUiBackend::with_handle();
@@ -274,6 +312,7 @@ impl DeterministicVm {
             frame_index: 0,
             swf_sha256,
             swf_url: effective_swf_url,
+            base_url: explicit_base_url,
             parameters,
             metadata,
             wasm_build_id,
@@ -817,6 +856,9 @@ impl DeterministicVm {
         if self.swf_url != canonical_swf_url_from_sha256(&self.swf_sha256) {
             extensions.push((TLV_SWF_URL, self.swf_url.as_bytes().to_vec()));
         }
+        if let Some(ref base) = self.base_url {
+            extensions.push((TLV_BASE_URL, base.as_bytes().to_vec()));
+        }
 
         ReplayEnvelope {
             format_version: REPLAY_FORMAT_VERSION,
@@ -898,6 +940,9 @@ impl DeterministicVm {
         }
         if self.swf_url != canonical_swf_url_from_sha256(&self.swf_sha256) {
             extensions.push((TLV_SWF_URL, self.swf_url.as_bytes().to_vec()));
+        }
+        if let Some(ref base) = self.base_url {
+            extensions.push((TLV_BASE_URL, base.as_bytes().to_vec()));
         }
         Ok(SaveStateEnvelope {
             format_version: SAVESTATE_FORMAT_VERSION,
@@ -991,12 +1036,14 @@ impl DeterministicVm {
         } else {
             swf_url
         };
-        let mut vm = Self::new_with_options(
+        let mut vm = Self::new_with_full_options(
             swf_bytes,
             effective_swf_url,
+            envelope.base_url(),
             cfg,
             envelope.initial_sols.clone(),
             virtual_assets,
+            false,
             parameters,
             wasm_build_id,
             ruffle_commit,
@@ -1077,7 +1124,12 @@ impl DeterministicVm {
         if save.canonical_recipe.is_empty() {
             return Err("Save state does not contain a Layer 1 canonical recipe for cross-version recovery".into());
         }
-        let replay = ReplayEnvelope::decode(&save.canonical_recipe)?;
+        let mut replay = ReplayEnvelope::decode(&save.canonical_recipe)?;
+        if replay.base_url().is_none()
+            && let Some(save_base) = save.base_url()
+        {
+            replay.set_base_url(save_base);
+        }
         if save.frame_index > replay.total_frames {
             return Err(format!(
                 "Save state frame_index ({}) exceeds canonical recipe total_frames ({})",
@@ -1102,6 +1154,56 @@ impl DeterministicVm {
 
     pub fn swf_url(&self) -> &str {
         &self.swf_url
+    }
+
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
+    pub fn effective_base_url(&self) -> &str {
+        self.navigator_handle.base_url_str()
+    }
+
+    pub fn lazy_assets_enabled(&self) -> bool {
+        self.navigator_handle.lazy_assets_enabled()
+    }
+
+    pub fn has_pending_asset_requests(&self) -> bool {
+        self.navigator_handle.has_pending_asset_requests()
+    }
+
+    pub fn pending_asset_requests(&self) -> Vec<PendingAssetRequest> {
+        self.navigator_handle.pending_asset_requests()
+    }
+
+    /// Provides bytes for an on-demand external asset request and synchronously polls
+    /// waiting navigator tasks inside the active deterministic scope.
+    pub fn provide_virtual_asset(&mut self, url: &str, bytes: &[u8]) {
+        self.navigator_handle.provide_asset(url, bytes.to_vec());
+        {
+            let _det_guard = self
+                .virtual_clock
+                .as_ref()
+                .map(DeterministicScopeGuard::enter);
+            self.navigator_handle.poll_tasks();
+        }
+        self.prepared_snapshot_frame = None;
+        self.refresh_logical_state_hash();
+    }
+
+    /// Marks an on-demand external asset request as failed and synchronously polls
+    /// waiting navigator tasks inside the active deterministic scope.
+    pub fn fail_virtual_asset(&mut self, url: &str, error_message: &str) {
+        self.navigator_handle.fail_asset(url, error_message);
+        {
+            let _det_guard = self
+                .virtual_clock
+                .as_ref()
+                .map(DeterministicScopeGuard::enter);
+            self.navigator_handle.poll_tasks();
+        }
+        self.prepared_snapshot_frame = None;
+        self.refresh_logical_state_hash();
     }
 
     pub fn parameters(&self) -> &[(String, String)] {

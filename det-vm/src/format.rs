@@ -30,6 +30,7 @@ pub const TLV_TIMEZONE_OFFSET_SECS: u16 = 0x0006;
 pub const TLV_PARAMETERS_JSON: u16 = 0x0007;
 pub const TLV_SWF_URL: u16 = 0x0008;
 pub const TLV_MAX_TIMEOUT_CHECKS: u16 = 0x0009;
+pub const TLV_BASE_URL: u16 = 0x000A;
 
 /// Safety bounds against crafted/corrupt payloads (gzip bombs or huge memory allocations).
 pub const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
@@ -611,6 +612,19 @@ impl ReplayEnvelope {
         self.set_extension(TLV_SWF_URL, url.as_bytes().to_vec());
     }
 
+    pub fn base_url(&self) -> Option<&str> {
+        let bytes = self.get_extension(TLV_BASE_URL)?;
+        std::str::from_utf8(bytes).ok()
+    }
+
+    pub fn set_base_url(&mut self, url: &str) {
+        self.extensions.retain(|(t, _)| *t != TLV_BASE_URL);
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            self.set_extension(TLV_BASE_URL, trimmed.as_bytes().to_vec());
+        }
+    }
+
     pub fn max_timeout_checks(&self) -> Option<u32> {
         let bytes = self.get_extension(TLV_MAX_TIMEOUT_CHECKS)?;
         let arr: [u8; 4] = bytes.try_into().ok()?;
@@ -863,6 +877,19 @@ impl SaveStateEnvelope {
 
     pub fn set_swf_url(&mut self, url: &str) {
         self.set_extension(TLV_SWF_URL, url.as_bytes().to_vec());
+    }
+
+    pub fn base_url(&self) -> Option<&str> {
+        let bytes = self.get_extension(TLV_BASE_URL)?;
+        std::str::from_utf8(bytes).ok()
+    }
+
+    pub fn set_base_url(&mut self, url: &str) {
+        self.extensions.retain(|(t, _)| *t != TLV_BASE_URL);
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            self.set_extension(TLV_BASE_URL, trimmed.as_bytes().to_vec());
+        }
     }
 
     pub fn max_timeout_checks(&self) -> Option<u32> {
@@ -1320,7 +1347,7 @@ impl<'a> Cursor<'a> {
 
 fn validate_utf8_tlv(tag: u16, value: &[u8]) -> Result<(), String> {
     match tag {
-        TLV_REPLAY_METADATA_JSON | TLV_PARAMETERS_JSON | TLV_SWF_URL => {
+        TLV_REPLAY_METADATA_JSON | TLV_PARAMETERS_JSON | TLV_SWF_URL | TLV_BASE_URL => {
             std::str::from_utf8(value)
                 .map(|_| ())
                 .map_err(|_| format!("Invalid UTF-8 in TLV 0x{tag:04x}"))
@@ -2548,5 +2575,64 @@ mod tests {
             SaveStateEnvelope::decode(&encoded_save).is_err(),
             "SaveStateEnvelope::decode must reject trailing bytes after TLV trailer"
         );
+    }
+
+    #[test]
+    fn tlv_base_url_round_trips_and_rejects_invalid_utf8() {
+        let mut replay = ReplayEnvelope {
+            format_version: REPLAY_FORMAT_VERSION,
+            wasm_build_id: "b".into(),
+            ruffle_commit: "c".into(),
+            swf_sha256: [7u8; 32],
+            seed: 99,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            total_frames: 2,
+            initial_sols: Vec::new(),
+            checkpoints: Vec::new(),
+            events: Vec::new(),
+            extensions: Vec::new(),
+        };
+        assert_eq!(replay.base_url(), None);
+        replay.set_base_url("https://cdn.example.test/hw/assets");
+        let rep_bytes = replay.encode().expect("encode replay with TLV_BASE_URL");
+        let rep_dec = ReplayEnvelope::decode(&rep_bytes).expect("decode replay with TLV_BASE_URL");
+        assert_eq!(rep_dec.base_url(), Some("https://cdn.example.test/hw/assets"));
+
+        // Invalid UTF-8 in TLV_BASE_URL must be rejected.
+        let bad_replay = ReplayEnvelope {
+            extensions: vec![(TLV_BASE_URL, vec![0xFF, 0xFE])],
+            ..replay
+        };
+        let bad_rep_bytes = bad_replay.encode().expect("encode bad replay");
+        assert!(ReplayEnvelope::decode(&bad_rep_bytes).is_err());
+
+        let mut save = SaveStateEnvelope {
+            format_version: SAVESTATE_FORMAT_VERSION,
+            wasm_build_id: "b".into(),
+            ruffle_commit: "c".into(),
+            swf_sha256: [8u8; 32],
+            frame_index: 2,
+            seed: 99,
+            start_epoch_ms: 1_700_000_000_000,
+            fixed_fps: 60.0,
+            raw_mem_len: 0,
+            state_hash: 0x5678,
+            canonical_recipe: Vec::new(),
+            page_delta_gz: None,
+            sols: Vec::new(),
+            extensions: Vec::new(),
+        };
+        save.set_base_url("https://cdn.example.test/hw/assets");
+        let save_bytes = save.encode().expect("encode save with TLV_BASE_URL");
+        let save_dec = SaveStateEnvelope::decode(&save_bytes).expect("decode save with TLV_BASE_URL");
+        assert_eq!(save_dec.base_url(), Some("https://cdn.example.test/hw/assets"));
+
+        let bad_save = SaveStateEnvelope {
+            extensions: vec![(TLV_BASE_URL, vec![0x80, 0xFF])],
+            ..save
+        };
+        let bad_save_bytes = bad_save.encode().expect("encode bad save");
+        assert!(SaveStateEnvelope::decode(&bad_save_bytes).is_err());
     }
 }

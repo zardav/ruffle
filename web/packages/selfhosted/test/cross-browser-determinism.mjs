@@ -3165,6 +3165,107 @@ try {
         );
     }
 
+    // 10. Real-browser verification of load({ data, url, base }) + lazy async assetResolver parity
+    console.log(
+        "\n=== Real-browser load({ data, url, base }) + lazy async assetResolver E2E ===",
+    );
+    {
+        const parentSwfB64 = fs
+            .readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/test.swf"))
+            .toString("base64");
+        const childSwfB64 = fs
+            .readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/target.swf"))
+            .toString("base64");
+        const lazyRes = await withBrowserPage(BROWSERS[0], async (page) => {
+            return page.evaluate(
+                async ({ parentB64, childB64 }) => {
+                    const b64ToU8 = (b64) => {
+                        const bin = atob(b64);
+                        const out = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) {
+                            out[i] = bin.charCodeAt(i);
+                        }
+                        return out;
+                    };
+                    const parentBytes = b64ToU8(parentB64);
+                    const childBytes = b64ToU8(childB64);
+                    const swfUrl = "https://sitelock.example.test/games/hw/preloader.swf";
+                    const baseUrl = "https://cdn.example.test/hw/v1_87";
+                    const expectedTarget = "https://cdn.example.test/hw/v1_87/target.swf";
+                    const mount = document.getElementById("mount");
+                    mount.innerHTML = "";
+
+                    const runPeer = async (delayMs, useAlias) => {
+                        const p = window.RufflePlayer.newest().createPlayer();
+                        mount.appendChild(p);
+                        const seenUrls = [];
+                        const traces = [];
+                        p.traceObserver = (m) => traces.push(m);
+                        const resolver = async (url, req) => {
+                            seenUrls.push({
+                                url,
+                                rawUrl: req.rawUrl,
+                                swfUrl: req.swfUrl,
+                                baseUrl: req.baseUrl,
+                            });
+                            await new Promise((r) => setTimeout(r, delayMs));
+                            return url === expectedTarget ? childBytes : null;
+                        };
+                        p.configureDeterminism({
+                            seed: 0x4C415A59n,
+                            startEpochMs: 1710000000000,
+                            fixedFps: 30,
+                            ...(useAlias ? { assetFetcher: resolver } : { assetResolver: resolver }),
+                        });
+                        await p.load({ data: parentBytes, url: swfUrl, base: baseUrl });
+                        for (let f = 0; f < 8; f++) {
+                            await p.stepFrameAsync([], { render: true, playAudio: false });
+                        }
+                        const hash = p.getStateHash();
+                        const logicalHash = p.getLogicalStateHash();
+                        p.remove();
+                        return { seenUrls, traces, hash, logicalHash };
+                    };
+
+                    const a = await runPeer(5, false);
+                    const b = await runPeer(35, true);
+                    return { a, b };
+                },
+                { parentB64: parentSwfB64, childB64: childSwfB64 },
+            );
+        });
+        assert.strictEqual(lazyRes.a.seenUrls.length, 1);
+        assert.strictEqual(
+            lazyRes.a.seenUrls[0].url,
+            "https://cdn.example.test/hw/v1_87/target.swf",
+        );
+        assert.strictEqual(
+            lazyRes.a.seenUrls[0].swfUrl,
+            "https://sitelock.example.test/games/hw/preloader.swf",
+        );
+        assert.strictEqual(
+            lazyRes.a.seenUrls[0].baseUrl,
+            "https://cdn.example.test/hw/v1_87/",
+        );
+        assert.ok(
+            lazyRes.a.traces.some((t) => t.includes("Child movie loaded!")),
+            `Browser lazy assetResolver missing child trace: ${JSON.stringify(lazyRes.a.traces)}`,
+        );
+        assert.strictEqual(
+            lazyRes.a.logicalHash,
+            lazyRes.b.logicalHash,
+            "Browser lazy assetResolver logical hash diverged across latencies",
+        );
+        assert.strictEqual(
+            lazyRes.a.hash,
+            lazyRes.b.hash,
+            "Browser lazy assetResolver RAM hash diverged across latencies",
+        );
+        console.log(
+            `  [${BROWSERS[0]}] load({ data, url, base }) + lazy assetResolver parity PASS (hash=${lazyRes.a.hash})`,
+        );
+    }
+
     console.log(
         `\nALL MULTI-BROWSER & CROSS-SESSION PLAYWRIGHT E2E TESTS PASSED (${BROWSERS.join(", ")})!`,
     );

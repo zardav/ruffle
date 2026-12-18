@@ -82,6 +82,7 @@ struct JsReplayHeader {
     timezone_offset_secs: Option<i32>,
     parameters: Vec<(String, String)>,
     swf_url: Option<String>,
+    base_url: Option<String>,
     max_timeout_checks: Option<u32>,
     total_frames: u32,
     event_count: usize,
@@ -108,6 +109,7 @@ struct JsSaveStateHeader {
     timezone_offset_secs: Option<i32>,
     parameters: Vec<(String, String)>,
     swf_url: Option<String>,
+    base_url: Option<String>,
     max_timeout_checks: Option<u32>,
     raw_mem_len: u32,
     state_hash: String,
@@ -178,13 +180,17 @@ impl WasmDeterministicVm {
             assets_bin,
             "",
             None,
+            None,
+            None,
         )
     }
 
     /// Boots a deterministic VM with virtual assets, explicit `timezone_offset_secs`,
     /// JSON-encoded FlashVars (`parameters_json` as `Array<[string, string]>`),
-    /// and an optional per-frame `max_timeout_checks` op-count cap active from
-    /// frame-0 preload onward (pass `None` or `Some(0)` for uncapped).
+    /// optional per-frame `max_timeout_checks` op-count cap active from frame-0 preload
+    /// onward (pass `None` or `Some(0)` for uncapped), optional custom `base_url` for
+    /// relative sub-asset resolution, and optional `lazy_assets` flag for host-driven
+    /// on-demand external asset fetching.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_options(
         swf_bytes: &[u8],
@@ -200,6 +206,8 @@ impl WasmDeterministicVm {
         assets_bin: &[u8],
         parameters_json: &str,
         max_timeout_checks: Option<u32>,
+        base_url: Option<String>,
+        lazy_assets: Option<bool>,
     ) -> Result<WasmDeterministicVm, JsValue> {
         console_error_panic_hook::set_once();
 
@@ -236,12 +244,14 @@ impl WasmDeterministicVm {
             wasm_build_id.to_string()
         };
 
-        let mut inner = DeterministicVm::new_with_options(
+        let mut inner = DeterministicVm::new_with_full_options(
             swf_bytes,
             swf_url,
+            base_url.as_deref(),
             cfg,
             initial_sols,
             virtual_assets,
+            lazy_assets.unwrap_or(false),
             parameters,
             build_id,
             ruffle_commit.to_string(),
@@ -536,6 +546,38 @@ impl WasmDeterministicVm {
     pub fn virtual_epoch_ms(&self) -> f64 {
         self.inner.virtual_epoch_ms() as f64
     }
+
+    pub fn swf_url(&self) -> String {
+        self.inner.swf_url().to_string()
+    }
+
+    pub fn base_url(&self) -> String {
+        self.inner.effective_base_url().to_string()
+    }
+
+    pub fn explicit_base_url(&self) -> Option<String> {
+        self.inner.base_url().map(ToString::to_string)
+    }
+
+    pub fn has_pending_asset_requests(&self) -> bool {
+        self.inner.has_pending_asset_requests()
+    }
+
+    pub fn pending_asset_requests_json(&self) -> Result<String, JsValue> {
+        let pending = self.inner.pending_asset_requests();
+        if pending.is_empty() {
+            return Ok("[]".to_string());
+        }
+        serde_json::to_string(&pending).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    pub fn provide_virtual_asset(&mut self, url: &str, bytes: &[u8]) {
+        self.inner.provide_virtual_asset(url, bytes);
+    }
+
+    pub fn fail_virtual_asset(&mut self, url: &str, error_message: &str) {
+        self.inner.fail_virtual_asset(url, error_message);
+    }
 }
 
 /// Decodes a compressed `RFRP` v1 replay blob into a structured JSON object for the JS controller.
@@ -563,6 +605,7 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
     let timezone_offset_secs = env.timezone_offset_secs();
     let parameters = env.parameters();
     let swf_url = env.swf_url().map(ToString::to_string);
+    let base_url = env.base_url().map(ToString::to_string);
     let max_timeout_checks = env.max_timeout_checks();
     let event_count = env.events.len();
     let checkpoint_count = env.checkpoints.len();
@@ -580,6 +623,7 @@ pub fn decode_replay_blob(bytes: &[u8]) -> Result<String, JsValue> {
         timezone_offset_secs,
         parameters,
         swf_url,
+        base_url,
         max_timeout_checks,
         total_frames: env.total_frames,
         event_count,
@@ -611,6 +655,7 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
     let timezone_offset_secs = env.timezone_offset_secs();
     let parameters = env.parameters();
     let swf_url = env.swf_url().map(ToString::to_string);
+    let base_url = env.base_url().map(ToString::to_string);
     let max_timeout_checks = env.max_timeout_checks();
     let sol_count = env.sols.len();
     let header = JsSaveStateHeader {
@@ -628,6 +673,7 @@ pub fn decode_save_state_header(bytes: &[u8]) -> Result<String, JsValue> {
         timezone_offset_secs,
         parameters,
         swf_url,
+        base_url,
         max_timeout_checks,
         raw_mem_len: env.raw_mem_len,
         state_hash: format_hex_u64(env.state_hash),
