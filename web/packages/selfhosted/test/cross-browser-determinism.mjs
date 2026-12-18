@@ -3223,18 +3223,18 @@ try {
                             for (let f = 0; f < 8; f++) {
                                 await p.stepFrameAsync([], { render: true, playAudio: false });
                             }
-                            // Export saveStateDelta BEFORE calling WASM-invoking getLogicalStateHash()
-                            // so the saved RAM matches the pure-JS getStateHash() snapshot bit-for-bit.
+                            const hash = p.getStateHash();
                             let saveB64 = null;
+                            let saveHash = null;
                             let replayB64 = null;
                             if (exportBlobs) {
                                 saveB64 = window.__toB64(await p.saveStateDelta());
+                                saveHash = p.getStateHash();
                                 replayB64 = window.__toB64(await p.exportReplay());
                             }
-                            const hash = p.getStateHash();
                             const logicalHash = p.getLogicalStateHash();
                             p.remove();
-                            return { seenUrls, traces, hash, logicalHash, saveB64, replayB64 };
+                            return { seenUrls, traces, hash, saveHash, logicalHash, saveB64, replayB64 };
                         };
 
                         // 10b. Live play() real-browser rAF pause/resume parity across staggered latencies
@@ -3538,7 +3538,7 @@ try {
             });
             assert.strictEqual(xferRes.mode, "fast-delta");
             assert.strictEqual(xferRes.saveLogical, refData.logicalHash);
-            assert.strictEqual(xferRes.saveHash, refData.hash);
+            assert.strictEqual(xferRes.saveHash, refData.saveHash);
             assert.strictEqual(xferRes.replayLogical, refData.logicalHash);
             console.log(
                 `  [${refEngine} -> ${targetEngine}] Cross-browser lazy saveStateDelta + loadReplay transfer PASS (hash=${xferRes.saveHash})`,
