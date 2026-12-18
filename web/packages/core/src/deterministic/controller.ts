@@ -968,6 +968,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#vm.set_max_timeout_checks(normalizedBootCap ?? 0);
         }
         if (
+            lazyAssetsEnabled &&
             typeof this.#vm.has_pending_asset_requests === "function" &&
             this.#vm.has_pending_asset_requests()
         ) {
@@ -1194,6 +1195,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         return this.#runExclusive(async () => {
             const packet = this.#stepFrameInternal(inputs, options, false);
             if (
+                this.#isLazyAssetsEnabled() &&
                 this.#vm &&
                 typeof this.#vm.has_pending_asset_requests === "function" &&
                 this.#vm.has_pending_asset_requests() &&
@@ -1206,6 +1208,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     hasPendingAssetRequests(): boolean {
+        if (!this.#isLazyAssetsEnabled()) {
+            return false;
+        }
         return Boolean(this.#vm?.has_pending_asset_requests?.());
     }
 
@@ -1732,6 +1737,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
         const frameAfter = vm.frame_index();
         const hasPendingAssetsAfterStep =
+            this.#isLazyAssetsEnabled() &&
             typeof vm.has_pending_asset_requests === "function" &&
             vm.has_pending_asset_requests();
         if (
@@ -3270,6 +3276,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 true,
                             );
                             if (
+                                this.#isLazyAssetsEnabled() &&
                                 this.#vm?.has_pending_asset_requests?.() &&
                                 this.#getAssetResolver()
                             ) {
@@ -3572,6 +3579,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 true,
                             );
                             if (
+                                this.#isLazyAssetsEnabled() &&
                                 this.#vm?.has_pending_asset_requests?.() &&
                                 this.#getAssetResolver()
                             ) {
@@ -3966,6 +3974,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         false,
                     );
                     if (
+                        this.#isLazyAssetsEnabled() &&
                         this.#vm?.has_pending_asset_requests?.() &&
                         this.#getAssetResolver()
                     ) {
@@ -3999,6 +4008,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     false,
                 );
                 if (
+                    this.#isLazyAssetsEnabled() &&
                     this.#vm?.has_pending_asset_requests?.() &&
                     this.#getAssetResolver()
                 ) {
