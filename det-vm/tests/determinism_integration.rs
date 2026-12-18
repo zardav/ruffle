@@ -1870,34 +1870,95 @@ fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
     let save_dec = SaveStateEnvelope::decode(&save_bytes).expect("decode save");
     assert_eq!(save_dec.base_url(), Some(base_url));
 
-    // Rebuilding with pre-packed assets keyed under the custom base_url restores base_url cleanly.
+    // Rebuilding the lazy-mode envelopes (which started with empty T0 virtual assets)
+    // with an empty T0 asset map restores both swf_url and TLV_BASE_URL cleanly.
+    let rebuilt_lazy_rep = DeterministicVm::rebuild_from_replay_with_assets(
+        &parent_swf,
+        "",
+        &rep_dec,
+        0,
+        BTreeMap::new(),
+        "build-lazy".into(),
+        "commit-lazy".into(),
+    )
+    .expect("rebuild from lazy replay with base_url");
+    assert_eq!(rebuilt_lazy_rep.swf_url(), swf_url);
+    assert_eq!(rebuilt_lazy_rep.base_url(), Some(base_url));
+
+    let rebuilt_lazy_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
+        &parent_swf,
+        "",
+        &save_dec,
+        BTreeMap::new(),
+        "build-lazy".into(),
+        "commit-lazy".into(),
+    )
+    .expect("rebuild from lazy save recipe with base_url");
+    assert_eq!(rebuilt_lazy_save.swf_url(), swf_url);
+    assert_eq!(rebuilt_lazy_save.base_url(), Some(base_url));
+
+    // Pre-packed VM with the same custom base_url + asset bundle emits TLV_BASE_URL and
+    // TLV_ASSET_MANIFEST_SHA256, and full rebuild reproduces identical child-SWF state.
     let mut assets = BTreeMap::new();
     assets.insert(
         "https://cdn.example.test/hw/assets/target.swf".to_string(),
         child_swf,
     );
-    let rebuilt_rep = DeterministicVm::rebuild_from_replay_with_assets(
+    let mut packed_vm = DeterministicVm::new_with_full_options(
+        &parent_swf,
+        swf_url,
+        Some(base_url),
+        DeterministicConfig::new(0xBEEF_187, 1_710_000_000_000).with_fixed_fps(Some(30.0)),
+        Vec::new(),
+        assets.clone(),
+        false,
+        Vec::new(),
+        "build-lazy".into(),
+        "commit-lazy".into(),
+    )
+    .expect("boot packed VM with custom base_url");
+    packed_vm.set_capture_traces(true);
+    let mut packed_traces = Vec::new();
+    for _ in 0..8 {
+        packed_vm.step_frame(&[], true);
+        packed_traces.extend(packed_vm.drain_traces());
+    }
+    assert!(
+        packed_traces.iter().any(|t| t.contains("Child movie loaded!")),
+        "packed VM with custom base_url must resolve child SWF"
+    );
+    let packed_rep_bytes = packed_vm.export_replay_envelope().encode().expect("encode packed replay");
+    let packed_rep_dec = ReplayEnvelope::decode(&packed_rep_bytes).expect("decode packed replay");
+    let rebuilt_packed_rep = DeterministicVm::rebuild_from_replay_with_assets(
         &parent_swf,
         "",
-        &rep_dec,
+        &packed_rep_dec,
         8,
         assets.clone(),
         "build-lazy".into(),
         "commit-lazy".into(),
     )
-    .expect("rebuild from replay with base_url");
-    assert_eq!(rebuilt_rep.swf_url(), swf_url);
-    assert_eq!(rebuilt_rep.base_url(), Some(base_url));
+    .expect("rebuild from packed replay with base_url");
+    assert_eq!(rebuilt_packed_rep.swf_url(), swf_url);
+    assert_eq!(rebuilt_packed_rep.base_url(), Some(base_url));
+    assert_eq!(rebuilt_packed_rep.state_hash(), packed_vm.state_hash());
 
-    let rebuilt_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
+    let packed_save_bytes = packed_vm
+        .export_save_state_envelope(None, 0, None)
+        .expect("export packed save")
+        .encode()
+        .expect("encode packed save");
+    let packed_save_dec = SaveStateEnvelope::decode(&packed_save_bytes).expect("decode packed save");
+    let rebuilt_packed_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
         &parent_swf,
         "",
-        &save_dec,
+        &packed_save_dec,
         assets,
         "build-lazy".into(),
         "commit-lazy".into(),
     )
-    .expect("rebuild from save recipe with base_url");
-    assert_eq!(rebuilt_save.swf_url(), swf_url);
-    assert_eq!(rebuilt_save.base_url(), Some(base_url));
+    .expect("rebuild from packed save recipe with base_url");
+    assert_eq!(rebuilt_packed_save.swf_url(), swf_url);
+    assert_eq!(rebuilt_packed_save.base_url(), Some(base_url));
+    assert_eq!(rebuilt_packed_save.state_hash(), packed_vm.state_hash());
 }
