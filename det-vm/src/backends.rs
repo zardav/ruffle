@@ -4097,8 +4097,8 @@ impl Future for PendingAssetFuture {
             )
         {
             return Poll::Ready(Err(create_specific_fetch_error(
-                err_msg,
-                self.raw_url.clone(),
+                &err_msg,
+                &self.raw_url,
                 "",
             )));
         }
@@ -4279,6 +4279,12 @@ impl VirtualNavigatorBackend {
             handle,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_asset(&self, url: &str) -> Option<(String, Vec<u8>)> {
+        let guard = self.store.lock().unwrap();
+        lookup_asset_in_map(&guard.assets, &self.base_url, url)
+    }
 }
 
 impl NavigatorBackend for VirtualNavigatorBackend {
@@ -4311,7 +4317,7 @@ impl NavigatorBackend for VirtualNavigatorBackend {
         if !self.lazy_assets_enabled {
             return async_return(Err(create_specific_fetch_error(
                 "Virtual asset not found in deterministic bundle",
-                raw_url,
+                &raw_url,
                 "",
             )));
         }
@@ -4321,7 +4327,7 @@ impl NavigatorBackend for VirtualNavigatorBackend {
                 || lookup_failure_in_map(&guard.failed_assets, &self.base_url, &resolved_url),
             )
         {
-            return async_return(Err(create_specific_fetch_error(err_msg, raw_url, "")));
+            return async_return(Err(create_specific_fetch_error(&err_msg, &raw_url, "")));
         }
 
         if !guard
