@@ -1941,7 +1941,7 @@ fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
     .expect("rebuild from packed replay with base_url");
     assert_eq!(rebuilt_packed_rep.swf_url(), swf_url);
     assert_eq!(rebuilt_packed_rep.base_url(), Some(base_url));
-    assert_eq!(rebuilt_packed_rep.state_hash(), packed_vm.state_hash());
+    assert_eq!(rebuilt_packed_rep.logical_state_hash(), packed_vm.logical_state_hash());
 
     let packed_save_bytes = packed_vm
         .export_save_state_envelope(None, 0, None)
@@ -1960,5 +1960,5 @@ fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
     .expect("rebuild from packed save recipe with base_url");
     assert_eq!(rebuilt_packed_save.swf_url(), swf_url);
     assert_eq!(rebuilt_packed_save.base_url(), Some(base_url));
-    assert_eq!(rebuilt_packed_save.state_hash(), packed_vm.state_hash());
+    assert_eq!(rebuilt_packed_save.logical_state_hash(), packed_vm.logical_state_hash());
 }

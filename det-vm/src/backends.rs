@@ -4137,6 +4137,9 @@ impl VirtualNavigatorHandle {
     }
 
     pub fn has_pending_asset_requests(&self) -> bool {
+        if !self.lazy_assets_enabled {
+            return false;
+        }
         !self.store.lock().unwrap().pending_requests.is_empty()
     }
 
