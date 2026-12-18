@@ -6295,10 +6295,13 @@ mod tests {
             StageQuality::High,
             PixelRegion::for_whole_size(32, 16),
         );
-        let st = handle.state.lock().unwrap();
-        let dest_rgba = &st.bitmaps.get(&dest_id).unwrap().rgba;
-        assert_eq!(dest_rgba.len(), 32 * 16 * 4);
-        assert_eq!(&dest_rgba[0..4], &[12, 34, 220, 255]);
+        {
+            let st = handle.state.lock().unwrap();
+            let dest_rgba = &st.bitmaps.get(&dest_id).unwrap().rgba;
+            assert_eq!(dest_rgba.len(), 32 * 16 * 4);
+            assert_eq!(&dest_rgba[0..4], &[12, 34, 220, 255]);
+        }
+        drop(dest_bmp);
     }
 
     #[test]
@@ -6309,7 +6312,7 @@ mod tests {
             scale_factor: 1.0,
         });
         let mut pixels = vec![0u8; 64 * 64 * 4];
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[10, 20, 30, 255]);
         }
         let bmp = backend
