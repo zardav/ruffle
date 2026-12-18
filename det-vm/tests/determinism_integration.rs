@@ -1981,7 +1981,9 @@ fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
 
 #[test]
 fn sitelock_url_vs_custom_base_redirect_and_chained_avm2_lazy_loads() {
-    let root = repo_root();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
 
     // 1. AVM1 MovieClipLoader (`mcl_events_swf_version`): ActionScript observes sitelock `_url`
     //    while relative child SWFs resolve against custom `base_url` (with query string!) and

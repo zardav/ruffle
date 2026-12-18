@@ -6589,8 +6589,8 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             ctrl.pause();
             const out = {
                 frame: ctrl.getFrameIndex(),
-                logical: ctrl.getLogicalStateHash(),
                 ram: ctrl.getStateHash(),
+                logical: ctrl.getLogicalStateHash(),
                 traces,
             };
             ctrl.destroy();
@@ -6726,12 +6726,13 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             fetchesBeforeRb,
             "Rollback across redirected lazy asset must reuse cache without re-fetching",
         );
-        assert.strictEqual(asyncCtrl.getLogicalStateHash(), logBeforeRb);
+        // Always read pure-JS getStateHash() BEFORE WASM-invoking getLogicalStateHash()
         assert.strictEqual(
             asyncCtrl.getStateHash(),
             ramBeforeRb,
             "Rollback across { data, url } redirect must preserve exact raw WASM RAM hash",
         );
+        assert.strictEqual(asyncCtrl.getLogicalStateHash(), logBeforeRb);
 
         const saveBlob = await asyncCtrl.saveStateDelta();
         const replayBlob = await asyncCtrl.exportReplay();
@@ -6756,12 +6757,12 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         );
         const fastRes = await baseMismatchPeer.loadStateDelta(saveBlob);
         assert.strictEqual(fastRes.mode, "fast-delta");
-        assert.strictEqual(baseMismatchPeer.getLogicalStateHash(), saveLogAfter);
         assert.strictEqual(
             baseMismatchPeer.getStateHash(),
             saveRamAfter,
             "Fast-delta loadStateDelta with baseUrl-only mismatch must preserve raw WASM RAM hash",
         );
+        assert.strictEqual(baseMismatchPeer.getLogicalStateHash(), saveLogAfter);
 
         // 3. Cross-version Layer-1 recipe recovery (tampered wasm_build_id) through assetResolver + TLV_BASE_URL
         const parsedSave = parseSaveStateEnvelope(saveBlob);
@@ -6871,8 +6872,8 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         for (let f = 0; f < 8; f++) {
             packedLm.stepFrame([], { render: true, playAudio: false });
         }
-        assert.strictEqual(syncLm.getLogicalStateHash(), asyncLm.getLogicalStateHash());
         assert.strictEqual(syncLm.getStateHash(), asyncLm.getStateHash());
+        assert.strictEqual(syncLm.getLogicalStateHash(), asyncLm.getLogicalStateHash());
         assert.strictEqual(packedLm.getLogicalStateHash(), asyncLm.getLogicalStateHash());
 
         asyncCtrl.destroy();

@@ -427,6 +427,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #lazyAssetFailures = new Map<string, string>();
     #inFlightAssetFetches = new Map<string, Promise<LazyAssetFetchOutcome>>();
     #resolvingAssetsPromise: Promise<number> | null = null;
+    #pendingRequestsSnapshot: VirtualAssetRequest[] | null = null;
+    #vmSwfUrlCache = "";
+    #vmBaseUrlCache = "";
     #loadGen = 0;
     #configParameters: Array<[string, string]> = [];
     #configInitialSols: Array<[string, number[]]> = [];
@@ -971,6 +974,20 @@ export class DeterministicController implements DeterministicPlayerAPI {
         if (typeof this.#vm.set_max_timeout_checks === "function") {
             this.#vm.set_max_timeout_checks(normalizedBootCap ?? 0);
         }
+        this.#pendingRequestsSnapshot = null;
+        if (lazyAssetsEnabled) {
+            this.#vmSwfUrlCache =
+                typeof this.#vm.swf_url === "function"
+                    ? this.#vm.swf_url()
+                    : (this.#swfUrl || this.#config?.swfUrl || "");
+            this.#vmBaseUrlCache =
+                typeof this.#vm.base_url === "function"
+                    ? this.#vm.base_url()
+                    : (this.#baseUrl || this.#config?.baseUrl || this.#vmSwfUrlCache);
+        } else {
+            this.#vmSwfUrlCache = "";
+            this.#vmBaseUrlCache = "";
+        }
         if (
             lazyAssetsEnabled &&
             typeof this.#vm.has_pending_asset_requests === "function" &&
@@ -1237,6 +1254,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#lazyAssetFailures.delete(url);
         this.#lazyAssetCache.set(url, { data: bytes, url: resolvedFinal });
         if (typeof vm.provide_virtual_asset === "function") {
+            this.#pendingRequestsSnapshot = null;
             const finalArg = resolvedFinal !== url ? resolvedFinal : undefined;
             this.#withHostObserverCallbacks(() => {
                 vm.provide_virtual_asset!(url, bytes, finalArg, undefined);
@@ -1253,6 +1271,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#lazyAssetCache.delete(url);
         this.#lazyAssetFailures.set(url, msg);
         if (typeof vm.fail_virtual_asset === "function") {
+            this.#pendingRequestsSnapshot = null;
             this.#withHostObserverCallbacks(() => {
                 vm.fail_virtual_asset!(url, msg, undefined);
             });
@@ -1266,6 +1285,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     #parsePendingAssetRequests(vm: WasmDetVmInstance): VirtualAssetRequest[] {
+        if (this.#pendingRequestsSnapshot !== null) {
+            return this.#pendingRequestsSnapshot;
+        }
         if (typeof vm.pending_asset_requests_json !== "function") {
             return [];
         }
@@ -1280,14 +1302,16 @@ export class DeterministicController implements DeterministicPlayerAPI {
             return [];
         }
         const swfUrl =
-            typeof vm.swf_url === "function"
-                ? vm.swf_url()
-                : (this.#swfUrl || this.#config?.swfUrl || "");
+            this.#vmSwfUrlCache ||
+            this.#swfUrl ||
+            this.#config?.swfUrl ||
+            "";
         const baseUrl =
-            typeof vm.base_url === "function"
-                ? vm.base_url()
-                : (this.#baseUrl || this.#config?.baseUrl || swfUrl);
-        return parsed.map((item) => {
+            this.#vmBaseUrlCache ||
+            this.#baseUrl ||
+            this.#config?.baseUrl ||
+            swfUrl;
+        const result = parsed.map((item) => {
             const req: VirtualAssetRequest = {
                 rawUrl: item.rawUrl,
                 resolvedUrl: item.resolvedUrl,
@@ -1309,6 +1333,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
             }
             return req;
         });
+        this.#pendingRequestsSnapshot = result;
+        return result;
     }
 
     #applyAssetOutcome(
@@ -1318,6 +1344,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         outcome: LazyAssetFetchOutcome,
         suppressObservers: boolean,
     ): void {
+        this.#pendingRequestsSnapshot = null;
         const keyArg = cacheKey !== resolvedUrl ? cacheKey : undefined;
         const deliver = (): void => {
             if (outcome.ok) {
@@ -1782,6 +1809,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 return vm.step_frame(inputsJson, render);
             }
         };
+        this.#pendingRequestsSnapshot = null;
         const packet = internalResim
             ? this.#withHostObserverCallbacksSuppressed(execStep)
             : this.#withHostObserverCallbacks(execStep);
@@ -5192,6 +5220,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#lazyAssetFailures.clear();
         this.#inFlightAssetFetches.clear();
         this.#resolvingAssetsPromise = null;
+        this.#pendingRequestsSnapshot = null;
     }
 
     destroy(): void {
