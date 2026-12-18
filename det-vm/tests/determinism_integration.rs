@@ -1908,7 +1908,7 @@ fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
         &parent_swf,
         swf_url,
         Some(base_url),
-        DeterministicConfig::new(0xBEEF_187, 1_710_000_000_000).with_fixed_fps(Some(30.0)),
+        DeterministicConfig::new(0x0BEE_F187, 1_710_000_000_000).with_fixed_fps(Some(30.0)),
         Vec::new(),
         assets.clone(),
         false,
