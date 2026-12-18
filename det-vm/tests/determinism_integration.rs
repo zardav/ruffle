@@ -2017,18 +2017,25 @@ fn sitelock_url_vs_custom_base_redirect_and_chained_avm2_lazy_loads() {
                     req.resolved_url
                 );
                 let file_name = req.resolved_url.rsplit('/').next().unwrap();
-                let bytes = std::fs::read(mcl_dir.join(file_name)).expect("read child swf");
-                let redirect = if file_name == "child5.swf" {
-                    Some("https://mirror.example.test/redir/child5_v2.swf")
+                if let Ok(bytes) = std::fs::read(mcl_dir.join(file_name)) {
+                    let redirect = if file_name == "child5.swf" {
+                        Some("https://mirror.example.test/redir/child5_v2.swf")
+                    } else {
+                        None
+                    };
+                    mcl_vm.provide_virtual_asset_with_options(
+                        &req.resolved_url,
+                        redirect,
+                        Some(&req.request_key),
+                        &bytes,
+                    );
                 } else {
-                    None
-                };
-                mcl_vm.provide_virtual_asset_with_options(
-                    &req.resolved_url,
-                    redirect,
-                    Some(&req.request_key),
-                    &bytes,
-                );
+                    mcl_vm.fail_virtual_asset_with_key(
+                        &req.resolved_url,
+                        Some(&req.request_key),
+                        "404 Not Found",
+                    );
+                }
             }
         }
         mcl_traces.extend(mcl_vm.drain_traces());

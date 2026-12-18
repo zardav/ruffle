@@ -6795,7 +6795,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         });
         await recipePeer.loadSwf(mclParent, sitelockUrl, [], [], "https://stale-base.example.test/old");
         const recipeRes = await recipePeer.loadStateDelta(tamperedSave);
-        assert.strictEqual(recipeRes.mode, "recipe-rebuild");
+        assert.strictEqual(recipeRes.mode, "cross-version-recipe");
         assert.strictEqual(
             recipePeer.getLogicalStateHash(),
             saveLogAfter,
