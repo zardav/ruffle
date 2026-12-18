@@ -1870,32 +1870,48 @@ fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
     let save_dec = SaveStateEnvelope::decode(&save_bytes).expect("decode save");
     assert_eq!(save_dec.base_url(), Some(base_url));
 
-    // Rebuilding the lazy-mode envelopes (which started with empty T0 virtual assets)
-    // with an empty T0 asset map restores both swf_url and TLV_BASE_URL cleanly.
-    let rebuilt_lazy_rep = DeterministicVm::rebuild_from_replay_with_assets(
+    // Rebuilding the lazy-mode envelopes via `rebuild_from_*_with_resolver` restores
+    // swf_url, TLV_BASE_URL, resolves target.swf on demand, and matches logical_state_hash()!
+    let rebuilt_lazy_rep = DeterministicVm::rebuild_from_replay_with_resolver(
         &parent_swf,
         "",
         &rep_dec,
-        0,
+        8,
         BTreeMap::new(),
         "build-lazy".into(),
         "commit-lazy".into(),
+        |req| {
+            assert_eq!(
+                req.resolved_url,
+                "https://cdn.example.test/hw/assets/target.swf"
+            );
+            Ok(Some((child_swf.clone(), None)))
+        },
     )
-    .expect("rebuild from lazy replay with base_url");
+    .expect("rebuild from lazy replay with resolver");
     assert_eq!(rebuilt_lazy_rep.swf_url(), swf_url);
     assert_eq!(rebuilt_lazy_rep.base_url(), Some(base_url));
+    assert_eq!(rebuilt_lazy_rep.logical_state_hash(), vm.logical_state_hash());
 
-    let rebuilt_lazy_save = DeterministicVm::rebuild_from_save_state_recipe_with_assets(
+    let rebuilt_lazy_save = DeterministicVm::rebuild_from_save_state_recipe_with_resolver(
         &parent_swf,
         "",
         &save_dec,
         BTreeMap::new(),
         "build-lazy".into(),
         "commit-lazy".into(),
+        |req| {
+            assert_eq!(
+                req.resolved_url,
+                "https://cdn.example.test/hw/assets/target.swf"
+            );
+            Ok(Some((child_swf.clone(), None)))
+        },
     )
-    .expect("rebuild from lazy save recipe with base_url");
+    .expect("rebuild from lazy save recipe with resolver");
     assert_eq!(rebuilt_lazy_save.swf_url(), swf_url);
     assert_eq!(rebuilt_lazy_save.base_url(), Some(base_url));
+    assert_eq!(rebuilt_lazy_save.logical_state_hash(), vm.logical_state_hash());
 
     // Pre-packed VM with the same custom base_url + asset bundle emits TLV_BASE_URL and
     // TLV_ASSET_MANIFEST_SHA256, and full rebuild reproduces identical child-SWF state.
@@ -1961,4 +1977,171 @@ fn custom_base_url_and_lazy_asset_resolver_load_child_swf_and_persist_tlv() {
     assert_eq!(rebuilt_packed_save.swf_url(), swf_url);
     assert_eq!(rebuilt_packed_save.base_url(), Some(base_url));
     assert_eq!(rebuilt_packed_save.logical_state_hash(), packed_vm.logical_state_hash());
+}
+
+#[test]
+fn sitelock_url_vs_custom_base_redirect_and_chained_avm2_lazy_loads() {
+    let root = repo_root();
+
+    // 1. AVM1 MovieClipLoader (`mcl_events_swf_version`): ActionScript observes sitelock `_url`
+    //    while relative child SWFs resolve against custom `base_url` (with query string!) and
+    //    redirected `final_url` is observed via `mc._url`!
+    let mcl_dir = root.join("tests/tests/swfs/avm1/mcl_events_swf_version");
+    let mcl_parent = std::fs::read(mcl_dir.join("test.swf")).expect("read mcl test.swf");
+    let sitelock_url = "https://sitelock.example.test/games/hw/preloader.swf";
+    let custom_base = "https://cdn.example.test/hw/children?ver=9";
+    let mut mcl_vm = DeterministicVm::new_with_full_options(
+        &mcl_parent,
+        sitelock_url,
+        Some(custom_base),
+        DeterministicConfig::new(0x517E_10C0, 1_710_000_000_000).with_fixed_fps(Some(30.0)),
+        Vec::new(),
+        BTreeMap::new(),
+        true,
+        Vec::new(),
+        "build-sitelock".into(),
+        "commit-sitelock".into(),
+    )
+    .expect("boot mcl_events_swf_version");
+    mcl_vm.set_capture_traces(true);
+    let mut mcl_traces = Vec::new();
+    for _ in 0..24 {
+        mcl_vm.step_frame(&[], false);
+        while mcl_vm.has_pending_asset_requests() {
+            for req in mcl_vm.pending_asset_requests() {
+                assert!(
+                    req.resolved_url.starts_with("https://cdn.example.test/hw/children/"),
+                    "child must resolve under custom base path even with ?ver=9, got {}",
+                    req.resolved_url
+                );
+                let file_name = req.resolved_url.rsplit('/').next().unwrap();
+                let bytes = std::fs::read(mcl_dir.join(file_name)).expect("read child swf");
+                let redirect = if file_name == "child5.swf" {
+                    Some("https://mirror.example.test/redir/child5_v2.swf")
+                } else {
+                    None
+                };
+                mcl_vm.provide_virtual_asset_with_options(
+                    &req.resolved_url,
+                    redirect,
+                    Some(&req.request_key),
+                    &bytes,
+                );
+            }
+        }
+        mcl_traces.extend(mcl_vm.drain_traces());
+    }
+    assert!(
+        mcl_traces
+            .iter()
+            .any(|t| t.contains(&format!("_url={sitelock_url}"))),
+        "ActionScript must observe custom sitelock _url, got: {mcl_traces:?}"
+    );
+    assert!(
+        mcl_traces
+            .iter()
+            .any(|t| t.contains("mc._url=https://mirror.example.test/redir/child5_v2.swf")),
+        "ActionScript mc._url must observe redirected final_url, got: {mcl_traces:?}"
+    );
+
+    // 2. Chained AVM2 nested Loader (`avm2/loader_loaderurl`: test.swf -> load1.swf -> load2.swf)
+    let chain_dir = root.join("tests/tests/swfs/avm2/loader_loaderurl");
+    let chain_parent = std::fs::read(chain_dir.join("test.swf")).expect("read chain test.swf");
+    let mut chain_vm = DeterministicVm::new_with_full_options(
+        &chain_parent,
+        "https://sitelock.example.test/chain/test.swf",
+        Some("https://cdn.example.test/chain_assets"),
+        DeterministicConfig::new(0x0C4A_1401, 1_710_000_000_000).with_fixed_fps(Some(30.0)),
+        Vec::new(),
+        BTreeMap::new(),
+        true,
+        Vec::new(),
+        "build-chain".into(),
+        "commit-chain".into(),
+    )
+    .expect("boot avm2/loader_loaderurl");
+    chain_vm.set_capture_traces(true);
+    let mut chain_urls = Vec::new();
+    let mut chain_traces = Vec::new();
+    for _ in 0..12 {
+        chain_vm.step_frame(&[], false);
+        while chain_vm.has_pending_asset_requests() {
+            for req in chain_vm.pending_asset_requests() {
+                chain_urls.push(req.resolved_url.clone());
+                let file_name = req.resolved_url.rsplit('/').next().unwrap();
+                let bytes = std::fs::read(chain_dir.join(file_name)).expect("read chained child");
+                chain_vm.provide_virtual_asset_with_options(
+                    &req.resolved_url,
+                    None,
+                    Some(&req.request_key),
+                    &bytes,
+                );
+            }
+        }
+        chain_traces.extend(chain_vm.drain_traces());
+    }
+    assert!(
+        chain_urls.iter().any(|u| u.ends_with("/load1.swf"))
+            && chain_urls.iter().any(|u| u.ends_with("/load2.swf")),
+        "Chained AVM2 Loader must lazily fetch both load1.swf and load2.swf, got: {chain_urls:?}"
+    );
+    assert!(
+        chain_traces.iter().any(|t| t.contains("Loaded #1"))
+            && chain_traces.iter().any(|t| t.contains("Loaded #2")),
+        "Expected both chained SWF traces, got: {chain_traces:?}"
+    );
+
+    // 3. AVM2 URLLoader multi-asset + missing-file IOError + cached constructor reload
+    let ul_dir = root.join("tests/tests/swfs/avm2/url_loader");
+    let ul_swf = std::fs::read(ul_dir.join("test.swf")).expect("read url_loader test.swf");
+    let ul_txt = std::fs::read(ul_dir.join("data.txt")).expect("read data.txt");
+    let ul_bin = std::fs::read(ul_dir.join("data.bin")).expect("read data.bin");
+    let mut ul_vm = DeterministicVm::new_with_full_options(
+        &ul_swf,
+        "https://sitelock.example.test/ul/test.swf",
+        Some("https://cdn.example.test/ul_data"),
+        DeterministicConfig::new(0x0001_0AD0, 1_710_000_000_000).with_fixed_fps(Some(30.0)),
+        Vec::new(),
+        BTreeMap::new(),
+        true,
+        Vec::new(),
+        "build-ul".into(),
+        "commit-ul".into(),
+    )
+    .expect("boot avm2/url_loader");
+    ul_vm.set_capture_traces(true);
+    let mut ul_traces = Vec::new();
+    for _ in 0..20 {
+        ul_vm.step_frame(&[], false);
+        while ul_vm.has_pending_asset_requests() {
+            for req in ul_vm.pending_asset_requests() {
+                if req.resolved_url == "https://cdn.example.test/ul_data/data.txt" {
+                    ul_vm.provide_virtual_asset_with_options(
+                        &req.resolved_url,
+                        None,
+                        Some(&req.request_key),
+                        &ul_txt,
+                    );
+                } else if req.resolved_url == "https://cdn.example.test/ul_data/data.bin" {
+                    ul_vm.provide_virtual_asset_with_options(
+                        &req.resolved_url,
+                        None,
+                        Some(&req.request_key),
+                        &ul_bin,
+                    );
+                } else {
+                    ul_vm.fail_virtual_asset_with_key(
+                        &req.resolved_url,
+                        Some(&req.request_key),
+                        "404 Not Found",
+                    );
+                }
+            }
+        }
+        ul_traces.extend(ul_vm.drain_traces());
+    }
+    assert!(ul_traces.iter().any(|t| t.contains("Loaded text:")), "missing text trace: {ul_traces:?}");
+    assert!(ul_traces.iter().any(|t| t.contains("Loaded binary with length:")), "missing binary trace: {ul_traces:?}");
+    assert!(ul_traces.iter().any(|t| t.contains("IOErrorEvent.IO_ERROR")), "missing IOError trace: {ul_traces:?}");
+    assert!(ul_traces.iter().any(|t| t.contains("Loaded using constructor:")), "missing constructor trace: {ul_traces:?}");
 }

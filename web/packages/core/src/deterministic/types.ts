@@ -8,6 +8,8 @@ export interface VirtualAssetRequest {
     rawUrl: string;
     /** Resolved URL computed against the active `baseUrl` / `swfUrl`. */
     resolvedUrl: string;
+    /** Canonical request deduplication key (includes method + body SHA-256 for POST). */
+    requestKey?: string;
     /** HTTP method (`"GET"` or `"POST"`). */
     method: string;
     /** Optional POST body bytes, if present. */
@@ -492,8 +494,17 @@ export interface WasmDetVmInstance {
     explicit_base_url?(): string | undefined;
     has_pending_asset_requests?(): boolean;
     pending_asset_requests_json?(): string;
-    provide_virtual_asset?(url: string, bytes: Uint8Array): void;
-    fail_virtual_asset?(url: string, errorMessage: string): void;
+    provide_virtual_asset?(
+        url: string,
+        bytes: Uint8Array,
+        finalUrl?: string | null,
+        requestKey?: string | null,
+    ): void;
+    fail_virtual_asset?(
+        url: string,
+        errorMessage: string,
+        requestKey?: string | null,
+    ): void;
     free(): void;
 }
 
@@ -576,6 +587,7 @@ export interface DeterministicPlayerAPI {
     provideVirtualAsset(
         url: string,
         data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+        finalUrl?: string,
     ): void;
     failVirtualAsset(url: string, errorMessage?: string): void;
     saveStateDelta(options?: SaveStateOptions): Promise<Uint8Array>;

@@ -1179,7 +1179,20 @@ impl DeterministicVm {
     /// Provides bytes for an on-demand external asset request and synchronously polls
     /// waiting navigator tasks inside the active deterministic scope.
     pub fn provide_virtual_asset(&mut self, url: &str, bytes: &[u8]) {
-        self.navigator_handle.provide_asset(url, bytes.to_vec());
+        self.provide_virtual_asset_with_options(url, None, None, bytes);
+    }
+
+    /// Provides bytes for an on-demand external asset request with optional redirected
+    /// `final_url` and explicit `request_key`, then synchronously polls navigator tasks.
+    pub fn provide_virtual_asset_with_options(
+        &mut self,
+        url: &str,
+        final_url: Option<&str>,
+        request_key: Option<&str>,
+        bytes: &[u8],
+    ) {
+        self.navigator_handle
+            .provide_asset_with_options(url, final_url, request_key, bytes.to_vec());
         {
             let _det_guard = self
                 .virtual_clock
@@ -1194,7 +1207,19 @@ impl DeterministicVm {
     /// Marks an on-demand external asset request as failed and synchronously polls
     /// waiting navigator tasks inside the active deterministic scope.
     pub fn fail_virtual_asset(&mut self, url: &str, error_message: &str) {
-        self.navigator_handle.fail_asset(url, error_message);
+        self.fail_virtual_asset_with_key(url, None, error_message);
+    }
+
+    /// Marks an on-demand external asset request as failed with an optional explicit
+    /// `request_key`, then synchronously polls waiting navigator tasks.
+    pub fn fail_virtual_asset_with_key(
+        &mut self,
+        url: &str,
+        request_key: Option<&str>,
+        error_message: &str,
+    ) {
+        self.navigator_handle
+            .fail_asset_with_key(url, request_key, error_message);
         {
             let _det_guard = self
                 .virtual_clock
@@ -1204,6 +1229,213 @@ impl DeterministicVm {
         }
         self.prepared_snapshot_frame = None;
         self.refresh_logical_state_hash();
+    }
+
+    /// Rebuilds state from a `ReplayEnvelope` while resolving on-demand external assets
+    /// through a host callback (supporting lazy-mode runs and hybrid pre-packed + lazy runs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_from_replay_with_resolver<F>(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        envelope: &ReplayEnvelope,
+        target_frame: u32,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        wasm_build_id: String,
+        ruffle_commit: String,
+        mut resolver: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&PendingAssetRequest) -> Result<Option<(Vec<u8>, Option<String>)>, String>,
+    {
+        let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
+        if swf_sha256 != envelope.swf_sha256 {
+            return Err(format!(
+                "SWF SHA-256 mismatch: expected {}, got {}",
+                format_hex_bytes(&envelope.swf_sha256),
+                format_hex_bytes(&swf_sha256)
+            ));
+        }
+
+        let actual_manifest = crate::backends::compute_asset_manifest_sha256(&virtual_assets);
+        match envelope.asset_manifest_sha256() {
+            Some(expected_manifest) if expected_manifest != actual_manifest => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
+                    format_hex_bytes(&expected_manifest),
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            None if !virtual_assets.is_empty() => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: replay has no virtual assets, host provided {}",
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            _ => {}
+        }
+
+        let mut cfg = DeterministicConfig::new(envelope.seed, envelope.start_epoch_ms)
+            .with_fixed_fps(Some(envelope.fixed_fps));
+        if let Some(tz) = envelope.timezone_offset_secs() {
+            cfg = cfg.with_timezone_offset_secs(tz);
+        }
+        if let Some(max_checks) = envelope.max_timeout_checks() {
+            cfg = cfg.with_max_timeout_checks(Some(max_checks));
+        }
+        let parameters = envelope.parameters();
+        let effective_swf_url = if swf_url.trim().is_empty() {
+            envelope.swf_url().unwrap_or("")
+        } else {
+            swf_url
+        };
+        let mut vm = Self::new_with_full_options(
+            swf_bytes,
+            effective_swf_url,
+            envelope.base_url(),
+            cfg,
+            envelope.initial_sols.clone(),
+            virtual_assets,
+            true,
+            parameters,
+            wasm_build_id,
+            ruffle_commit,
+        )?;
+
+        let mut drain_pending = |vm: &mut Self| -> Result<(), String> {
+            for _round in 0..64 {
+                if !vm.has_pending_asset_requests() {
+                    break;
+                }
+                let pending = vm.pending_asset_requests();
+                if pending.is_empty() {
+                    break;
+                }
+                for req in pending {
+                    match resolver(&req) {
+                        Ok(Some((bytes, final_url))) => {
+                            vm.provide_virtual_asset_with_options(
+                                &req.resolved_url,
+                                final_url.as_deref(),
+                                Some(&req.request_key),
+                                &bytes,
+                            );
+                        }
+                        Ok(None) => {
+                            vm.fail_virtual_asset_with_key(
+                                &req.resolved_url,
+                                Some(&req.request_key),
+                                &format!("Asset resolver returned no data for {}", req.resolved_url),
+                            );
+                        }
+                        Err(err) => {
+                            vm.fail_virtual_asset_with_key(
+                                &req.resolved_url,
+                                Some(&req.request_key),
+                                &err,
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        drain_pending(&mut vm)?;
+
+        let clamped_target = target_frame.min(envelope.total_frames);
+        let mut by_frame: BTreeMap<u32, Vec<ReplayInputEvent>> = BTreeMap::new();
+        for stamped in &envelope.events {
+            if stamped.frame < clamped_target {
+                by_frame
+                    .entry(stamped.frame)
+                    .or_default()
+                    .push(stamped.event.clone());
+            }
+        }
+
+        for frame in 0..clamped_target {
+            let is_last = frame + 1 == clamped_target;
+            let frame_inputs = by_frame.remove(&frame).unwrap_or_default();
+            vm.step_frame(&frame_inputs, is_last);
+            drain_pending(&mut vm)?;
+        }
+
+        Ok(vm)
+    }
+
+    /// Rebuilds state from a `SaveStateEnvelope`'s Layer 1 canonical recipe while resolving
+    /// on-demand external assets through a host callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_from_save_state_recipe_with_resolver<F>(
+        swf_bytes: &[u8],
+        swf_url: &str,
+        save: &SaveStateEnvelope,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        wasm_build_id: String,
+        ruffle_commit: String,
+        resolver: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&PendingAssetRequest) -> Result<Option<(Vec<u8>, Option<String>)>, String>,
+    {
+        let swf_sha256: [u8; 32] = Sha256::digest(swf_bytes).into();
+        if swf_sha256 != save.swf_sha256 {
+            return Err(format!(
+                "SWF SHA-256 mismatch: expected {}, got {}",
+                format_hex_bytes(&save.swf_sha256),
+                format_hex_bytes(&swf_sha256)
+            ));
+        }
+        let actual_manifest = crate::backends::compute_asset_manifest_sha256(&virtual_assets);
+        match save.asset_manifest_sha256() {
+            Some(expected_manifest) if expected_manifest != actual_manifest => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: expected {}, got {}",
+                    format_hex_bytes(&expected_manifest),
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            None if !virtual_assets.is_empty() => {
+                return Err(format!(
+                    "Virtual asset manifest SHA-256 mismatch: save state has no virtual assets, host provided {}",
+                    format_hex_bytes(&actual_manifest)
+                ));
+            }
+            _ => {}
+        }
+        if save.canonical_recipe.is_empty() {
+            return Err(
+                "Save state does not contain a Layer 1 canonical recipe for cross-version recovery"
+                    .into(),
+            );
+        }
+        let mut replay = ReplayEnvelope::decode(&save.canonical_recipe)?;
+        if replay.base_url().is_none()
+            && let Some(save_base) = save.base_url()
+        {
+            replay.set_base_url(save_base);
+        }
+        if save.frame_index > replay.total_frames {
+            return Err(format!(
+                "Save state frame_index ({}) exceeds canonical recipe total_frames ({})",
+                save.frame_index, replay.total_frames
+            ));
+        }
+        let effective_swf_url = if swf_url.trim().is_empty() {
+            save.swf_url().unwrap_or("")
+        } else {
+            swf_url
+        };
+        Self::rebuild_from_replay_with_resolver(
+            swf_bytes,
+            effective_swf_url,
+            &replay,
+            save.frame_index,
+            virtual_assets,
+            wasm_build_id,
+            ruffle_commit,
+            resolver,
+        )
     }
 
     pub fn parameters(&self) -> &[(String, String)] {

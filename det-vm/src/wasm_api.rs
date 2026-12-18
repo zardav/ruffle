@@ -571,12 +571,29 @@ impl WasmDeterministicVm {
         serde_json::to_string(&pending).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    pub fn provide_virtual_asset(&mut self, url: &str, bytes: &[u8]) {
-        self.inner.provide_virtual_asset(url, bytes);
+    pub fn provide_virtual_asset(
+        &mut self,
+        url: &str,
+        bytes: &[u8],
+        final_url: Option<String>,
+        request_key: Option<String>,
+    ) {
+        self.inner.provide_virtual_asset_with_options(
+            url,
+            final_url.as_deref(),
+            request_key.as_deref(),
+            bytes,
+        );
     }
 
-    pub fn fail_virtual_asset(&mut self, url: &str, error_message: &str) {
-        self.inner.fail_virtual_asset(url, error_message);
+    pub fn fail_virtual_asset(
+        &mut self,
+        url: &str,
+        error_message: &str,
+        request_key: Option<String>,
+    ) {
+        self.inner
+            .fail_virtual_asset_with_key(url, request_key.as_deref(), error_message);
     }
 }
 

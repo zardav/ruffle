@@ -6507,4 +6507,696 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         ctrlReplay.destroy();
         ctrlMissing.destroy();
     });
+
+    it("pauses live play() rAF loop across staggered async assetResolver latencies AND manual lazyAssets: true mode", async function () {
+        this.timeout(30_000);
+        const parentSwf = new Uint8Array(
+            fs.readFileSync(
+                path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/test.swf"),
+            ),
+        );
+        const childSwf = new Uint8Array(
+            fs.readFileSync(
+                path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/target.swf"),
+            ),
+        );
+        const swfUrl = "https://sitelock.example.test/live/preloader.swf";
+        const baseUrl = "https://cdn.example.test/live/v1";
+        const expectedTarget = "https://cdn.example.test/live/v1/target.swf";
+
+        const origRaf = globalThis.requestAnimationFrame;
+        const origCancel = globalThis.cancelAnimationFrame;
+        const origPerfNow = performance.now.bind(performance);
+        let fakeNow = 1000;
+        let nextRafId = 1;
+        const rafQueue = new Map<number, FrameRequestCallback>();
+        globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+            const id = nextRafId++;
+            rafQueue.set(id, cb);
+            return id;
+        }) as typeof requestAnimationFrame;
+        globalThis.cancelAnimationFrame = ((id: number) => {
+            rafQueue.delete(id);
+        }) as typeof cancelAnimationFrame;
+        performance.now = () => fakeNow;
+
+        const pumpRaf = (deltaMs: number) => {
+            fakeNow += deltaMs;
+            const entries = Array.from(rafQueue.entries());
+            rafQueue.clear();
+            for (const [, cb] of entries) {
+                cb(fakeNow);
+            }
+        };
+
+        const runLivePeer = async (delayMs: number, useAlias: boolean) => {
+            const ctrl = new DeterministicController();
+            const traces: string[] = [];
+            ctrl.setTraceObserver((m) => traces.push(m));
+            const resolver = async (url: string) => {
+                await new Promise((r) => setTimeout(r, delayMs));
+                return url === expectedTarget ? childSwf : null;
+            };
+            ctrl.configureDeterminism({
+                seed: 0x11FE_1A29n,
+                startEpochMs: 1_710_000_000_000,
+                fixedFps: 30,
+                wasmLoader: makeNodeWasmLoader(),
+                ...(useAlias
+                    ? { assetFetcher: resolver }
+                    : { assetResolver: resolver }),
+            });
+            await ctrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+            ctrl.play();
+            // Pump 1 frame (34ms @ 30fps) -> triggers lazy loadMovie & pauses live loop
+            pumpRaf(34);
+            const pausedFrame = ctrl.getFrameIndex();
+            // Pumping extra rAF ticks while fetch is still pending must NOT advance frameIndex
+            pumpRaf(34);
+            pumpRaf(34);
+            assert.strictEqual(
+                ctrl.getFrameIndex(),
+                pausedFrame,
+                "live play() rAF must stay paused while async assetResolver is in flight",
+            );
+            // Wait for fetch to settle, then advance to frame 8
+            await new Promise((r) => setTimeout(r, delayMs + 25));
+            let guard = 0;
+            while (ctrl.getFrameIndex() < 8 && guard++ < 40) {
+                pumpRaf(34);
+                await new Promise((r) => setTimeout(r, 2));
+            }
+            ctrl.pause();
+            const out = {
+                frame: ctrl.getFrameIndex(),
+                logical: ctrl.getLogicalStateHash(),
+                ram: ctrl.getStateHash(),
+                traces,
+            };
+            ctrl.destroy();
+            return out;
+        };
+
+        const manualCtrl = new DeterministicController();
+        try {
+            const peerA = await runLivePeer(15, false);
+            const peerB = await runLivePeer(45, true);
+            assert.strictEqual(peerA.frame, 8);
+            assert.strictEqual(peerB.frame, 8);
+            assert.ok(
+                peerA.traces.some((t) => t.includes("Child movie loaded!")),
+                `Live peer A missing child trace: ${JSON.stringify(peerA.traces)}`,
+            );
+            assert.deepStrictEqual(peerA.traces, peerB.traces);
+            assert.strictEqual(
+                peerA.logical,
+                peerB.logical,
+                "Live play() peers with different fetch delays must hit identical logical hash",
+            );
+            assert.strictEqual(
+                peerA.ram,
+                peerB.ram,
+                "Live play() peers with different fetch delays must hit identical raw WASM RAM hash",
+            );
+
+            // Manual lazyAssets: true (NO assetResolver) must ALSO pause live play() rAF!
+            const manualTraces: string[] = [];
+            manualCtrl.setTraceObserver((m) => manualTraces.push(m));
+            manualCtrl.configureDeterminism({
+                seed: 0x11FE_1A29n,
+                startEpochMs: 1_710_000_000_000,
+                fixedFps: 30,
+                wasmLoader: makeNodeWasmLoader(),
+                lazyAssets: true,
+            });
+            await manualCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+            manualCtrl.play();
+            pumpRaf(34);
+            assert.strictEqual(manualCtrl.hasPendingAssetRequests(), true);
+            const frozenFrame = manualCtrl.getFrameIndex();
+            for (let i = 0; i < 8; i++) {
+                pumpRaf(34);
+            }
+            assert.strictEqual(
+                manualCtrl.getFrameIndex(),
+                frozenFrame,
+                "Manual lazyAssets: true must pause live play() rAF until host provides asset",
+            );
+            const pending = manualCtrl.getPendingAssetRequests();
+            assert.strictEqual(pending.length, 1);
+            assert.strictEqual(pending[0]?.resolvedUrl, expectedTarget);
+            manualCtrl.provideVirtualAsset(pending[0]!.resolvedUrl, childSwf);
+            assert.strictEqual(manualCtrl.hasPendingAssetRequests(), false);
+            for (let i = 0; i < 12 && manualCtrl.getFrameIndex() < 8; i++) {
+                pumpRaf(34);
+            }
+            manualCtrl.pause();
+            assert.strictEqual(manualCtrl.getFrameIndex(), 8);
+            assert.ok(
+                manualTraces.some((t) => t.includes("Child movie loaded!")),
+                `Manual lazyAssets play() missing child trace: ${JSON.stringify(manualTraces)}`,
+            );
+            assert.strictEqual(manualCtrl.getLogicalStateHash(), peerA.logical);
+        } finally {
+            manualCtrl.destroy();
+            globalThis.requestAnimationFrame = origRaf;
+            globalThis.cancelAnimationFrame = origCancel;
+            performance.now = origPerfNow;
+        }
+    });
+
+    it("preserves raw getStateHash() across redirect rollback, fast-delta/recipe loadStateDelta, baseUrl-only mismatch, and sync vs async vs packed parity", async function () {
+        this.timeout(45_000);
+        const mclDir = path.join(repoRoot, "tests/tests/swfs/avm1/mcl_events_swf_version");
+        const mclParent = new Uint8Array(fs.readFileSync(path.join(mclDir, "test.swf")));
+        const sitelockUrl = "https://sitelock.example.test/games/mcl/preloader.swf";
+        const customBase = "https://cdn.example.test/mcl/assets?v=5";
+        const redirectUrl = "https://mirror.example.test/redir/child5_v2.swf";
+
+        const loadChild = (url: string): { data: Uint8Array; url?: string } | null => {
+            if (!url.startsWith("https://cdn.example.test/mcl/assets/")) {
+                return null;
+            }
+            const name = url.slice(url.lastIndexOf("/") + 1);
+            const filePath = path.join(mclDir, name);
+            if (!fs.existsSync(filePath)) {
+                return null;
+            }
+            const data = new Uint8Array(fs.readFileSync(filePath));
+            return name === "child5.swf" ? { data, url: redirectUrl } : { data };
+        };
+
+        // 1. Async assetResolver with { data, url } redirect + query-string base
+        const asyncCtrl = new DeterministicController();
+        const asyncTraces: string[] = [];
+        asyncCtrl.setTraceObserver((m) => asyncTraces.push(m));
+        let fetchCount = 0;
+        asyncCtrl.configureDeterminism({
+            seed: 0x517E_2026n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async (url) => {
+                fetchCount++;
+                await new Promise((r) => setTimeout(r, 3));
+                return loadChild(url);
+            },
+        });
+        await asyncCtrl.loadSwf(mclParent, sitelockUrl, [], [], customBase);
+        asyncCtrl.enableRollbackBuffer(30, 1);
+        for (let f = 0; f < 12; f++) {
+            await asyncCtrl.stepFrameAsync([], { render: true, playAudio: false });
+        }
+        assert.ok(
+            asyncTraces.some((t) => t.includes(`_url=${sitelockUrl}`)),
+            `ActionScript must observe sitelock _url=${sitelockUrl}, got: ${JSON.stringify(asyncTraces.slice(0, 15))}`,
+        );
+        assert.ok(
+            asyncTraces.some((t) => t.includes(`mc._url=${redirectUrl}`)),
+            `ActionScript mc._url must observe redirect ${redirectUrl}, got: ${JSON.stringify(asyncTraces.slice(0, 20))}`,
+        );
+
+        // Raw WASM RAM hash parity across rollback with { data, url } redirect!
+        const ramBeforeRb = asyncCtrl.getStateHash();
+        const logBeforeRb = asyncCtrl.getLogicalStateHash();
+        const fetchesBeforeRb = fetchCount;
+        await asyncCtrl.rollbackAndResimulate(0, {}, { renderIntermediate: true });
+        assert.strictEqual(
+            fetchCount,
+            fetchesBeforeRb,
+            "Rollback across redirected lazy asset must reuse cache without re-fetching",
+        );
+        assert.strictEqual(asyncCtrl.getLogicalStateHash(), logBeforeRb);
+        assert.strictEqual(
+            asyncCtrl.getStateHash(),
+            ramBeforeRb,
+            "Rollback across { data, url } redirect must preserve exact raw WASM RAM hash",
+        );
+
+        const saveBlob = await asyncCtrl.saveStateDelta();
+        const replayBlob = await asyncCtrl.exportReplay();
+        const saveRamAfter = asyncCtrl.getStateHash();
+        const saveLogAfter = asyncCtrl.getLogicalStateHash();
+
+        // 2. Fast-delta loadStateDelta on peer where ONLY baseUrl differs (t0ConfigMismatch triggered solely by baseUrl)
+        const baseMismatchPeer = new DeterministicController();
+        baseMismatchPeer.configureDeterminism({
+            seed: 0x517E_2026n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: (url) => loadChild(url),
+        });
+        await baseMismatchPeer.loadSwf(
+            mclParent,
+            sitelockUrl,
+            [],
+            [],
+            "https://other-cdn.example.test/wrong-base",
+        );
+        const fastRes = await baseMismatchPeer.loadStateDelta(saveBlob);
+        assert.strictEqual(fastRes.mode, "fast-delta");
+        assert.strictEqual(baseMismatchPeer.getLogicalStateHash(), saveLogAfter);
+        assert.strictEqual(
+            baseMismatchPeer.getStateHash(),
+            saveRamAfter,
+            "Fast-delta loadStateDelta with baseUrl-only mismatch must preserve raw WASM RAM hash",
+        );
+
+        // 3. Cross-version Layer-1 recipe recovery (tampered wasm_build_id) through assetResolver + TLV_BASE_URL
+        const parsedSave = parseSaveStateEnvelope(saveBlob);
+        const tamperedSave = await encodeSaveStateEnvelope({
+            wasmBuildId: "forced-different-build-id",
+            ruffleCommit: parsedSave.header.ruffle_commit,
+            swfSha256Hex: parsedSave.header.swf_sha256,
+            frameIndex: parsedSave.header.frame_index,
+            seed: 0x517E_2026n,
+            startEpochMs: parsedSave.header.start_epoch_ms,
+            fixedFps: parsedSave.header.fixed_fps,
+            rawMemLen: parsedSave.header.raw_mem_len,
+            stateHash: BigInt("0x" + parsedSave.header.state_hash),
+            sols: [],
+            canonicalRecipe: parsedSave.canonicalRecipe!,
+            pageDeltaGz: parsedSave.pageDeltaGz,
+            swfUrl: parsedSave.header.swf_url ?? undefined,
+            baseUrl: parsedSave.header.base_url ?? undefined,
+        });
+        const recipePeer = new DeterministicController();
+        recipePeer.configureDeterminism({
+            seed: 0x517E_2026n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async (url) => {
+                await new Promise((r) => setTimeout(r, 2));
+                return loadChild(url);
+            },
+        });
+        await recipePeer.loadSwf(mclParent, sitelockUrl, [], [], "https://stale-base.example.test/old");
+        const recipeRes = await recipePeer.loadStateDelta(tamperedSave);
+        assert.strictEqual(recipeRes.mode, "recipe-rebuild");
+        assert.strictEqual(
+            recipePeer.getLogicalStateHash(),
+            saveLogAfter,
+            "Cross-version recipe recovery must restore TLV_BASE_URL and match logical hash",
+        );
+
+        // 4. loadReplay() canReuseBaselineT0 invalidation when ONLY baseUrl differs + raw RAM hash check
+        const replayPeer = new DeterministicController();
+        replayPeer.configureDeterminism({
+            seed: 0x517E_2026n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: (url) => loadChild(url),
+        });
+        await replayPeer.loadSwf(
+            mclParent,
+            sitelockUrl,
+            [],
+            [],
+            "https://other-cdn.example.test/only-base-differs",
+        );
+        await replayPeer.loadReplay(replayBlob);
+        await replayPeer.seekReplay(12);
+        assert.strictEqual(replayPeer.getLogicalStateHash(), saveLogAfter);
+
+        // 5. Sync resolver vs async resolver vs pre-packed virtualAssets parity (using avm1/loadmovie)
+        const lmParent = new Uint8Array(
+            fs.readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/test.swf")),
+        );
+        const lmChild = new Uint8Array(
+            fs.readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/target.swf")),
+        );
+        const lmBase = "https://cdn.example.test/lm";
+        const lmTarget = "https://cdn.example.test/lm/target.swf";
+        const syncLm = new DeterministicController();
+        syncLm.configureDeterminism({
+            seed: 0xAA11n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: (url) => (url === lmTarget ? lmChild : null),
+        });
+        await syncLm.loadSwf(lmParent, sitelockUrl, [], [], lmBase);
+        for (let f = 0; f < 8; f++) {
+            syncLm.stepFrame([], { render: true, playAudio: false });
+        }
+
+        const asyncLm = new DeterministicController();
+        asyncLm.configureDeterminism({
+            seed: 0xAA11n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async (url) => {
+                await new Promise((r) => setTimeout(r, 5));
+                return url === lmTarget ? lmChild : null;
+            },
+        });
+        await asyncLm.loadSwf(lmParent, sitelockUrl, [], [], lmBase);
+        for (let f = 0; f < 8; f++) {
+            await asyncLm.stepFrameAsync([], { render: true, playAudio: false });
+        }
+
+        const packedLm = new DeterministicController();
+        packedLm.configureDeterminism({
+            seed: 0xAA11n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            virtualAssets: { [lmTarget]: lmChild },
+        });
+        await packedLm.loadSwf(lmParent, sitelockUrl, [], [], lmBase);
+        for (let f = 0; f < 8; f++) {
+            packedLm.stepFrame([], { render: true, playAudio: false });
+        }
+        assert.strictEqual(syncLm.getLogicalStateHash(), asyncLm.getLogicalStateHash());
+        assert.strictEqual(syncLm.getStateHash(), asyncLm.getStateHash());
+        assert.strictEqual(packedLm.getLogicalStateHash(), asyncLm.getLogicalStateHash());
+
+        asyncCtrl.destroy();
+        baseMismatchPeer.destroy();
+        recipePeer.destroy();
+        replayPeer.destroy();
+        syncLm.destroy();
+        asyncLm.destroy();
+        packedLm.destroy();
+    });
+
+    it("supports chained AVM2 loads, hybrid virtualAssets + assetResolver, deferred auto-checkpoints, rewindFrames, and stepUntilAsync", async function () {
+        this.timeout(45_000);
+        // 1. Chained AVM2 nested Loader (`test.swf -> load1.swf -> load2.swf`) via stepUntilAsync
+        const chainDir = path.join(repoRoot, "tests/tests/swfs/avm2/loader_loaderurl");
+        const chainSwf = new Uint8Array(fs.readFileSync(path.join(chainDir, "test.swf")));
+        const chainCtrl = new DeterministicController();
+        const chainTraces: string[] = [];
+        chainCtrl.setTraceObserver((m) => chainTraces.push(m));
+        chainCtrl.configureDeterminism({
+            seed: 0xC4A1n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async (url) => {
+                await new Promise((r) => setTimeout(r, 2));
+                const name = url.slice(url.lastIndexOf("/") + 1);
+                const fp = path.join(chainDir, name);
+                return fs.existsSync(fp) ? new Uint8Array(fs.readFileSync(fp)) : null;
+            },
+        });
+        await chainCtrl.loadSwf(
+            chainSwf,
+            "https://sitelock.example.test/chain/test.swf",
+            [],
+            [],
+            "https://cdn.example.test/chain",
+        );
+        await chainCtrl.stepUntilAsync(
+            () => chainTraces.some((t) => t.includes("Loaded #2")),
+            { maxFrames: 20, renderLastOnly: true },
+        );
+        assert.ok(chainTraces.some((t) => t.includes("Loaded #1")));
+        assert.ok(chainTraces.some((t) => t.includes("Loaded #2")));
+        await chainCtrl.stepUntilAsync(chainCtrl.getFrameIndex() + 3, {
+            renderLastOnly: true,
+        });
+
+        // 2. Hybrid pre-packed virtualAssets (`data.txt`) + lazy assetResolver (`data.bin`) + IOError (`missingFile.bin`)
+        const ulDir = path.join(repoRoot, "tests/tests/swfs/avm2/url_loader");
+        const ulSwf = new Uint8Array(fs.readFileSync(path.join(ulDir, "test.swf")));
+        const ulTxt = new Uint8Array(fs.readFileSync(path.join(ulDir, "data.txt")));
+        const ulBin = new Uint8Array(fs.readFileSync(path.join(ulDir, "data.bin")));
+        const hybridCtrl = new DeterministicController();
+        const hybridTraces: string[] = [];
+        const lazySeen: string[] = [];
+        hybridCtrl.setTraceObserver((m) => hybridTraces.push(m));
+        hybridCtrl.configureDeterminism({
+            seed: 0x47B2n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            checkpointIntervalFrames: 1,
+            virtualAssets: { "https://cdn.example.test/ul/data.txt": ulTxt },
+            assetResolver: async (url) => {
+                lazySeen.push(url);
+                await new Promise((r) => setTimeout(r, 2));
+                return url === "https://cdn.example.test/ul/data.bin"
+                    ? ulBin.buffer.slice(ulBin.byteOffset, ulBin.byteOffset + ulBin.byteLength)
+                    : undefined;
+            },
+        });
+        await hybridCtrl.loadSwf(
+            ulSwf,
+            "https://sitelock.example.test/ul/test.swf",
+            [],
+            [],
+            "https://cdn.example.test/ul",
+        );
+        // Enable rollback ring buffer on top of deferred auto-checkpointing
+        hybridCtrl.enableRollbackBuffer(25, 1);
+        for (let f = 0; f < 18; f++) {
+            await hybridCtrl.stepFrameAsync([], { render: false, playAudio: false });
+        }
+        assert.ok(!lazySeen.includes("https://cdn.example.test/ul/data.txt"), "Pre-packed data.txt must not invoke lazy resolver");
+        assert.ok(lazySeen.includes("https://cdn.example.test/ul/data.bin"));
+        assert.ok(hybridTraces.some((t) => t.includes("Loaded text:")));
+        assert.ok(hybridTraces.some((t) => t.includes("Loaded binary with length:")));
+        assert.ok(hybridTraces.some((t) => t.includes("IOErrorEvent.IO_ERROR")));
+        assert.ok(hybridTraces.some((t) => t.includes("Loaded using constructor:")));
+
+        const hybridReplay = await hybridCtrl.exportReplay();
+        const hybridInfo = await inspectReplay(hybridReplay);
+        assert.ok(
+            Boolean(hybridInfo.header.asset_manifest_sha256),
+            "Hybrid run with pre-packed T0 virtualAssets must emit TLV_ASSET_MANIFEST_SHA256",
+        );
+        assert.ok(
+            hybridInfo.header.checkpoint_count >= 10,
+            `Deferred auto-checkpoints must capture checkpoints across lazy frames, got ${hybridInfo.header.checkpoint_count}`,
+        );
+
+        // Rewind across lazy load frames
+        const rewoundFrame = await hybridCtrl.rewindFrames(10);
+        assert.strictEqual(rewoundFrame, 8);
+
+        chainCtrl.destroy();
+        hybridCtrl.destroy();
+    });
+
+    it("handles resolver failure matrix, stale in-flight loadSwf cancellation, destroy mid-fetch, manual failVirtualAsset, and invalid UTF-8 TLV 0x000A", async function () {
+        this.timeout(30_000);
+        const parentSwf = new Uint8Array(
+            fs.readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/test.swf")),
+        );
+        const childSwf = new Uint8Array(
+            fs.readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/target.swf")),
+        );
+        const swfUrl = "https://sitelock.example.test/err/test.swf";
+        const baseUrl = "https://cdn.example.test/err";
+        const targetUrl = "https://cdn.example.test/err/target.swf";
+
+        // 1. Sync throw vs async rejection -> deterministic failure parity + cached failure reuse on rollback
+        let throwCalls = 0;
+        const throwCtrl = new DeterministicController();
+        throwCtrl.configureDeterminism({
+            seed: 0xE220n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: () => {
+                throwCalls++;
+                throw new Error("sync boom");
+            },
+        });
+        await throwCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        throwCtrl.enableRollbackBuffer(15, 1);
+        for (let f = 0; f < 6; f++) {
+            await throwCtrl.stepFrameAsync([], { render: false });
+        }
+        const failHash = throwCtrl.getLogicalStateHash();
+        assert.strictEqual(throwCalls, 1);
+        await throwCtrl.rollbackAndResimulate(0, {});
+        assert.strictEqual(throwCalls, 1, "Rollback must reuse cached failure without re-calling resolver");
+        assert.strictEqual(throwCtrl.getLogicalStateHash(), failHash);
+
+        const rejectCtrl = new DeterministicController();
+        rejectCtrl.configureDeterminism({
+            seed: 0xE220n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async () => {
+                await new Promise((r) => setTimeout(r, 5));
+                throw new Error("async reject");
+            },
+        });
+        await rejectCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        for (let f = 0; f < 6; f++) {
+            await rejectCtrl.stepFrameAsync([], { render: false });
+        }
+        assert.strictEqual(rejectCtrl.getLogicalStateHash(), failHash);
+
+        // 2. Manual lazyAssets: true + failVirtualAsset() + resolvePendingAssets() + number[] return type
+        const manualFailCtrl = new DeterministicController();
+        manualFailCtrl.configureDeterminism({
+            seed: 0xE220n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            lazyAssets: true,
+        });
+        await manualFailCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        manualFailCtrl.stepFrame([], { render: false });
+        assert.strictEqual(manualFailCtrl.hasPendingAssetRequests(), true);
+        assert.strictEqual(await manualFailCtrl.resolvePendingAssets(), 0);
+        manualFailCtrl.failVirtualAsset(targetUrl, "manual 404");
+        assert.strictEqual(manualFailCtrl.hasPendingAssetRequests(), false);
+        for (let f = 1; f < 6; f++) {
+            manualFailCtrl.stepFrame([], { render: false });
+        }
+        assert.strictEqual(manualFailCtrl.getLogicalStateHash(), failHash);
+
+        const arrCtrl = new DeterministicController();
+        const arrTraces: string[] = [];
+        arrCtrl.setTraceObserver((m) => arrTraces.push(m));
+        arrCtrl.configureDeterminism({
+            seed: 0xE221n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: () => Array.from(childSwf),
+        });
+        await arrCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        for (let f = 0; f < 6; f++) {
+            arrCtrl.stepFrame([], { render: false });
+        }
+        assert.ok(arrTraces.some((t) => t.includes("Child movie loaded!")));
+
+        // 3. Stale in-flight fetch from SWF #1 must NOT poison SWF #2 after loadSwf()
+        let releaseFirst!: () => void;
+        let staleCalls = 0;
+        const staleCtrl = new DeterministicController();
+        const staleTraces: string[] = [];
+        staleCtrl.setTraceObserver((m) => staleTraces.push(m));
+        staleCtrl.configureDeterminism({
+            seed: 0x57A1n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async () => {
+                staleCalls++;
+                if (staleCalls === 1) {
+                    await new Promise<void>((r) => {
+                        releaseFirst = r;
+                    });
+                    // Return null for SWF #1 AFTER SWF #2 has loaded — must NOT poison SWF #2!
+                    return null;
+                }
+                return childSwf;
+            },
+        });
+        await staleCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        // Trigger SWF #1 fetch synchronously without awaiting resolution
+        staleCtrl.stepFrame([], { render: false });
+        assert.strictEqual(staleCalls, 1);
+        // Immediately switch to SWF #2 before SWF #1 resolves
+        await staleCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        // Now settle SWF #1's stale promise (returning null)
+        releaseFirst();
+        await new Promise((r) => setTimeout(r, 15));
+        for (let f = 0; f < 8; f++) {
+            await staleCtrl.stepFrameAsync([], { render: false });
+        }
+        assert.strictEqual(staleCalls, 2, "Stale SWF #1 failure must not poison SWF #2 cache");
+        assert.ok(staleTraces.some((t) => t.includes("Child movie loaded!")));
+
+        // 4. destroy() while an async fetch Promise is suspended must not emit post-destroy errors
+        let releaseDestroyFetch!: () => void;
+        const destroyCtrl = new DeterministicController();
+        const postDestroyErrors: unknown[] = [];
+        destroyCtrl.on("error", (ev) => postDestroyErrors.push(ev));
+        destroyCtrl.configureDeterminism({
+            seed: 0xDE57n,
+            startEpochMs: 1_710_000_000_000,
+            fixedFps: 30,
+            wasmLoader: makeNodeWasmLoader(),
+            assetResolver: async () => {
+                await new Promise<void>((r) => {
+                    releaseDestroyFetch = r;
+                });
+                return childSwf;
+            },
+        });
+        await destroyCtrl.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        const pendingStep = destroyCtrl.stepFrameAsync([], { render: false }).catch(() => null);
+        await new Promise((r) => setTimeout(r, 5));
+        destroyCtrl.destroy();
+        releaseDestroyFetch();
+        await pendingStep;
+        await new Promise((r) => setTimeout(r, 10));
+        assert.strictEqual(
+            postDestroyErrors.length,
+            0,
+            `destroy() mid-fetch must not emit error events, got: ${JSON.stringify(postDestroyErrors)}`,
+        );
+
+        // 5. JS codec rejects invalid UTF-8 in TLV_BASE_URL (0x000A) for both RFRP and RFSS
+        const validReplay = await encodeReplayEnvelope({
+            wasmBuildId: "b",
+            ruffleCommit: "c",
+            swfSha256Hex: "00".repeat(32),
+            seed: 1n,
+            startEpochMs: 0,
+            fixedFps: 60,
+            totalFrames: 0,
+            initialSols: [],
+            checkpoints: [],
+            events: [],
+            baseUrl: "https://ok.example/a",
+            compression: "none",
+        });
+        const badReplay = new Uint8Array(validReplay);
+        const baseNeedle = new TextEncoder().encode("https://ok.example/a");
+        const repPos = badReplay.findIndex(
+            (_, idx) =>
+                idx + baseNeedle.length <= badReplay.length &&
+                baseNeedle.every((b, j) => badReplay[idx + j] === b),
+        );
+        assert.ok(repPos > 0);
+        badReplay[repPos] = 0xff;
+        badReplay[repPos + 1] = 0xfe;
+        await assert.rejects(() => parseReplayEnvelope(badReplay));
+
+        const validSave = await encodeSaveStateEnvelope({
+            wasmBuildId: "b",
+            ruffleCommit: "c",
+            swfSha256Hex: "00".repeat(32),
+            frameIndex: 0,
+            seed: 1n,
+            startEpochMs: 0,
+            fixedFps: 60,
+            rawMemLen: 0,
+            stateHash: 0n,
+            canonicalRecipe: new Uint8Array(0),
+            pageDeltaGz: null,
+            sols: [],
+            baseUrl: "https://ok.example/a",
+        });
+        const badSave = new Uint8Array(validSave);
+        const savePos = badSave.findIndex(
+            (_, idx) =>
+                idx + baseNeedle.length <= badSave.length &&
+                baseNeedle.every((b, j) => badSave[idx + j] === b),
+        );
+        assert.ok(savePos > 0);
+        badSave[savePos] = 0xff;
+        badSave[savePos + 1] = 0xfe;
+        assert.throws(() => parseSaveStateEnvelope(badSave));
+
+        throwCtrl.destroy();
+        rejectCtrl.destroy();
+        manualFailCtrl.destroy();
+        arrCtrl.destroy();
+        staleCtrl.destroy();
+    });
 });

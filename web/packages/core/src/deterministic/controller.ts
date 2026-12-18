@@ -348,6 +348,7 @@ function alignWasmMemoryBytes(byteLen: number): number {
 interface RawPendingAssetRequest {
     rawUrl: string;
     resolvedUrl: string;
+    requestKey?: string;
     method: string;
     body?: number[];
     contentType?: string;
@@ -422,10 +423,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #swfBytes: Uint8Array | null = null;
     #swfUrl = "";
     #baseUrl = "";
-    #lazyAssetCache = new Map<string, Uint8Array>();
+    #lazyAssetCache = new Map<string, { data: Uint8Array; url: string }>();
     #lazyAssetFailures = new Map<string, string>();
     #inFlightAssetFetches = new Map<string, Promise<LazyAssetFetchOutcome>>();
     #resolvingAssetsPromise: Promise<number> | null = null;
+    #loadGen = 0;
     #configParameters: Array<[string, string]> = [];
     #configInitialSols: Array<[string, number[]]> = [];
     #parameters: Array<[string, string]> = [];
@@ -837,9 +839,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#swfBytes = bytesCopy;
             this.#swfUrl = normalizedSwfUrl;
             this.#baseUrl = normalizedBaseUrl;
+            this.#loadGen++;
             this.#lazyAssetCache.clear();
             this.#lazyAssetFailures.clear();
             this.#inFlightAssetFetches.clear();
+            this.#resolvingAssetsPromise = null;
             this.#initialSols = mergedSols;
             this.#recordedInputsByFrame.clear();
             this.#recordedCheckpoints = [];
@@ -1224,14 +1228,18 @@ export class DeterministicController implements DeterministicPlayerAPI {
     provideVirtualAsset(
         url: string,
         data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+        finalUrl?: string,
     ): void {
         const { vm } = this.#requireReady();
         const bytes = new Uint8Array(normalizeAssetBytes(data));
+        const resolvedFinal =
+            typeof finalUrl === "string" && finalUrl.length > 0 ? finalUrl : url;
         this.#lazyAssetFailures.delete(url);
-        this.#lazyAssetCache.set(url, bytes);
+        this.#lazyAssetCache.set(url, { data: bytes, url: resolvedFinal });
         if (typeof vm.provide_virtual_asset === "function") {
+            const finalArg = resolvedFinal !== url ? resolvedFinal : undefined;
             this.#withHostObserverCallbacks(() => {
-                vm.provide_virtual_asset!(url, bytes);
+                vm.provide_virtual_asset!(url, bytes, finalArg, undefined);
             });
         }
     }
@@ -1242,10 +1250,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
     ): void {
         const { vm } = this.#requireReady();
         const msg = errorMessage || "Virtual asset fetch failed";
+        this.#lazyAssetCache.delete(url);
         this.#lazyAssetFailures.set(url, msg);
         if (typeof vm.fail_virtual_asset === "function") {
             this.#withHostObserverCallbacks(() => {
-                vm.fail_virtual_asset!(url, msg);
+                vm.fail_virtual_asset!(url, msg, undefined);
             });
         }
     }
@@ -1289,6 +1298,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
             if (Array.isArray(item.body)) {
                 req.body = Uint8Array.from(item.body);
             }
+            if (
+                typeof item.requestKey === "string" &&
+                item.requestKey.length > 0
+            ) {
+                req.requestKey = item.requestKey;
+            }
             if (typeof item.contentType === "string") {
                 req.contentType = item.contentType;
             }
@@ -1299,17 +1314,23 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #applyAssetOutcome(
         vm: WasmDetVmInstance,
         resolvedUrl: string,
+        cacheKey: string,
         outcome: LazyAssetFetchOutcome,
         suppressObservers: boolean,
     ): void {
+        const keyArg = cacheKey !== resolvedUrl ? cacheKey : undefined;
         const deliver = (): void => {
             if (outcome.ok) {
-                vm.provide_virtual_asset?.(outcome.url, outcome.data);
-                if (outcome.url !== resolvedUrl) {
-                    vm.provide_virtual_asset?.(resolvedUrl, outcome.data);
-                }
+                const finalArg =
+                    outcome.url !== resolvedUrl ? outcome.url : undefined;
+                vm.provide_virtual_asset?.(
+                    resolvedUrl,
+                    outcome.data,
+                    finalArg,
+                    keyArg,
+                );
             } else {
-                vm.fail_virtual_asset?.(resolvedUrl, outcome.error);
+                vm.fail_virtual_asset?.(resolvedUrl, outcome.error, keyArg);
             }
         };
         if (suppressObservers) {
@@ -1336,6 +1357,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         ) {
             return 0;
         }
+        const loadGen = this.#loadGen;
         const resolver = this.#getAssetResolver();
         let resolvedTotal = 0;
         for (let round = 0; round < 16; round++) {
@@ -1348,24 +1370,27 @@ export class DeterministicController implements DeterministicPlayerAPI {
             }
             let madeProgress = false;
             for (const req of pending) {
-                const key = req.resolvedUrl;
-                const cached = this.#lazyAssetCache.get(key);
+                const reqUrl = req.resolvedUrl;
+                const cacheKey = req.requestKey ?? reqUrl;
+                const cached = this.#lazyAssetCache.get(cacheKey);
                 if (cached) {
                     this.#applyAssetOutcome(
                         vm,
-                        key,
-                        { ok: true, data: cached, url: key },
+                        reqUrl,
+                        cacheKey,
+                        { ok: true, data: cached.data, url: cached.url },
                         suppressObservers,
                     );
                     resolvedTotal++;
                     madeProgress = true;
                     continue;
                 }
-                const failedMsg = this.#lazyAssetFailures.get(key);
+                const failedMsg = this.#lazyAssetFailures.get(cacheKey);
                 if (failedMsg !== undefined) {
                     this.#applyAssetOutcome(
                         vm,
-                        key,
+                        reqUrl,
+                        cacheKey,
                         { ok: false, error: failedMsg },
                         suppressObservers,
                     );
@@ -1373,27 +1398,40 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     madeProgress = true;
                     continue;
                 }
-                if (!resolver || this.#inFlightAssetFetches.has(key)) {
+                if (!resolver || this.#inFlightAssetFetches.has(cacheKey)) {
                     continue;
                 }
                 try {
-                    const maybe = resolver(key, req);
+                    const maybe = resolver(reqUrl, req);
                     if (isPromiseLike<VirtualAssetResolverResult>(maybe)) {
                         const wrapped = Promise.resolve(maybe)
                             .then((res): LazyAssetFetchOutcome => {
                                 const normalized =
                                     normalizeAssetResolverResult(res);
                                 if (!normalized) {
-                                    const err = `Asset resolver returned no data for ${key}`;
-                                    this.#lazyAssetFailures.set(key, err);
+                                    const err = `Asset resolver returned no data for ${reqUrl}`;
+                                    if (
+                                        !this.#destroyed &&
+                                        this.#loadGen === loadGen
+                                    ) {
+                                        this.#lazyAssetFailures.set(
+                                            cacheKey,
+                                            err,
+                                        );
+                                    }
                                     return { ok: false, error: err };
                                 }
                                 const copy = new Uint8Array(normalized.data);
-                                const finalUrl = normalized.url ?? key;
-                                this.#lazyAssetFailures.delete(key);
-                                this.#lazyAssetCache.set(key, copy);
-                                if (finalUrl !== key) {
-                                    this.#lazyAssetCache.set(finalUrl, copy);
+                                const finalUrl = normalized.url ?? reqUrl;
+                                if (
+                                    !this.#destroyed &&
+                                    this.#loadGen === loadGen
+                                ) {
+                                    this.#lazyAssetFailures.delete(cacheKey);
+                                    this.#lazyAssetCache.set(cacheKey, {
+                                        data: copy,
+                                        url: finalUrl,
+                                    });
                                 }
                                 return { ok: true, data: copy, url: finalUrl };
                             })
@@ -1402,35 +1440,48 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                     err instanceof Error
                                         ? err.message
                                         : String(err);
-                                this.#lazyAssetFailures.set(key, msg);
+                                if (
+                                    !this.#destroyed &&
+                                    this.#loadGen === loadGen
+                                ) {
+                                    this.#lazyAssetFailures.set(cacheKey, msg);
+                                }
                                 return { ok: false, error: msg };
                             })
                             .finally(() => {
-                                this.#inFlightAssetFetches.delete(key);
+                                if (
+                                    this.#loadGen === loadGen &&
+                                    this.#inFlightAssetFetches.get(cacheKey) ===
+                                        wrapped
+                                ) {
+                                    this.#inFlightAssetFetches.delete(cacheKey);
+                                }
                             });
-                        this.#inFlightAssetFetches.set(key, wrapped);
+                        this.#inFlightAssetFetches.set(cacheKey, wrapped);
                     } else {
                         const normalized = normalizeAssetResolverResult(maybe);
                         if (!normalized) {
-                            const err = `Asset resolver returned no data for ${key}`;
-                            this.#lazyAssetFailures.set(key, err);
+                            const err = `Asset resolver returned no data for ${reqUrl}`;
+                            this.#lazyAssetFailures.set(cacheKey, err);
                             this.#applyAssetOutcome(
                                 vm,
-                                key,
+                                reqUrl,
+                                cacheKey,
                                 { ok: false, error: err },
                                 suppressObservers,
                             );
                         } else {
                             const copy = new Uint8Array(normalized.data);
-                            const finalUrl = normalized.url ?? key;
-                            this.#lazyAssetFailures.delete(key);
-                            this.#lazyAssetCache.set(key, copy);
-                            if (finalUrl !== key) {
-                                this.#lazyAssetCache.set(finalUrl, copy);
-                            }
+                            const finalUrl = normalized.url ?? reqUrl;
+                            this.#lazyAssetFailures.delete(cacheKey);
+                            this.#lazyAssetCache.set(cacheKey, {
+                                data: copy,
+                                url: finalUrl,
+                            });
                             this.#applyAssetOutcome(
                                 vm,
-                                key,
+                                reqUrl,
+                                cacheKey,
                                 { ok: true, data: copy, url: finalUrl },
                                 suppressObservers,
                             );
@@ -1441,10 +1492,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 } catch (err) {
                     const msg =
                         err instanceof Error ? err.message : String(err);
-                    this.#lazyAssetFailures.set(key, msg);
+                    this.#lazyAssetFailures.set(cacheKey, msg);
                     this.#applyAssetOutcome(
                         vm,
-                        key,
+                        reqUrl,
+                        cacheKey,
                         { ok: false, error: msg },
                         suppressObservers,
                     );
@@ -1470,11 +1522,15 @@ export class DeterministicController implements DeterministicPlayerAPI {
         ) {
             return 0;
         }
+        const loadGen = this.#loadGen;
         const resolver = this.#getAssetResolver();
         let resolvedTotal = this.#drainSyncPendingAssets(vm, suppressObservers);
 
         for (let round = 0; round < 32; round++) {
             this.#assertNotDestroyed();
+            if (this.#loadGen !== loadGen) {
+                break;
+            }
             const curVm = this.#vm;
             if (
                 !curVm ||
@@ -1488,51 +1544,72 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 break;
             }
             const tasks: Array<
-                Promise<{ key: string; outcome: LazyAssetFetchOutcome }>
+                Promise<{
+                    reqUrl: string;
+                    cacheKey: string;
+                    outcome: LazyAssetFetchOutcome;
+                }>
             > = [];
             for (const req of pending) {
-                const key = req.resolvedUrl;
-                const cached = this.#lazyAssetCache.get(key);
+                const reqUrl = req.resolvedUrl;
+                const cacheKey = req.requestKey ?? reqUrl;
+                const cached = this.#lazyAssetCache.get(cacheKey);
                 if (cached) {
                     tasks.push(
                         Promise.resolve({
-                            key,
-                            outcome: { ok: true, data: cached, url: key },
+                            reqUrl,
+                            cacheKey,
+                            outcome: {
+                                ok: true,
+                                data: cached.data,
+                                url: cached.url,
+                            },
                         }),
                     );
                     continue;
                 }
-                const failedMsg = this.#lazyAssetFailures.get(key);
+                const failedMsg = this.#lazyAssetFailures.get(cacheKey);
                 if (failedMsg !== undefined) {
                     tasks.push(
                         Promise.resolve({
-                            key,
+                            reqUrl,
+                            cacheKey,
                             outcome: { ok: false, error: failedMsg },
                         }),
                     );
                     continue;
                 }
-                let inFlight = this.#inFlightAssetFetches.get(key);
+                let inFlight = this.#inFlightAssetFetches.get(cacheKey);
                 if (!inFlight) {
                     if (!resolver) {
                         continue;
                     }
-                    inFlight = Promise.resolve()
-                        .then(() => resolver(key, req))
+                    const created = Promise.resolve()
+                        .then(() => resolver(reqUrl, req))
                         .then((res): LazyAssetFetchOutcome => {
                             const normalized =
                                 normalizeAssetResolverResult(res);
                             if (!normalized) {
-                                const err = `Asset resolver returned no data for ${key}`;
-                                this.#lazyAssetFailures.set(key, err);
+                                const err = `Asset resolver returned no data for ${reqUrl}`;
+                                if (
+                                    !this.#destroyed &&
+                                    this.#loadGen === loadGen
+                                ) {
+                                    this.#lazyAssetFailures.set(cacheKey, err);
+                                }
                                 return { ok: false, error: err };
                             }
                             const copy = new Uint8Array(normalized.data);
-                            const finalUrl = normalized.url ?? key;
-                            this.#lazyAssetFailures.delete(key);
-                            this.#lazyAssetCache.set(key, copy);
-                            if (finalUrl !== key) {
-                                this.#lazyAssetCache.set(finalUrl, copy);
+                            const finalUrl = normalized.url ?? reqUrl;
+                            if (
+                                !this.#destroyed &&
+                                this.#loadGen === loadGen
+                            ) {
+                                this.#lazyAssetFailures.delete(cacheKey);
+                                this.#lazyAssetCache.set(cacheKey, {
+                                    data: copy,
+                                    url: finalUrl,
+                                });
                             }
                             return { ok: true, data: copy, url: finalUrl };
                         })
@@ -1541,29 +1618,47 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 err instanceof Error
                                     ? err.message
                                     : String(err);
-                            this.#lazyAssetFailures.set(key, msg);
+                            if (
+                                !this.#destroyed &&
+                                this.#loadGen === loadGen
+                            ) {
+                                this.#lazyAssetFailures.set(cacheKey, msg);
+                            }
                             return { ok: false, error: msg };
                         })
                         .finally(() => {
-                            this.#inFlightAssetFetches.delete(key);
+                            if (
+                                this.#loadGen === loadGen &&
+                                this.#inFlightAssetFetches.get(cacheKey) ===
+                                    created
+                            ) {
+                                this.#inFlightAssetFetches.delete(cacheKey);
+                            }
                         });
-                    this.#inFlightAssetFetches.set(key, inFlight);
+                    inFlight = created;
+                    this.#inFlightAssetFetches.set(cacheKey, created);
                 }
-                tasks.push(inFlight.then((outcome) => ({ key, outcome })));
+                tasks.push(
+                    inFlight.then((outcome) => ({ reqUrl, cacheKey, outcome })),
+                );
             }
             if (tasks.length === 0) {
                 break;
             }
             const outcomes = await Promise.all(tasks);
             this.#assertNotDestroyed();
+            if (this.#loadGen !== loadGen) {
+                break;
+            }
             const targetVm = this.#vm;
             if (!targetVm) {
                 break;
             }
-            for (const { key, outcome } of outcomes) {
+            for (const { reqUrl, cacheKey, outcome } of outcomes) {
                 this.#applyAssetOutcome(
                     targetVm,
-                    key,
+                    reqUrl,
+                    cacheKey,
                     outcome,
                     suppressObservers,
                 );
@@ -1580,6 +1675,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         const finalVm = this.#vm;
         if (
             resolvedTotal > 0 &&
+            this.#loadGen === loadGen &&
             finalVm &&
             !finalVm.has_pending_asset_requests?.() &&
             this.#checkpointIntervalFrames > 0 &&
@@ -1608,11 +1704,14 @@ export class DeterministicController implements DeterministicPlayerAPI {
         ) {
             return;
         }
+        const loadGen = this.#loadGen;
         const promise = this.#runExclusive(async () => {
             return this.#resolvePendingAssetsInternal(false);
         })
             .catch((error) => {
-                this.#emit("error", { error, context: "assetResolver" });
+                if (!this.#destroyed && this.#loadGen === loadGen) {
+                    this.#emit("error", { error, context: "assetResolver" });
+                }
                 return 0;
             })
             .finally(() => {
@@ -4188,10 +4287,13 @@ export class DeterministicController implements DeterministicPlayerAPI {
             }
             if (
                 this.#inFlightOps > 0 ||
-                this.#resolvingAssetsPromise !== null
+                this.#resolvingAssetsPromise !== null ||
+                (this.#isLazyAssetsEnabled() &&
+                    Boolean(this.#vm?.has_pending_asset_requests?.()))
             ) {
-                // Pause stepping while an async VM transition or lazy asset fetch is
-                // active so rAF never mutates WASM RAM or advances past an unresolved asset.
+                // Pause stepping while an async VM transition or lazy asset fetch
+                // (resolver-driven or manual `lazyAssets: true`) is active so rAF
+                // never mutates WASM RAM or advances past an unresolved asset.
                 this.#accumulatorMs = 0;
                 this.#rafId = requestAnimationFrame(tick);
                 return;
@@ -5093,6 +5195,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     destroy(): void {
+        this.#loadGen++;
         this.#destroyed = true;
         this.stopLiveLoop();
         this.#bridge.destroy();

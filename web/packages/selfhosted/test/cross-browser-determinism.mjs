@@ -3165,9 +3165,10 @@ try {
         );
     }
 
-    // 10. Real-browser verification of load({ data, url, base }) + lazy async assetResolver parity
+    // 10. Real multi-browser verification of load({ data, url, base }), live play() rAF pause,
+    //     load() option variants, and cross-browser save/replay transfer for lazy assetResolver
     console.log(
-        "\n=== Real-browser load({ data, url, base }) + lazy async assetResolver E2E ===",
+        "\n=== Multi-browser load({ data, url, base }) + live play() + lazy async assetResolver E2E ===",
     );
     {
         const parentSwfB64 = fs
@@ -3176,94 +3177,371 @@ try {
         const childSwfB64 = fs
             .readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/target.swf"))
             .toString("base64");
-        const lazyRes = await runInBrowser(BROWSERS[0], "/", async (page) => {
-            return page.evaluate(
-                async ({ parentB64, childB64 }) => {
-                    const b64ToU8 = (b64) => {
-                        const bin = atob(b64);
-                        const out = new Uint8Array(bin.length);
-                        for (let i = 0; i < bin.length; i++) {
-                            out[i] = bin.charCodeAt(i);
-                        }
-                        return out;
-                    };
-                    const parentBytes = b64ToU8(parentB64);
-                    const childBytes = b64ToU8(childB64);
-                    const swfUrl = "https://sitelock.example.test/games/hw/preloader.swf";
-                    const baseUrl = "https://cdn.example.test/hw/v1_87";
-                    const expectedTarget = "https://cdn.example.test/hw/v1_87/target.swf";
-                    const mount = document.getElementById("mount");
-                    mount.innerHTML = "";
 
-                    const runPeer = async (delayMs, useAlias) => {
+        const lazyByBrowser = {};
+        for (const engine of BROWSERS) {
+            const lazyRes = await runInBrowser(engine, "/", async (page) => {
+                return page.evaluate(
+                    async ({ parentB64, childB64 }) => {
+                        const parentBytes = window.__fromB64(parentB64);
+                        const childBytes = window.__fromB64(childB64);
+                        const swfUrl = "https://sitelock.example.test/games/hw/preloader.swf";
+                        const baseUrl = "https://cdn.example.test/hw/v1_87?v=1";
+                        const expectedTarget = "https://cdn.example.test/hw/v1_87/target.swf";
+                        const redirectUrl = "https://mirror.example.test/redir/target_v2.swf";
+                        const mount = document.getElementById("mount");
+                        mount.innerHTML = "";
+
+                        // 10a. stepFrameAsync staggered latencies + redirect + save/replay export
+                        const runStepPeer = async (delayMs, useAlias, exportBlobs) => {
+                            const p = window.RufflePlayer.newest().createPlayer();
+                            mount.appendChild(p);
+                            const seenUrls = [];
+                            const traces = [];
+                            p.traceObserver = (m) => traces.push(m);
+                            const resolver = async (url, req) => {
+                                seenUrls.push({
+                                    url,
+                                    rawUrl: req.rawUrl,
+                                    swfUrl: req.swfUrl,
+                                    baseUrl: req.baseUrl,
+                                });
+                                await new Promise((r) => setTimeout(r, delayMs));
+                                return url === expectedTarget
+                                    ? { data: childBytes, url: redirectUrl }
+                                    : null;
+                            };
+                            p.configureDeterminism({
+                                seed: 0x4C415A59n,
+                                startEpochMs: 1710000000000,
+                                fixedFps: 30,
+                                ...(useAlias
+                                    ? { assetFetcher: resolver }
+                                    : { assetResolver: resolver }),
+                            });
+                            await p.load({ data: parentBytes, url: swfUrl, base: baseUrl });
+                            for (let f = 0; f < 8; f++) {
+                                await p.stepFrameAsync([], { render: true, playAudio: false });
+                            }
+                            const hash = p.getStateHash();
+                            const logicalHash = p.getLogicalStateHash();
+                            let saveB64 = null;
+                            let replayB64 = null;
+                            if (exportBlobs) {
+                                saveB64 = window.__toB64(await p.saveStateDelta());
+                                replayB64 = window.__toB64(await p.exportReplay());
+                            }
+                            p.remove();
+                            return { seenUrls, traces, hash, logicalHash, saveB64, replayB64 };
+                        };
+
+                        // 10b. Live play() real-browser rAF pause/resume parity across staggered latencies
+                        const runLivePeer = async (delayMs, useAlias) => {
+                            const p = window.RufflePlayer.newest().createPlayer();
+                            mount.appendChild(p);
+                            const traces = [];
+                            p.traceObserver = (m) => traces.push(m);
+                            let frameAtFetchStart = -1;
+                            let frameAtFetchEnd = -1;
+                            const resolver = async (url) => {
+                                frameAtFetchStart = p.getFrameIndex();
+                                await new Promise((r) => setTimeout(r, delayMs));
+                                frameAtFetchEnd = p.getFrameIndex();
+                                return url === expectedTarget
+                                    ? { data: childBytes, url: redirectUrl }
+                                    : null;
+                            };
+                            p.configureDeterminism({
+                                seed: 0x4C415A59n,
+                                startEpochMs: 1710000000000,
+                                fixedFps: 30,
+                                ...(useAlias
+                                    ? { assetFetcher: resolver }
+                                    : { assetResolver: resolver }),
+                            });
+                            await p.load({ data: parentBytes, url: swfUrl, base: baseUrl });
+                            const liveResult = await new Promise((resolve, reject) => {
+                                const timer = setTimeout(() => {
+                                    p.pause();
+                                    reject(
+                                        new Error(
+                                            `Live play() timed out at frame=${p.getFrameIndex()}`,
+                                        ),
+                                    );
+                                }, 15000);
+                                p.on("frame", ({ frameIndex }) => {
+                                    if (frameIndex === 8) {
+                                        const snap = {
+                                            frameIndex,
+                                            hash: p.getStateHash(),
+                                            logicalHash: p.getLogicalStateHash(),
+                                        };
+                                        p.pause();
+                                        clearTimeout(timer);
+                                        resolve(snap);
+                                    }
+                                });
+                                p.play();
+                            });
+                            p.remove();
+                            return {
+                                ...liveResult,
+                                traces,
+                                frameAtFetchStart,
+                                frameAtFetchEnd,
+                            };
+                        };
+
+                        // 10c. DeterministicPlayerHost.load() option variants
+                        const runVariant = async (setupFn) => {
+                            const p = window.RufflePlayer.newest().createPlayer();
+                            mount.appendChild(p);
+                            const seen = [];
+                            const traces = [];
+                            p.traceObserver = (m) => traces.push(m);
+                            p.configureDeterminism({
+                                seed: 0x10ADn,
+                                startEpochMs: 1710000000000,
+                                fixedFps: 30,
+                                assetResolver: async (url) => {
+                                    seen.push(url);
+                                    return url.endsWith("/target.swf") ? childBytes : null;
+                                },
+                            });
+                            await setupFn(p);
+                            for (let f = 0; f < 6; f++) {
+                                await p.stepFrameAsync([], { render: false, playAudio: false });
+                            }
+                            p.remove();
+                            return { seen, traces };
+                        };
+
+                        const a = await runStepPeer(5, false, true);
+                        const b = await runStepPeer(35, true, false);
+                        const liveA = await runLivePeer(15, false);
+                        const liveB = await runLivePeer(65, true);
+
+                        const vUrlAutoBase = await runVariant((p) =>
+                            p.load({ url: "/swfs/avm1/loadmovie/test.swf" }),
+                        );
+                        const vDataUrlNoBase = await runVariant((p) =>
+                            p.load({
+                                data: parentBytes,
+                                url: "https://sitelock.example.test/dir/preloader.swf",
+                            }),
+                        );
+                        const vDotBase = await runVariant((p) =>
+                            p.load({
+                                data: parentBytes,
+                                url: "https://sitelock.example.test/dir/preloader.swf",
+                                base: ".",
+                            }),
+                        );
+                        const vConfigBase = await runVariant((p) => {
+                            p.config = { base: "https://cfg-base.example.test/sub" };
+                            return p.load({
+                                data: parentBytes,
+                                url: "https://sitelock.example.test/dir/preloader.swf",
+                            });
+                        });
+                        const vSwfFileName = await runVariant((p) =>
+                            p.load({
+                                data: parentBytes,
+                                swfFileName: "https://legacy.example.test/game/test.swf",
+                            }),
+                        );
+
+                        return {
+                            origin: window.location.origin,
+                            a,
+                            b,
+                            liveA,
+                            liveB,
+                            variants: {
+                                vUrlAutoBase,
+                                vDataUrlNoBase,
+                                vDotBase,
+                                vConfigBase,
+                                vSwfFileName,
+                            },
+                        };
+                    },
+                    { parentB64: parentSwfB64, childB64: childSwfB64 },
+                );
+            });
+
+            // Assert 10a
+            assert.strictEqual(lazyRes.a.seenUrls.length, 1);
+            assert.strictEqual(
+                lazyRes.a.seenUrls[0].url,
+                "https://cdn.example.test/hw/v1_87/target.swf",
+            );
+            assert.strictEqual(
+                lazyRes.a.seenUrls[0].swfUrl,
+                "https://sitelock.example.test/games/hw/preloader.swf",
+            );
+            assert.strictEqual(
+                lazyRes.a.seenUrls[0].baseUrl,
+                "https://cdn.example.test/hw/v1_87/?v=1",
+            );
+            assert.ok(
+                lazyRes.a.traces.some((t) => t.includes("Child movie loaded!")),
+                `[${engine}] Browser lazy assetResolver missing child trace: ${JSON.stringify(lazyRes.a.traces)}`,
+            );
+            assert.strictEqual(
+                lazyRes.a.logicalHash,
+                lazyRes.b.logicalHash,
+                `[${engine}] stepFrameAsync logical hash diverged across latencies`,
+            );
+            assert.strictEqual(
+                lazyRes.a.hash,
+                lazyRes.b.hash,
+                `[${engine}] stepFrameAsync RAM hash diverged across latencies`,
+            );
+
+            // Assert 10b (live play() real browser rAF pause/resume parity)
+            assert.ok(
+                lazyRes.liveA.frameAtFetchStart >= 1 &&
+                    lazyRes.liveA.frameAtFetchEnd === lazyRes.liveA.frameAtFetchStart,
+                `[${engine}] liveA rAF did not pause during fetch: start=${lazyRes.liveA.frameAtFetchStart} end=${lazyRes.liveA.frameAtFetchEnd}`,
+            );
+            assert.ok(
+                lazyRes.liveB.frameAtFetchStart >= 1 &&
+                    lazyRes.liveB.frameAtFetchEnd === lazyRes.liveB.frameAtFetchStart,
+                `[${engine}] liveB rAF did not pause during fetch: start=${lazyRes.liveB.frameAtFetchStart} end=${lazyRes.liveB.frameAtFetchEnd}`,
+            );
+            assert.ok(
+                lazyRes.liveA.traces.some((t) => t.includes("Child movie loaded!")),
+                `[${engine}] liveA missing child trace`,
+            );
+            assert.strictEqual(
+                lazyRes.liveA.logicalHash,
+                lazyRes.liveB.logicalHash,
+                `[${engine}] live play() logical hash diverged across 15ms vs 65ms latencies`,
+            );
+            assert.strictEqual(
+                lazyRes.liveA.hash,
+                lazyRes.liveB.hash,
+                `[${engine}] live play() RAM hash diverged across 15ms vs 65ms latencies`,
+            );
+            assert.strictEqual(
+                lazyRes.liveA.logicalHash,
+                lazyRes.a.logicalHash,
+                `[${engine}] live play() logical hash diverged from stepFrameAsync`,
+            );
+
+            // Assert 10c (load() option variants)
+            const v = lazyRes.variants;
+            assert.strictEqual(
+                v.vUrlAutoBase.seen[0],
+                `${lazyRes.origin}/swfs/avm1/loadmovie/target.swf`,
+            );
+            assert.strictEqual(
+                v.vDataUrlNoBase.seen[0],
+                "https://sitelock.example.test/dir/target.swf",
+            );
+            assert.strictEqual(
+                v.vDotBase.seen[0],
+                "https://sitelock.example.test/dir/target.swf",
+            );
+            assert.strictEqual(
+                v.vConfigBase.seen[0],
+                "https://cfg-base.example.test/sub/target.swf",
+            );
+            assert.strictEqual(
+                v.vSwfFileName.seen[0],
+                "https://legacy.example.test/game/target.swf",
+            );
+            for (const [k, vr] of Object.entries(v)) {
+                assert.ok(
+                    vr.traces.some((t) => t.includes("Child movie loaded!")),
+                    `[${engine}] load variant ${k} failed to load child SWF`,
+                );
+            }
+
+            lazyByBrowser[engine] = lazyRes.a;
+            console.log(
+                `  [${engine}] load({ data, url, base }) + live play() + 5 load() variants PASS (hash=${lazyRes.a.hash})`,
+            );
+        }
+
+        // Cross-browser parity & save-state / replay transfer for lazy assets + custom base
+        const refEngine = BROWSERS[0];
+        const refData = lazyByBrowser[refEngine];
+        for (const engine of BROWSERS.slice(1)) {
+            assert.strictEqual(
+                lazyByBrowser[engine].logicalHash,
+                refData.logicalHash,
+                `Cross-browser lazy logicalHash mismatch: ${refEngine} vs ${engine}`,
+            );
+            assert.strictEqual(
+                lazyByBrowser[engine].hash,
+                refData.hash,
+                `Cross-browser lazy RAM hash mismatch: ${refEngine} vs ${engine}`,
+            );
+        }
+        if (BROWSERS.length >= 2) {
+            const targetEngine = BROWSERS[1];
+            const xferRes = await runInBrowser(targetEngine, "/", async (page) => {
+                return page.evaluate(
+                    async ({ parentB64, childB64, saveB64, replayB64 }) => {
+                        const parentBytes = window.__fromB64(parentB64);
+                        const childBytes = window.__fromB64(childB64);
+                        const saveBlob = window.__fromB64(saveB64);
+                        const replayBlob = window.__fromB64(replayB64);
+                        const expectedTarget = "https://cdn.example.test/hw/v1_87/target.swf";
+                        const redirectUrl = "https://mirror.example.test/redir/target_v2.swf";
+                        const mount = document.getElementById("mount");
+                        mount.innerHTML = "";
+
                         const p = window.RufflePlayer.newest().createPlayer();
                         mount.appendChild(p);
-                        const seenUrls = [];
-                        const traces = [];
-                        p.traceObserver = (m) => traces.push(m);
-                        const resolver = async (url, req) => {
-                            seenUrls.push({
-                                url,
-                                rawUrl: req.rawUrl,
-                                swfUrl: req.swfUrl,
-                                baseUrl: req.baseUrl,
-                            });
-                            await new Promise((r) => setTimeout(r, delayMs));
-                            return url === expectedTarget ? childBytes : null;
-                        };
                         p.configureDeterminism({
                             seed: 0x4C415A59n,
                             startEpochMs: 1710000000000,
                             fixedFps: 30,
-                            ...(useAlias ? { assetFetcher: resolver } : { assetResolver: resolver }),
+                            assetResolver: async (url) =>
+                                url === expectedTarget
+                                    ? { data: childBytes, url: redirectUrl }
+                                    : null,
                         });
-                        await p.load({ data: parentBytes, url: swfUrl, base: baseUrl });
-                        for (let f = 0; f < 8; f++) {
-                            await p.stepFrameAsync([], { render: true, playAudio: false });
-                        }
-                        const hash = p.getStateHash();
-                        const logicalHash = p.getLogicalStateHash();
-                        p.remove();
-                        return { seenUrls, traces, hash, logicalHash };
-                    };
+                        // Boot with a DIFFERENT base to force TLV_BASE_URL restoration
+                        await p.load({
+                            data: parentBytes,
+                            url: "https://sitelock.example.test/games/hw/preloader.swf",
+                            base: "https://wrong-base.example.test/stale",
+                        });
+                        const loadRes = await p.loadStateDelta(saveBlob);
+                        const saveHash = p.getStateHash();
+                        const saveLogical = p.getLogicalStateHash();
 
-                    const a = await runPeer(5, false);
-                    const b = await runPeer(35, true);
-                    return { a, b };
-                },
-                { parentB64: parentSwfB64, childB64: childSwfB64 },
+                        await p.loadReplay(replayBlob);
+                        await p.seekReplay(8);
+                        const replayLogical = p.getLogicalStateHash();
+                        p.remove();
+                        return {
+                            mode: loadRes.mode,
+                            saveHash,
+                            saveLogical,
+                            replayLogical,
+                        };
+                    },
+                    {
+                        parentB64: parentSwfB64,
+                        childB64: childSwfB64,
+                        saveB64: refData.saveB64,
+                        replayB64: refData.replayB64,
+                    },
+                );
+            });
+            assert.strictEqual(xferRes.mode, "fast-delta");
+            assert.strictEqual(xferRes.saveLogical, refData.logicalHash);
+            assert.strictEqual(xferRes.saveHash, refData.hash);
+            assert.strictEqual(xferRes.replayLogical, refData.logicalHash);
+            console.log(
+                `  [${refEngine} -> ${targetEngine}] Cross-browser lazy saveStateDelta + loadReplay transfer PASS (hash=${xferRes.saveHash})`,
             );
-        });
-        assert.strictEqual(lazyRes.a.seenUrls.length, 1);
-        assert.strictEqual(
-            lazyRes.a.seenUrls[0].url,
-            "https://cdn.example.test/hw/v1_87/target.swf",
-        );
-        assert.strictEqual(
-            lazyRes.a.seenUrls[0].swfUrl,
-            "https://sitelock.example.test/games/hw/preloader.swf",
-        );
-        assert.strictEqual(
-            lazyRes.a.seenUrls[0].baseUrl,
-            "https://cdn.example.test/hw/v1_87/",
-        );
-        assert.ok(
-            lazyRes.a.traces.some((t) => t.includes("Child movie loaded!")),
-            `Browser lazy assetResolver missing child trace: ${JSON.stringify(lazyRes.a.traces)}`,
-        );
-        assert.strictEqual(
-            lazyRes.a.logicalHash,
-            lazyRes.b.logicalHash,
-            "Browser lazy assetResolver logical hash diverged across latencies",
-        );
-        assert.strictEqual(
-            lazyRes.a.hash,
-            lazyRes.b.hash,
-            "Browser lazy assetResolver RAM hash diverged across latencies",
-        );
-        console.log(
-            `  [${BROWSERS[0]}] load({ data, url, base }) + lazy assetResolver parity PASS (hash=${lazyRes.a.hash})`,
-        );
+        }
     }
 
     console.log(

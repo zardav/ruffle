@@ -360,10 +360,29 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                 );
             }
 
+            const hostConfigBase = (
+                this.#hostElement as unknown as {
+                    config?: { base?: unknown };
+                }
+            ).config?.base;
+            const globalConfigBase = (
+                globalThis as unknown as {
+                    RufflePlayer?: { config?: { base?: unknown } };
+                }
+            ).RufflePlayer?.config?.base;
             const rawBase =
-                typeof options !== "string" && "base" in options
+                typeof options !== "string" &&
+                "base" in options &&
+                typeof options.base === "string" &&
+                options.base.trim().length > 0
                     ? options.base
-                    : undefined;
+                    : typeof hostConfigBase === "string" &&
+                        hostConfigBase.trim().length > 0
+                      ? hostConfigBase
+                      : typeof globalConfigBase === "string" &&
+                          globalConfigBase.trim().length > 0
+                        ? globalConfigBase
+                        : undefined;
             let effectiveBaseUrl = "";
             if (typeof rawBase === "string" && rawBase.trim().length > 0) {
                 effectiveBaseUrl = resolveLoadBaseUrl(
@@ -559,8 +578,9 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
     provideVirtualAsset(
         url: string,
         data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+        finalUrl?: string,
     ): void {
-        this.#requireController().provideVirtualAsset(url, data);
+        this.#requireController().provideVirtualAsset(url, data, finalUrl);
     }
 
     failVirtualAsset(url: string, errorMessage?: string): void {
@@ -809,8 +829,9 @@ export abstract class DeterministicElementBase
     provideVirtualAsset(
         url: string,
         data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+        finalUrl?: string,
     ): void {
-        this._detHost.provideVirtualAsset(url, data);
+        this._detHost.provideVirtualAsset(url, data, finalUrl);
     }
 
     failVirtualAsset(url: string, errorMessage?: string): void {
@@ -1045,8 +1066,9 @@ export class DeterministicApiForwarder implements DeterministicPlayerAPI {
     provideVirtualAsset(
         url: string,
         data: Uint8Array | ArrayBuffer | ArrayLike<number>,
+        finalUrl?: string,
     ): void {
-        this.#apiTarget.provideVirtualAsset(url, data);
+        this.#apiTarget.provideVirtualAsset(url, data, finalUrl);
     }
 
     failVirtualAsset(url: string, errorMessage?: string): void {
