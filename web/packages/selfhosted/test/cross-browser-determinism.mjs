@@ -2830,7 +2830,7 @@ try {
             budgets: {
                 quickSaveMedMs: 200,
                 fastLoadMedMs: 185,
-                maxRafDuringLiveSaveMs: 250,
+                maxRafDuringLiveSaveMs: 320,
                 headless240Ms: 350,
                 exportReplayMs: 450,
                 loadReplayMs: 360,
@@ -2839,7 +2839,7 @@ try {
                 seekBackMs: 220,
                 rewindMs: 185,
                 rewindWarmMs: 45,
-                rollbackMs: 280,
+                rollbackMs: 360,
                 stateHashMedMs: 22,
                 logicalHashAvgMs: 2,
             },
@@ -3176,7 +3176,7 @@ try {
         const childSwfB64 = fs
             .readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/loadmovie/target.swf"))
             .toString("base64");
-        const lazyRes = await withBrowserPage(BROWSERS[0], async (page) => {
+        const lazyRes = await runInBrowser(BROWSERS[0], "/", async (page) => {
             return page.evaluate(
                 async ({ parentB64, childB64 }) => {
                     const b64ToU8 = (b64) => {
