@@ -306,7 +306,7 @@ impl ProxyColorTransform {
         ProxyColor { r, g, b, a }
     }
 
-    /// Applies this ColorTransform to a **premultiplied** RGBA pixel (`BitmapFormat::Rgba`),
+    /// Applies this ColorTransform to a **premultiplied** RGBA pixel (`ruffle_render::bitmap::BitmapFormat::Rgba`),
     /// returning a valid premultiplied RGBA pixel (`rgb <= a`).
     #[inline]
     fn apply_premul_rgba(self, c: ProxyColor) -> ProxyColor {
@@ -788,22 +788,42 @@ struct StoredVectorCache {
 /// Lightweight handle-free cache recipe retained for lazy on-demand CPU rasterization
 /// (only materialized when `render_offscreen`, `apply_filter`, `run_pixelbender_shader`,
 /// or `render_frame_rgba` actually reads CPU RGBA pixels).
+enum DeferredFilter {
+    Blur(swf::BlurFilter),
+    Glow(swf::GlowFilter),
+    DropShadow(swf::DropShadowFilter),
+    ColorMatrix(swf::ColorMatrixFilter),
+    Bevel(swf::BevelFilter),
+}
+
+impl DeferredFilter {
+    fn to_filter(&self) -> Filter {
+        match self {
+            DeferredFilter::Blur(f) => Filter::BlurFilter(f.clone()),
+            DeferredFilter::Glow(f) => Filter::GlowFilter(f.clone()),
+            DeferredFilter::DropShadow(f) => Filter::DropShadowFilter(f.clone()),
+            DeferredFilter::ColorMatrix(f) => Filter::ColorMatrixFilter(f.clone()),
+            DeferredFilter::Bevel(f) => Filter::BevelFilter(f.clone()),
+        }
+    }
+}
+
 struct DeferredCacheSource {
     clear: ProxyColor,
     commands: Vec<ProxyCommand>,
-    filters: Vec<Filter>,
+    filters: Vec<DeferredFilter>,
 }
 
-fn clone_filters_without_handles(filters: &[Filter]) -> Vec<Filter> {
+fn clone_filters_without_handles(filters: &[Filter]) -> Vec<DeferredFilter> {
     filters
         .iter()
-        .map(|f| match f {
-            Filter::DisplacementMapFilter(dm) => {
-                let mut copy = dm.clone();
-                copy.map_bitmap = None;
-                Filter::DisplacementMapFilter(copy)
-            }
-            other => other.clone(),
+        .filter_map(|f| match f {
+            Filter::BlurFilter(b) => Some(DeferredFilter::Blur(b.clone())),
+            Filter::GlowFilter(g) => Some(DeferredFilter::Glow(g.clone())),
+            Filter::DropShadowFilter(d) => Some(DeferredFilter::DropShadow(d.clone())),
+            Filter::ColorMatrixFilter(cm) => Some(DeferredFilter::ColorMatrix(cm.clone())),
+            Filter::BevelFilter(bv) => Some(DeferredFilter::Bevel(bv.clone())),
+            _ => None,
         })
         .collect()
 }
@@ -910,7 +930,8 @@ fn materialize_bitmap_rgba_locked(st: &mut ProxyRenderState, id: u32, depth: u8)
             );
         }
         if !src.filters.is_empty() {
-            apply_filters_to_premul_rgba(width, height, &mut dst_rgba, &src.filters);
+            let filters: Vec<Filter> = src.filters.iter().map(DeferredFilter::to_filter).collect();
+            apply_filters_to_premul_rgba(width, height, &mut dst_rgba, &filters);
         }
         if let Some(bmp) = st.bitmaps.get_mut(&id) {
             bmp.rgba = dst_rgba;
@@ -6180,9 +6201,10 @@ mod tests {
         let mut stage_cmds = CommandList::new();
         stage_cmds.commands.push(Command::RenderBitmap {
             bitmap: cache_bmp.clone(),
-            transform: Transform::default(),
+            transform: ruffle_render::transform::Transform::default(),
             smoothing: false,
-            pixel_snapping: PixelSnapping::Never,
+            pixel_snapping: ruffle_render::bitmap::PixelSnapping::Never,
+            region: PixelRegion::for_whole_size(32, 16),
         });
         backend.submit_frame(
             Color::WHITE,
@@ -6262,9 +6284,10 @@ mod tests {
         let mut draw_cached = CommandList::new();
         draw_cached.commands.push(Command::RenderBitmap {
             bitmap: cache_bmp,
-            transform: Transform::default(),
+            transform: ruffle_render::transform::Transform::default(),
             smoothing: false,
-            pixel_snapping: PixelSnapping::Never,
+            pixel_snapping: ruffle_render::bitmap::PixelSnapping::Never,
+            region: PixelRegion::for_whole_size(32, 16),
         });
         let _ = backend.render_offscreen(
             dest_bmp,
@@ -6290,7 +6313,7 @@ mod tests {
             px.copy_from_slice(&[10, 20, 30, 255]);
         }
         let bmp = backend
-            .register_bitmap(Bitmap::new(64, 64, BitmapFormat::Rgba, pixels.clone()))
+            .register_bitmap(Bitmap::new(64, 64, ruffle_render::bitmap::BitmapFormat::Rgba, pixels.clone()))
             .unwrap();
         let bmp_id = extract_bitmap_id(&bmp).unwrap();
 
@@ -6303,7 +6326,7 @@ mod tests {
         backend
             .update_texture(
                 &bmp,
-                Bitmap::new(64, 64, BitmapFormat::Rgba, pixels.clone()),
+                Bitmap::new(64, 64, ruffle_render::bitmap::BitmapFormat::Rgba, pixels.clone()),
                 PixelRegion::for_whole_size(64, 64),
             )
             .unwrap();
@@ -6325,7 +6348,7 @@ mod tests {
         backend
             .update_texture(
                 &bmp,
-                Bitmap::new(64, 64, BitmapFormat::Rgba, pixels.clone()),
+                Bitmap::new(64, 64, ruffle_render::bitmap::BitmapFormat::Rgba, pixels.clone()),
                 PixelRegion { x_min: 6, y_min: 4, x_max: 14, y_max: 12 },
             )
             .unwrap();
@@ -6365,7 +6388,7 @@ mod tests {
         backend
             .update_texture(
                 &bmp,
-                Bitmap::new(64, 64, BitmapFormat::Rgba, pixels),
+                Bitmap::new(64, 64, ruffle_render::bitmap::BitmapFormat::Rgba, pixels),
                 PixelRegion { x_min: 0, y_min: 0, x_max: 50, y_max: 50 },
             )
             .unwrap();
