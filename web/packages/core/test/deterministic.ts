@@ -34,7 +34,6 @@ import {
     unpremultiplyRgba,
     xxHash64,
 } from "../src/deterministic/index.js";
-import { DeterministicPlayerHost } from "../src/deterministic/player-host.js";
 import type {
     DetVmWasmBinding,
     ReplayInputEvent,
@@ -6353,7 +6352,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         }
     });
 
-    it("supports lazy assetResolver / assetFetcher and respects url + base in load({ data, url, base })", async function () {
+    it("supports lazy assetResolver / assetFetcher and respects custom swfUrl + baseUrl", async function () {
         this.timeout(30_000);
         const parentSwf = new Uint8Array(
             fs.readFileSync(
@@ -6369,19 +6368,12 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         const baseUrl = "https://cdn.example.test/hw/v1_87";
         const expectedTargetUrl = "https://cdn.example.test/hw/v1_87/target.swf";
 
-        const makeFakeHostElement = () =>
-            ({
-                dispatchEvent() {
-                    return true;
-                },
-            }) as unknown as HTMLElement;
-
-        // Peer A: DeterministicPlayerHost.load({ data, url, base }) with async assetResolver (5ms delay)
-        const hostA = new DeterministicPlayerHost(makeFakeHostElement());
+        // Peer A: DeterministicController with custom swfUrl + baseUrl and async assetResolver (5ms delay)
+        const ctrlA = new DeterministicController();
         const seenA: VirtualAssetRequest[] = [];
         const tracesA: string[] = [];
-        hostA.setTraceObserver((m) => tracesA.push(m));
-        hostA.configureDeterminism({
+        ctrlA.setTraceObserver((m) => tracesA.push(m));
+        ctrlA.configureDeterminism({
             seed: 0x4C415A59n,
             startEpochMs: 1_710_000_000_000,
             fixedFps: 30,
@@ -6395,18 +6387,18 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                 return null;
             },
         });
-        await hostA.load({ data: parentSwf, url: swfUrl, base: baseUrl });
-        hostA.enableRollbackBuffer(20, 1);
+        await ctrlA.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
+        ctrlA.enableRollbackBuffer(20, 1);
         for (let f = 0; f < 8; f++) {
-            await hostA.stepFrameAsync([], { render: true, playAudio: false });
+            await ctrlA.stepFrameAsync([], { render: true, playAudio: false });
         }
 
         // Peer B: assetFetcher alias with slower async delay (30ms) — must hit exact same logical & RAM hashes!
-        const hostB = new DeterministicPlayerHost(makeFakeHostElement());
+        const ctrlB = new DeterministicController();
         const seenB: VirtualAssetRequest[] = [];
         const tracesB: string[] = [];
-        hostB.setTraceObserver((m) => tracesB.push(m));
-        hostB.configureDeterminism({
+        ctrlB.setTraceObserver((m) => tracesB.push(m));
+        ctrlB.configureDeterminism({
             seed: 0x4C415A59n,
             startEpochMs: 1_710_000_000_000,
             fixedFps: 30,
@@ -6417,9 +6409,9 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                 return url === expectedTargetUrl ? { data: childSwf } : null;
             },
         });
-        await hostB.load({ data: parentSwf, url: swfUrl, base: baseUrl });
+        await ctrlB.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
         for (let f = 0; f < 8; f++) {
-            await hostB.stepFrameAsync([], { render: true, playAudio: false });
+            await ctrlB.stepFrameAsync([], { render: true, playAudio: false });
         }
 
         assert.strictEqual(seenA.length, 1, "resolver must be called once for target.swf");
@@ -6429,89 +6421,90 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         assert.strictEqual(seenA[0]?.baseUrl, "https://cdn.example.test/hw/v1_87/");
         assert.strictEqual(seenB.length, 1);
         assert.strictEqual(seenB[0]?.resolvedUrl, expectedTargetUrl);
+
         assert.ok(
             tracesA.some((t) => t.includes("Child movie loaded!")),
             `Peer A missing child trace: ${JSON.stringify(tracesA)}`,
         );
         assert.deepStrictEqual(tracesA, tracesB);
         assert.strictEqual(
-            hostA.getLogicalStateHash(),
-            hostB.getLogicalStateHash(),
+            ctrlA.getLogicalStateHash(),
+            ctrlB.getLogicalStateHash(),
             "Different async network latencies must produce identical logical state hashes",
         );
         assert.strictEqual(
-            hostA.getStateHash(),
-            hostB.getStateHash(),
+            ctrlA.getStateHash(),
+            ctrlB.getStateHash(),
             "Different async network latencies must produce identical raw WASM RAM hashes",
         );
 
         // Rollback across the lazy load must reuse cached asset without re-invoking resolver!
-        const hashBeforeRollback = hostA.getLogicalStateHash();
-        await hostA.rollbackAndResimulate(0, {});
+        const hashBeforeRollback = ctrlA.getLogicalStateHash();
+        await ctrlA.rollbackAndResimulate(0, {});
         assert.strictEqual(
             seenA.length,
             1,
             "Rollback resimulation must reuse cached lazy asset without re-fetching",
         );
         assert.strictEqual(
-            hostA.getLogicalStateHash(),
+            ctrlA.getLogicalStateHash(),
             hashBeforeRollback,
             "Rollback resimulation across lazy load must stay bit-identical",
         );
 
         // Export replay + save state and verify TLV_BASE_URL (0x000A) and TLV_SWF_URL (0x0008) round-trip
-        const replayBlob = await hostA.exportReplay();
+        const replayBlob = await ctrlA.exportReplay();
         const replayInfo = await inspectReplay(replayBlob);
         assert.strictEqual(replayInfo.header.swf_url, swfUrl);
         assert.strictEqual(replayInfo.header.base_url, baseUrl);
 
-        const saveBlob = await hostA.saveStateDelta();
+        const saveBlob = await ctrlA.saveStateDelta();
         const saveInfo = await inspectSaveState(saveBlob);
         assert.strictEqual(saveInfo.header.swf_url, swfUrl);
         assert.strictEqual(saveInfo.header.base_url, baseUrl);
 
         // Replay seek on fresh peer with resolver reproduces exact frame-8 hash
-        const hostReplay = new DeterministicPlayerHost(makeFakeHostElement());
-        hostReplay.configureDeterminism({
+        const ctrlReplay = new DeterministicController();
+        ctrlReplay.configureDeterminism({
             seed: 1n,
             startEpochMs: 0,
             fixedFps: 60,
             wasmLoader: makeNodeWasmLoader(),
             assetResolver: (url) => (url === expectedTargetUrl ? childSwf : null),
         });
-        await hostReplay.load({ data: parentSwf });
-        await hostReplay.loadReplay(replayBlob);
-        await hostReplay.seekReplay(8);
+        await ctrlReplay.loadSwf(parentSwf);
+        await ctrlReplay.loadReplay(replayBlob);
+        await ctrlReplay.seekReplay(8);
         assert.strictEqual(
-            hostReplay.getLogicalStateHash(),
-            hostA.getLogicalStateHash(),
+            ctrlReplay.getLogicalStateHash(),
+            ctrlA.getLogicalStateHash(),
             "loadReplay + seekReplay must restore TLV_BASE_URL and match original hash",
         );
 
         // Missing asset (resolver returns null) must fail deterministically without hanging
-        const hostMissing = new DeterministicPlayerHost(makeFakeHostElement());
+        const ctrlMissing = new DeterministicController();
         const tracesMissing: string[] = [];
-        hostMissing.setTraceObserver((m) => tracesMissing.push(m));
-        hostMissing.configureDeterminism({
+        ctrlMissing.setTraceObserver((m) => tracesMissing.push(m));
+        ctrlMissing.configureDeterminism({
             seed: 0x4C415A59n,
             startEpochMs: 1_710_000_000_000,
             fixedFps: 30,
             wasmLoader: makeNodeWasmLoader(),
             assetResolver: async () => null,
         });
-        await hostMissing.load({ data: parentSwf, url: swfUrl, base: baseUrl });
+        await ctrlMissing.loadSwf(parentSwf, swfUrl, [], [], baseUrl);
         for (let f = 0; f < 6; f++) {
-            await hostMissing.stepFrameAsync([], { render: false });
+            await ctrlMissing.stepFrameAsync([], { render: false });
         }
-        assert.strictEqual(hostMissing.hasPendingAssetRequests(), false);
+        assert.strictEqual(ctrlMissing.hasPendingAssetRequests(), false);
         assert.ok(
             !tracesMissing.some((t) => t.includes("Child movie loaded!")),
             "Missing asset must not load child SWF",
         );
 
-        hostA.destroy();
-        hostB.destroy();
-        hostReplay.destroy();
-        hostMissing.destroy();
+        ctrlA.destroy();
+        ctrlB.destroy();
+        ctrlReplay.destroy();
+        ctrlMissing.destroy();
     });
 });
