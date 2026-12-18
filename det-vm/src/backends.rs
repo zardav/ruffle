@@ -6290,7 +6290,7 @@ mod tests {
             region: PixelRegion::for_whole_size(32, 16),
         });
         let _ = backend.render_offscreen(
-            dest_bmp,
+            dest_bmp.clone(),
             draw_cached,
             StageQuality::High,
             PixelRegion::for_whole_size(32, 16),

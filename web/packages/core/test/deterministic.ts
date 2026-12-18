@@ -7265,7 +7265,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
             const stageCmds: number[] = [];
             if (opts.drawBitmapId !== undefined) {
                 pushU32(stageCmds, 1); // 1 command
-                stageCmds.push(2); // RenderBitmap
+                stageCmds.push(1); // RenderBitmap
                 pushU32(stageCmds, opts.drawBitmapId);
                 pushIdentityMatrix(stageCmds);
                 pushIdentityCt(stageCmds);
@@ -7289,7 +7289,7 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
                     bytes.push(0, 0, 0, 0); // clear
                     const vcCmds: number[] = [];
                     pushU32(vcCmds, 1); // 1 DrawRect
-                    vcCmds.push(3); // DrawRect
+                    vcCmds.push(2); // DrawRect
                     vcCmds.push(...vc.fillRgba);
                     pushF32(vcCmds, vc.w);
                     pushF32(vcCmds, 0);
@@ -7635,14 +7635,18 @@ describe("Deterministic WASM VM End-to-End (Cross-Instance)", function () {
         assert.deepStrictEqual(resolverCalls, [expectedTargetUrl]);
 
         // Verify saveStateDelta -> loadStateDelta + exportReplay -> loadReplay -> seekReplay + rollback
+        await direct.saveStateDelta();
+        const directPostSaveHash = direct.getStateHash();
         const saveBlob = await workerClient.saveStateDelta();
+        const workerPostSaveHash = workerClient.getStateHash();
+        assert.strictEqual(workerPostSaveHash, directPostSaveHash, "Post-GC saveStateDelta RAM hash must match direct controller");
         const replayBlob = await workerClient.exportReplay();
         await workerClient.stepFrameAsync([], { render: true, playAudio: false });
         assert.strictEqual(workerClient.getFrameIndex(), 9);
         const loadRes = await workerClient.loadStateDelta(saveBlob);
         assert.strictEqual(loadRes.mode, "fast-delta");
         assert.strictEqual(workerClient.getFrameIndex(), 8);
-        assert.strictEqual(workerClient.getStateHash(), directHash);
+        assert.strictEqual(workerClient.getStateHash(), directPostSaveHash);
 
         await workerClient.rollbackAndResimulate(3, {}, { renderIntermediate: true });
         assert.strictEqual(workerClient.getLogicalStateHash(), directLogical);

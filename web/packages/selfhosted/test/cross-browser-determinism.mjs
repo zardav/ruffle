@@ -3638,7 +3638,10 @@ try {
 
                         const workerHash = pWorker.getStateHash();
                         const workerLogical = pWorker.getLogicalStateHash();
+                        await pMain.saveStateDelta();
+                        const mainPostSaveHash = pMain.getStateHash();
                         const saveBlob = await pWorker.saveStateDelta();
+                        const workerPostSaveHash = pWorker.getStateHash();
                         const replayBlob = await pWorker.exportReplay();
 
                         await pWorker.stepFrameAsync([], { render: true, playAudio: false });
@@ -3655,6 +3658,8 @@ try {
                         return {
                             mainHash,
                             mainLogical,
+                            mainPostSaveHash,
+                            workerPostSaveHash,
                             workerHash,
                             workerLogical,
                             restoredHash,
@@ -3680,7 +3685,8 @@ try {
                 `[${engine}] Worker logicalStateHash must match main-thread peer`,
             );
             assert.strictEqual(res.loadMode, "fast-delta");
-            assert.strictEqual(res.restoredHash, res.mainHash);
+            assert.strictEqual(res.workerPostSaveHash, res.mainPostSaveHash);
+            assert.strictEqual(res.restoredHash, res.mainPostSaveHash);
             assert.strictEqual(res.restoredLogical, res.mainLogical);
             assert.strictEqual(res.replayLogical, res.mainLogical);
             assert.deepStrictEqual(res.workerResolvedUrls, [
