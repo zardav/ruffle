@@ -3923,7 +3923,7 @@ try {
                 p.style.height = "240px";
                 p.style.display = "block";
                 mount.appendChild(p);
-                p.configureDeterminism({ seed: 0xCC11, startEpochMs: 1710000000000, fixedFps: 30 });
+                p.configureDeterminism({ seed: 0xCC11n, startEpochMs: 1710000000000, fixedFps: 30 });
                 await p.load({ data: window.__fromB64(b64) });
                 await p.stepFrameAsync([], { render: true, playAudio: false });
                 await p.stepFrameAsync([], { render: true, playAudio: false });
@@ -3959,7 +3959,7 @@ try {
                 p.style.height = "240px";
                 p.style.display = "block";
                 mount.appendChild(p);
-                p.configureDeterminism({ seed: 0xD871, startEpochMs: 1710000000000, fixedFps: 30 });
+                p.configureDeterminism({ seed: 0xD871n, startEpochMs: 1710000000000, fixedFps: 30 });
                 await p.load({ data: window.__fromB64(b64) });
                 p.enableRollbackBuffer(12, 1);
                 for (let i = 0; i < 5; i++) {
