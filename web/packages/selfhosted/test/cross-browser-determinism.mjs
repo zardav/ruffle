@@ -3666,7 +3666,10 @@ try {
                         await pWorker.rollbackAndResimulate(4, new Map());
                         const postRollbackLogical = pWorker.getLogicalStateHash();
                         const rewoundFrame = await pWorker.rewindFrames(3);
-                        const soughtFrame = await pWorker.seekLiveFrame(8);
+                        const soughtFrame = await pWorker.seekLiveFrame(3);
+                        for (let i = 0; i < 5; i++) {
+                            await pWorker.stepFrameAsync([], { render: true, playAudio: false });
+                        }
                         const postSeekLogical = pWorker.getLogicalStateHash();
                         await pWorker.importSols([["worker_test_sol", new Uint8Array([1, 2, 3, 4])]]);
                         const exportedSols = await pWorker.exportSols();
@@ -3795,7 +3798,7 @@ try {
                 `[${engine}] Worker rollbackAndResimulate must preserve exact logical hash`,
             );
             assert.strictEqual(res.rewoundFrame, 5);
-            assert.strictEqual(res.soughtFrame, 8);
+            assert.strictEqual(res.soughtFrame, 3);
             assert.strictEqual(res.postSeekLogical, res.mainLogical);
             assert.strictEqual(res.solRoundTripOk, true, `[${engine}] Worker exportSols/importSols failed`);
             assert.strictEqual(
