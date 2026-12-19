@@ -271,6 +271,7 @@ impl CoreState {
             if ok && !iface_ptr.is_null() {
                 match unsafe { create_vulkan_renderer(iface_ptr, w, h, scale, quality) } {
                     Ok(vk_renderer) => {
+                        self.last_geometry = vk_renderer.output_size();
                         self.renderer = ActiveRenderer::Vulkan(Box::new(vk_renderer));
                         self.log_msg(
                             RETRO_LOG_INFO,
@@ -305,6 +306,7 @@ impl CoreState {
                 )
             } {
                 Ok(gl_renderer) => {
+                    self.last_geometry = gl_renderer.output_size();
                     self.renderer = ActiveRenderer::OpenGl(Box::new(gl_renderer));
                     self.log_msg(
                         RETRO_LOG_INFO,
@@ -461,7 +463,7 @@ pub unsafe extern "C" fn retro_get_system_info(info: *mut RetroSystemInfo) {
         (*info).library_name = c"Ruffle Deterministic".as_ptr();
         (*info).library_version = c"0.8.0".as_ptr();
         (*info).valid_extensions = c"swf|zip|ruffle".as_ptr();
-        (*info).need_fullpath = false;
+        (*info).need_fullpath = true;
         (*info).block_extract = true;
     }
 }
@@ -898,6 +900,21 @@ pub extern "C" fn retro_run() {
                 ActiveRenderer::Software(sw_fb) => {
                     if let Ok((rw, rh, rgba)) = vm.as_mut().unwrap().render_frame_rgba() {
                         let (pixels, w, h, pitch) = sw_fb.update_from_rgba(rw, rh, &rgba, cursor);
+                        if *last_geometry != (w, h) {
+                            *last_geometry = (w, h);
+                            if let Some(env) = env_cb {
+                                let mut geom = RetroGameGeometry {
+                                    base_width: w,
+                                    base_height: h,
+                                    max_width: w.max(stage_w * 4).min(4096),
+                                    max_height: h.max(stage_h * 4).min(4096),
+                                    aspect_ratio: (stage_w as f32) / (stage_h.max(1) as f32),
+                                };
+                                let _ = unsafe {
+                                    env(RETRO_ENVIRONMENT_SET_GEOMETRY, (&raw mut geom).cast::<c_void>())
+                                };
+                            }
+                        }
                         if let Some(vcb) = video_cb {
                             unsafe { vcb(pixels.as_ptr().cast::<c_void>(), w, h, pitch) };
                         }

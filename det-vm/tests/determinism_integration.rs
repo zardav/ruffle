@@ -2154,3 +2154,242 @@ fn sitelock_url_vs_custom_base_redirect_and_chained_avm2_lazy_loads() {
     assert!(ul_traces.iter().any(|t| t.contains("IOErrorEvent.IO_ERROR")), "missing IOError trace: {ul_traces:?}");
     assert!(ul_traces.iter().any(|t| t.contains("Loaded using constructor:")), "missing constructor trace: {ul_traces:?}");
 }
+
+/// Helper to parse top-level `RFD2` dirty bitmaps + trailing `CCH1` / `DRT1` chunks for
+/// regression assertions without pulling in any GPU dependencies.
+struct Rfd2ChunkSummary {
+    dirty_bitmap_bytes: BTreeMap<u32, usize>,
+    cch1_ids: Vec<u32>,
+    cch1_filter_count: usize,
+    drt1_rects: Vec<(u32, u32, u32, u32, u32)>,
+}
+
+fn inspect_rfd2_chunks(pkt: &[u8]) -> Rfd2ChunkSummary {
+    assert!(pkt.len() >= 36 && &pkt[0..4] == b"RFD2", "invalid RFD2 header");
+    let mut pos = 36usize;
+    let read_u32 = |p: &mut usize| -> u32 {
+        let v = u32::from_le_bytes(pkt[*p..*p + 4].try_into().unwrap());
+        *p += 4;
+        v
+    };
+    let read_u8 = |p: &mut usize| -> u8 {
+        let v = pkt[*p];
+        *p += 1;
+        v
+    };
+    let skip_fill = |p: &mut usize| {
+        let tag = read_u8(p);
+        match tag {
+            0 => *p += 4,
+            1 => {
+                *p += 24 + 2;
+                let stops = read_u32(p) as usize;
+                *p += stops * 8;
+            }
+            2 => {
+                *p += 24 + 4 + 2;
+                let stops = read_u32(p) as usize;
+                *p += stops * 8;
+            }
+            3 => *p += 4 + 24 + 2,
+            other => panic!("unexpected fill style tag {other}"),
+        }
+    };
+    let skip_ops = |p: &mut usize| {
+        let n = read_u32(p) as usize;
+        for _ in 0..n {
+            match read_u8(p) {
+                0 | 1 => *p += 8,
+                2 => *p += 16,
+                3 => *p += 24,
+                other => panic!("unexpected op tag {other}"),
+            }
+        }
+    };
+
+    let freed_shapes = read_u32(&mut pos) as usize;
+    pos += freed_shapes * 4;
+    let freed_bitmaps = read_u32(&mut pos) as usize;
+    pos += freed_bitmaps * 4;
+
+    let dirty_shapes = read_u32(&mut pos) as usize;
+    for _ in 0..dirty_shapes {
+        let _id = read_u32(&mut pos);
+        let path_count = read_u32(&mut pos) as usize;
+        for _ in 0..path_count {
+            match read_u8(&mut pos) {
+                0 => {
+                    let _even_odd = read_u8(&mut pos);
+                    skip_fill(&mut pos);
+                    skip_ops(&mut pos);
+                }
+                1 => {
+                    pos += 4 + 1 + 1 + 4 + 1;
+                    skip_fill(&mut pos);
+                    skip_ops(&mut pos);
+                }
+                other => panic!("unexpected path tag {other}"),
+            }
+        }
+    }
+
+    let dirty_bitmaps = read_u32(&mut pos) as usize;
+    let mut dirty_bitmap_bytes = BTreeMap::new();
+    for _ in 0..dirty_bitmaps {
+        let id = read_u32(&mut pos);
+        let _w = read_u32(&mut pos);
+        let _h = read_u32(&mut pos);
+        let byte_len = read_u32(&mut pos) as usize;
+        pos += byte_len;
+        dirty_bitmap_bytes.insert(id, byte_len);
+    }
+
+    let cmd_len = read_u32(&mut pos) as usize;
+    pos += cmd_len;
+    let pcm_count = read_u32(&mut pos) as usize;
+    pos += pcm_count * 4;
+
+    let mut cch1_ids = Vec::new();
+    let mut cch1_filter_count = 0usize;
+    let mut drt1_rects = Vec::new();
+    while pos + 8 <= pkt.len() {
+        let magic = &pkt[pos..pos + 4];
+        pos += 4;
+        if magic == b"CCH1" {
+            let count = read_u32(&mut pos) as usize;
+            for _ in 0..count {
+                let id = read_u32(&mut pos);
+                let _w = read_u32(&mut pos);
+                let _h = read_u32(&mut pos);
+                pos += 4; // clear color
+                let vc_cmd_len = read_u32(&mut pos) as usize;
+                pos += vc_cmd_len;
+                let vc_filt_len = read_u32(&mut pos) as usize;
+                if vc_filt_len >= 4 {
+                    let fc = u32::from_le_bytes(pkt[pos..pos + 4].try_into().unwrap()) as usize;
+                    cch1_filter_count += fc;
+                }
+                pos += vc_filt_len;
+                cch1_ids.push(id);
+            }
+        } else if magic == b"DRT1" {
+            let count = read_u32(&mut pos) as usize;
+            for _ in 0..count {
+                let id = read_u32(&mut pos);
+                let rx = read_u32(&mut pos);
+                let ry = read_u32(&mut pos);
+                let rw = read_u32(&mut pos);
+                let rh = read_u32(&mut pos);
+                let byte_len = read_u32(&mut pos) as usize;
+                assert_eq!(byte_len, (rw as usize) * (rh as usize) * 4);
+                pos += byte_len;
+                drt1_rects.push((id, rx, ry, rw, rh));
+            }
+        } else {
+            break;
+        }
+    }
+
+    Rfd2ChunkSummary {
+        dirty_bitmap_bytes,
+        cch1_ids,
+        cch1_filter_count,
+        drt1_rects,
+    }
+}
+
+#[test]
+fn rfd2_cch1_deferred_filter_cache_unchanged_skip_and_post_restore_sync_regression() {
+    let swf = repo_swf("visual/filters/glow/test.swf");
+    let cfg = DeterministicConfig::new(0xC001_CAFE, 1_700_000_000_000).with_fixed_fps(Some(30.0));
+    let mut vm = DeterministicVm::new(&swf, cfg).expect("boot glow filter SWF");
+
+    // Frame 1: Glow filter must emit a CCH1 vector cache entry with 0-byte dirty_bitmaps
+    // placeholder (avoiding multi-MB per-frame CPU rasterization on RFD2 packets).
+    let pkt1 = vm.step_frame(&[], true);
+    let s1 = inspect_rfd2_chunks(&pkt1);
+    assert!(
+        !s1.cch1_ids.is_empty(),
+        "visual/filters/glow/test.swf must emit at least one CCH1 vector cache"
+    );
+    assert!(
+        s1.cch1_filter_count >= 1,
+        "CCH1 chunk must serialize the Glow filter descriptor"
+    );
+    for id in &s1.cch1_ids {
+        if let Some(&bytes) = s1.dirty_bitmap_bytes.get(id) {
+            assert_eq!(
+                bytes, 0,
+                "CCH1-backed bitmap {id} must emit 0 RGBA bytes in dirty_bitmaps, got {bytes}"
+            );
+        }
+    }
+
+    // Frame 2: Unchanged static filtered display list must skip redundant CCH1/bitmap re-uploads.
+    let pkt2 = vm.step_frame(&[], true);
+    let s2 = inspect_rfd2_chunks(&pkt2);
+    assert!(
+        s2.cch1_ids.is_empty(),
+        "Unchanged static filter frame must not re-emit CCH1 caches (got {:?})",
+        s2.cch1_ids
+    );
+    let f2_bitmap_bytes: usize = s2.dirty_bitmap_bytes.values().sum();
+    assert_eq!(
+        f2_bitmap_bytes, 0,
+        "Unchanged static filter frame must emit 0 dirty bitmap bytes, got {f2_bitmap_bytes}"
+    );
+
+    // Lazy SoftCanvas CPU materialization (`render_frame_rgba`) must still render non-blank
+    // filtered pixels even though RFD2 deferred CPU rasterization!
+    let (w, h, rgba) = vm.render_frame_rgba();
+    assert!(w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4);
+    let mut unique_colors = std::collections::BTreeSet::new();
+    for px in rgba.as_chunks::<4>().0 {
+        unique_colors.insert(*px);
+    }
+    assert!(
+        unique_colors.len() >= 4,
+        "Lazy SoftCanvas materialization of CCH1 glow filter must produce multi-color anti-aliased glow, got {} unique colors",
+        unique_colors.len()
+    );
+
+    // post_restore_sync() (used on save-state restore & Libretro hw_context_reset) MUST
+    // re-emit every active CCH1 vector cache so a freshly cleared GPU presenter restores filters!
+    vm.post_restore_sync();
+    let restore_pkt = vm.render_current_frame_packet();
+    let s_restore = inspect_rfd2_chunks(&restore_pkt);
+    assert_eq!(
+        s_restore.cch1_ids.len(),
+        s1.cch1_ids.len(),
+        "post_restore_sync must re-emit all active CCH1 caches"
+    );
+}
+
+#[test]
+fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
+    let swf = repo_swf("avm1/bitmap_data_fillrect/test.swf");
+    let cfg = DeterministicConfig::new(0xD871_1234, 1_700_000_000_000).with_fixed_fps(Some(30.0));
+    let mut vm_a = DeterministicVm::new(&swf, cfg).expect("boot bitmap_data_fillrect A");
+    let mut vm_b = DeterministicVm::new(&swf, cfg).expect("boot bitmap_data_fillrect B");
+
+    let mut saw_drt1_or_empty_placeholder = false;
+    for _ in 0..4 {
+        let pkt_a = vm_a.step_frame(&[], true);
+        let pkt_b = vm_b.step_frame(&[], true);
+        assert_eq!(pkt_a, pkt_b, "RFD2 + DRT1 packets must be bit-identical across instances");
+        let summary = inspect_rfd2_chunks(&pkt_a);
+        if !summary.drt1_rects.is_empty()
+            || summary.dirty_bitmap_bytes.values().any(|&len| len == 0)
+        {
+            saw_drt1_or_empty_placeholder = true;
+        }
+    }
+    assert!(
+        saw_drt1_or_empty_placeholder,
+        "Expected bitmap_data_fillrect to emit 0-byte empty placeholder or DRT1 dirty-rect chunk"
+    );
+    let (wa, ha, rgba_a) = vm_a.render_frame_rgba();
+    let (wb, hb, rgba_b) = vm_b.render_frame_rgba();
+    assert_eq!((wa, ha), (wb, hb));
+    assert_eq!(rgba_a, rgba_b, "Lazy CPU render_frame_rgba must match across instances");
+}

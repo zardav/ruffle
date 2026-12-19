@@ -3557,7 +3557,7 @@ try {
     // =========================================================================
     {
         console.log(
-            "\n[11/11] Off-main-thread Worker VM execution mode across Chromium/Firefox/WebKit...",
+            "\n[11/12] Off-main-thread Worker VM execution mode across Chromium/Firefox/WebKit...",
         );
         const parentSwfPath = path.join(
             repoRoot,
@@ -3602,6 +3602,12 @@ try {
                         }
                         const mainHash = pMain.getStateHash();
                         const mainLogical = pMain.getLogicalStateHash();
+                        const mainRgba = await pMain.renderFrameRgba();
+                        let mainRgbaHash = 0x811c9dc5;
+                        for (let i = 0; i < mainRgba.rgba.length; i++) {
+                            mainRgbaHash ^= mainRgba.rgba[i];
+                            mainRgbaHash = Math.imul(mainRgbaHash, 0x01000193) >>> 0;
+                        }
 
                         // Peer B: off-main-thread Dedicated Web Worker (worker: true)
                         const pWorker = window.RufflePlayer.newest().createPlayer();
@@ -3638,6 +3644,26 @@ try {
 
                         const workerHash = pWorker.getStateHash();
                         const workerLogical = pWorker.getLogicalStateHash();
+                        const workerRgba = await pWorker.renderFrameRgba();
+                        let workerRgbaHash = 0x811c9dc5;
+                        for (let i = 0; i < workerRgba.rgba.length; i++) {
+                            workerRgbaHash ^= workerRgba.rgba[i];
+                            workerRgbaHash = Math.imul(workerRgbaHash, 0x01000193) >>> 0;
+                        }
+
+                        // Verify rollbackAndResimulate + rewindFrames + seekLiveFrame + exportSols/importSols in Worker mode
+                        await pWorker.rollbackAndResimulate(4, new Map());
+                        const postRollbackLogical = pWorker.getLogicalStateHash();
+                        const rewoundFrame = await pWorker.rewindFrames(3);
+                        const soughtFrame = await pWorker.seekLiveFrame(8);
+                        const postSeekLogical = pWorker.getLogicalStateHash();
+                        await pWorker.importSols([["worker_test_sol", new Uint8Array([1, 2, 3, 4])]]);
+                        const exportedSols = await pWorker.exportSols();
+                        const solRoundTripOk = exportedSols.some(
+                            ([k, v]) => k === "worker_test_sol" && v.length === 4 && v[0] === 1 && v[3] === 4,
+                        );
+                        await pWorker.importSols([]);
+
                         await pMain.saveStateDelta();
                         const mainPostSaveHash = pMain.getStateHash();
                         const saveBlob = await pWorker.saveStateDelta();
@@ -3653,11 +3679,79 @@ try {
                         await pWorker.seekReplay(8);
                         const replayLogical = pWorker.getLogicalStateHash();
 
+                        // Live play() rAF loop + staggered async assetResolver parity between TWO Worker peers
+                        const pLiveA = window.RufflePlayer.newest().createPlayer();
+                        const pLiveB = window.RufflePlayer.newest().createPlayer();
+                        mount.appendChild(pLiveA);
+                        mount.appendChild(pLiveB);
+                        pLiveA.configureDeterminism({
+                            seed: 0x574F524Bn,
+                            startEpochMs: 1710000000000,
+                            fixedFps: 30,
+                            worker: true,
+                            assetResolver: async (url) => {
+                                await new Promise((r) => setTimeout(r, 5));
+                                return url === expectedTarget ? childBytes : null;
+                            },
+                        });
+                        pLiveB.configureDeterminism({
+                            seed: 0x574F524Bn,
+                            startEpochMs: 1710000000000,
+                            fixedFps: 30,
+                            worker: true,
+                            assetResolver: async (url) => {
+                                await new Promise((r) => setTimeout(r, 35));
+                                return url === expectedTarget ? childBytes : null;
+                            },
+                        });
+                        await pLiveA.load({ data: parentBytes, url: swfUrl, base: baseUrl });
+                        await pLiveB.load({ data: parentBytes, url: swfUrl, base: baseUrl });
+                        const waitFrame = (player, target) =>
+                            new Promise((resolve, reject) => {
+                                const deadline = Date.now() + 8000;
+                                const poll = () => {
+                                    if (player.getFrameIndex() >= target) {
+                                        player.pause();
+                                        resolve();
+                                    } else if (Date.now() > deadline) {
+                                        player.pause();
+                                        reject(new Error(`Timed out waiting for worker play() frame ${target}, at ${player.getFrameIndex()}`));
+                                    } else {
+                                        setTimeout(poll, 16);
+                                    }
+                                };
+                                player.play();
+                                poll();
+                            });
+                        await Promise.all([waitFrame(pLiveA, 6), waitFrame(pLiveB, 6)]);
+                        const targetCommon = Math.max(pLiveA.getFrameIndex(), pLiveB.getFrameIndex()) + 1;
+                        while (pLiveA.getFrameIndex() < targetCommon) {
+                            await pLiveA.stepFrameAsync([], { render: false, playAudio: false });
+                        }
+                        while (pLiveB.getFrameIndex() < targetCommon) {
+                            await pLiveB.stepFrameAsync([], { render: false, playAudio: false });
+                        }
+                        const liveWorkerLogicalA = pLiveA.getLogicalStateHash();
+                        const liveWorkerLogicalB = pLiveB.getLogicalStateHash();
+
+                        pLiveA.remove();
+                        pLiveB.remove();
                         pMain.remove();
                         pWorker.remove();
                         return {
                             mainHash,
                             mainLogical,
+                            mainRgbaHash,
+                            mainRgbaDims: [mainRgba.width, mainRgba.height],
+                            workerRgbaHash,
+                            workerRgbaDims: [workerRgba.width, workerRgba.height],
+                            postRollbackLogical,
+                            rewoundFrame,
+                            soughtFrame,
+                            postSeekLogical,
+                            solRoundTripOk,
+                            liveWorkerLogicalA,
+                            liveWorkerLogicalB,
                             mainPostSaveHash,
                             workerPostSaveHash,
                             workerHash,
@@ -3689,6 +3783,26 @@ try {
             assert.strictEqual(res.restoredHash, res.mainPostSaveHash);
             assert.strictEqual(res.restoredLogical, res.mainLogical);
             assert.strictEqual(res.replayLogical, res.mainLogical);
+            assert.strictEqual(
+                res.workerRgbaHash,
+                res.mainRgbaHash,
+                `[${engine}] Worker renderFrameRgba() pixel hash must match main-thread peer`,
+            );
+            assert.deepStrictEqual(res.workerRgbaDims, res.mainRgbaDims);
+            assert.strictEqual(
+                res.postRollbackLogical,
+                res.mainLogical,
+                `[${engine}] Worker rollbackAndResimulate must preserve exact logical hash`,
+            );
+            assert.strictEqual(res.rewoundFrame, 5);
+            assert.strictEqual(res.soughtFrame, 8);
+            assert.strictEqual(res.postSeekLogical, res.mainLogical);
+            assert.strictEqual(res.solRoundTripOk, true, `[${engine}] Worker exportSols/importSols failed`);
+            assert.strictEqual(
+                res.liveWorkerLogicalA,
+                res.liveWorkerLogicalB,
+                `[${engine}] Live play() rAF loop with staggered async assetResolver must stay bit-identical in Worker mode`,
+            );
             assert.deepStrictEqual(res.workerResolvedUrls, [
                 "https://cdn.example.test/worker/v1/target.swf",
             ]);
@@ -3715,6 +3829,165 @@ try {
                 `Cross-browser Worker RAM hash mismatch: ${refEngine} vs ${engine}`,
             );
         }
+    }
+
+    // =========================================================================
+    // 12. Real GPU Canvas Pixel Regression Guard (`Rfd2WgpuPresenter` WebGL2):
+    //     - Verifies `CCH1`-only deferred filter caches (`visual/filters/glow/test.swf`)
+    //       actually paint multi-color filtered pixels on the composited `<canvas>`
+    //       (even though `dirtyBitmaps` carries 0 RGBA bytes) AND retain them across
+    //       unchanged frames and `saveStateDelta` -> `loadStateDelta`
+    //     - Verifies `DRT1` / `BitmapData` (`avm1/bitmap_data_fillrect/test.swf`)
+    //       renders non-blank pixels and preserves clean pixels across rollback COW
+    //       (`rollbackAndResimulate`)
+    // =========================================================================
+    {
+        console.log(
+            "\n[12/12] Real GPU Rfd2WgpuPresenter canvas pixel verification (CCH1 filters + DRT1 rollback COW)...",
+        );
+        const glowSwfB64 = fs
+            .readFileSync(path.join(repoRoot, "tests/tests/swfs/visual/filters/glow/test.swf"))
+            .toString("base64");
+        const fillRectSwfB64 = fs
+            .readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/bitmap_data_fillrect/test.swf"))
+            .toString("base64");
+
+        const { inflateSync } = await import("node:zlib");
+        const analyzePng = (buf) => {
+            assert.strictEqual(buf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+            let pos = 8;
+            let width = 0;
+            let height = 0;
+            let colorType = 0;
+            const idats = [];
+            while (pos < buf.length) {
+                const len = buf.readUInt32BE(pos);
+                const type = buf.subarray(pos + 4, pos + 8).toString("ascii");
+                const data = buf.subarray(pos + 8, pos + 8 + len);
+                pos += 12 + len;
+                if (type === "IHDR") {
+                    width = data.readUInt32BE(0);
+                    height = data.readUInt32BE(4);
+                    colorType = data[9];
+                } else if (type === "IDAT") {
+                    idats.push(data);
+                } else if (type === "IEND") {
+                    break;
+                }
+            }
+            const bpp = colorType === 6 ? 4 : 3;
+            const stride = width * bpp;
+            const raw = inflateSync(Buffer.concat(idats));
+            const prev = new Uint8Array(stride);
+            const row = new Uint8Array(stride);
+            const colors = new Set();
+            let idx = 0;
+            for (let y = 0; y < height; y++) {
+                const ftype = raw[idx++];
+                for (let i = 0; i < stride; i++) {
+                    const x = raw[idx++];
+                    const a = i >= bpp ? row[i - bpp] : 0;
+                    const b = prev[i];
+                    const c = i >= bpp ? prev[i - bpp] : 0;
+                    if (ftype === 0) row[i] = x;
+                    else if (ftype === 1) row[i] = (x + a) & 0xff;
+                    else if (ftype === 2) row[i] = (x + b) & 0xff;
+                    else if (ftype === 3) row[i] = (x + ((a + b) >> 1)) & 0xff;
+                    else {
+                        const p = a + b - c;
+                        const pa = Math.abs(p - a);
+                        const pb = Math.abs(p - b);
+                        const pc = Math.abs(p - c);
+                        row[i] = (x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 0xff;
+                    }
+                }
+                prev.set(row);
+                if (y % 2 === 0) {
+                    for (let x = 0; x < width; x += 2) {
+                        const o = x * bpp;
+                        colors.add((row[o] << 16) | (row[o + 1] << 8) | row[o + 2]);
+                    }
+                }
+            }
+            return { width, height, uniqueColors: colors.size };
+        };
+
+        await runInBrowser(BROWSERS[0], "/", async (page) => {
+            await page.evaluate(async (b64) => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.id = "gpu-cch1-player";
+                p.style.width = "320px";
+                p.style.height = "240px";
+                p.style.display = "block";
+                mount.appendChild(p);
+                p.configureDeterminism({ seed: 0xCC11, startEpochMs: 1710000000000, fixedFps: 30 });
+                await p.load({ data: window.__fromB64(b64) });
+                await p.stepFrameAsync([], { render: true, playAudio: false });
+                await p.stepFrameAsync([], { render: true, playAudio: false });
+                window.__gpuPlayer = p;
+            }, glowSwfB64);
+
+            const shot1 = await page.locator("#gpu-cch1-player").screenshot();
+            const stats1 = analyzePng(shot1);
+            assert.ok(
+                stats1.uniqueColors >= 6,
+                `GPU CCH1 Glow filter canvas must show multi-color glow, got ${JSON.stringify(stats1)}`,
+            );
+
+            await page.evaluate(async () => {
+                const p = window.__gpuPlayer;
+                const snap = await p.saveStateDelta();
+                await p.stepFrameAsync([], { render: true, playAudio: false });
+                await p.loadStateDelta(snap);
+            });
+            const shot2 = await page.locator("#gpu-cch1-player").screenshot();
+            const stats2 = analyzePng(shot2);
+            assert.ok(
+                stats2.uniqueColors >= 6,
+                `GPU CCH1 canvas after loadStateDelta lost filtered visuals: ${JSON.stringify(stats2)}`,
+            );
+
+            await page.evaluate(async (b64) => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.id = "gpu-drt1-player";
+                p.style.width = "320px";
+                p.style.height = "240px";
+                p.style.display = "block";
+                mount.appendChild(p);
+                p.configureDeterminism({ seed: 0xD871, startEpochMs: 1710000000000, fixedFps: 30 });
+                await p.load({ data: window.__fromB64(b64) });
+                p.enableRollbackBuffer(12, 1);
+                for (let i = 0; i < 4; i++) {
+                    await p.stepFrameAsync([], { render: true, playAudio: false });
+                }
+                window.__drtPlayer = p;
+            }, fillRectSwfB64);
+
+            const drtShotBefore = await page.locator("#gpu-drt1-player").screenshot();
+            const drtStatsBefore = analyzePng(drtShotBefore);
+            assert.ok(
+                drtStatsBefore.uniqueColors >= 3,
+                `GPU DRT1 BitmapData canvas must render non-blank patches, got ${JSON.stringify(drtStatsBefore)}`,
+            );
+
+            await page.evaluate(async () => {
+                await window.__drtPlayer.rollbackAndResimulate(1, new Map());
+                await window.__drtPlayer.stepFrameAsync([], { render: true, playAudio: false });
+            });
+            const drtShotAfter = await page.locator("#gpu-drt1-player").screenshot();
+            const drtStatsAfter = analyzePng(drtShotAfter);
+            assert.ok(
+                drtStatsAfter.uniqueColors >= 3,
+                `GPU DRT1 BitmapData canvas after rollback COW must stay intact, got ${JSON.stringify(drtStatsAfter)}`,
+            );
+            console.log(
+                `  [${BROWSERS[0]}] GPU CCH1 Glow + DRT1 rollback COW canvas PASS (glow=${stats1.uniqueColors}->${stats2.uniqueColors}, drt1=${drtStatsBefore.uniqueColors}->${drtStatsAfter.uniqueColors})`,
+            );
+        });
     }
 
     console.log(

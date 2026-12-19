@@ -22,28 +22,68 @@ use crate::ffi::{
     RetroVulkanContext, RetroVulkanCreateDeviceWrapperT, RetroVulkanImage,
 };
 use crate::rfd2::{
-    Rfd2Command, Rfd2DrawOp, Rfd2DrawPath, Rfd2FillStyle, Rfd2Frame, Rfd2Shape,
+    Rfd2Command, Rfd2DrawOp, Rfd2DrawPath, Rfd2FillStyle, Rfd2Filter, Rfd2Frame, Rfd2Shape,
+    Rfd2VectorCache,
 };
 use ash::vk;
-use ruffle_render::backend::{RenderBackend, ShapeHandle, ViewportDimensions};
-use ruffle_render::bitmap::{Bitmap, BitmapFormat, BitmapHandle, BitmapSize, BitmapSource, PixelRegion, PixelSnapping};
+use ruffle_render::backend::{BitmapCacheEntry, RenderBackend, ShapeHandle, ViewportDimensions};
+use ruffle_render::bitmap::{
+    Bitmap, BitmapFormat, BitmapHandle, BitmapSize, BitmapSource, PixelRegion, PixelSnapping,
+};
 use ruffle_render::commands::{Command, CommandList, RenderBlendMode};
+use ruffle_render::filters::{DisplacementMapFilter, DisplacementMapFilterMode, Filter};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
 use ruffle_render_wgpu::backend::{WgpuRenderBackend, create_wgpu_instance};
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame, TextureTarget};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_os = "macos"))]
 use std::ffi::CString;
 use std::ffi::{CStr, c_char, c_void};
+use std::num::NonZeroU32;
 use std::ptr;
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use swf::{
-    Color, FillStyle, Fixed8, Fixed16, Gradient, GradientInterpolation, GradientRecord,
-    GradientSpread, LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle, Twips,
+    BevelFilter, BevelFilterFlags, BlurFilter, BlurFilterFlags, Color, ColorMatrixFilter,
+    DropShadowFilter, DropShadowFilterFlags, FillStyle, Fixed8, Fixed16, GlowFilter,
+    GlowFilterFlags, Gradient, GradientInterpolation, GradientRecord, GradientSpread,
+    LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle, Twips,
 };
+
+const MAX_GPU_DIM: u32 = 4096;
+const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
+const RETESSELLATION_SCALE_THRESHOLD_INVERSE: f32 = 1.0 / RETESSELLATION_SCALE_THRESHOLD;
+const RETESSELLATION_CACHE_SIZE: usize = 4;
+
+#[inline]
+fn f32_to_fixed8(v: f32) -> Fixed8 {
+    if v.is_finite() {
+        Fixed8::from_bits(
+            (f64::from(v) * 256.0)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+        )
+    } else {
+        Fixed8::ZERO
+    }
+}
+
+#[inline]
+fn f32_to_fixed16(v: f32) -> Fixed16 {
+    if v.is_finite() {
+        Fixed16::from_bits(
+            (f64::from(v) * 65536.0)
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        )
+    } else {
+        Fixed16::ZERO
+    }
+}
 
 // ---------------------------------------------------------------------------
 // RFD2 -> ruffle_render conversion & shared WgpuPacketRenderer<T>
@@ -51,7 +91,7 @@ use swf::{
 
 struct LocalBitmapSource<'a> {
     local_to_global: &'a [u32],
-    bitmaps: &'a HashMap<u32, (BitmapHandle, u32, u32)>,
+    bitmaps: &'a BTreeMap<u32, (BitmapHandle, u32, u32)>,
 }
 
 impl BitmapSource for LocalBitmapSource<'_> {
@@ -246,7 +286,8 @@ fn convert_ops(ops: &[Rfd2DrawOp], bounds: &mut Rectangle<Twips>) -> Vec<DrawCom
 fn register_rfd2_shape<T: RenderTarget>(
     backend: &mut WgpuRenderBackend<T>,
     shape: &Rfd2Shape,
-    bitmaps: &HashMap<u32, (BitmapHandle, u32, u32)>,
+    bitmaps: &BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    scale: f32,
 ) -> ShapeHandle {
     let mut local_bitmaps = Vec::new();
     let mut owned_fills: Vec<FillStyle> = Vec::new();
@@ -370,17 +411,265 @@ fn register_rfd2_shape<T: RenderTarget>(
         local_to_global: &local_bitmaps,
         bitmaps,
     };
-    backend.register_shape(distilled, &source)
+    backend.register_shape_with_scale(distilled, &source, scale)
 }
 
-fn build_command_list(
+#[derive(Clone)]
+struct ShapeTessCache {
+    entries: [Option<(f32, ShapeHandle)>; RETESSELLATION_CACHE_SIZE],
+    len: usize,
+}
+
+impl ShapeTessCache {
+    fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    fn find_near_and_touch(&mut self, target_scale: f32) -> Option<ShapeHandle> {
+        let mut best_index = None;
+        let mut best_deviation = f32::INFINITY;
+        for (index, entry) in self.entries[..self.len].iter().enumerate() {
+            if let Some((cached_scale, _)) = entry {
+                let ratio = f32::abs(target_scale / cached_scale);
+                if (RETESSELLATION_SCALE_THRESHOLD_INVERSE..=RETESSELLATION_SCALE_THRESHOLD)
+                    .contains(&ratio)
+                {
+                    let deviation = f32::abs(ratio - 1.0);
+                    if deviation < best_deviation {
+                        best_deviation = deviation;
+                        best_index = Some(index);
+                    }
+                }
+            }
+        }
+        best_index.and_then(|index| self.touch_entry(index))
+    }
+
+    fn insert(&mut self, scale: f32, handle: ShapeHandle) {
+        if self.len < RETESSELLATION_CACHE_SIZE {
+            self.entries[self.len] = Some((scale, handle));
+            self.len += 1;
+            return;
+        }
+        for i in 1..self.len {
+            self.entries[i - 1] = self.entries[i].take();
+        }
+        self.entries[self.len - 1] = Some((scale, handle));
+    }
+
+    fn touch_entry(&mut self, index: usize) -> Option<ShapeHandle> {
+        if index + 1 == self.len {
+            return self.entries[index].as_ref().map(|(_, h)| h.clone());
+        }
+        let entry = self.entries[index].take()?;
+        for i in (index + 1)..self.len {
+            self.entries[i - 1] = self.entries[i].take();
+        }
+        let handle = entry.1.clone();
+        self.entries[self.len - 1] = Some(entry);
+        Some(handle)
+    }
+}
+
+#[derive(Clone)]
+struct StoredVectorCache {
+    seq: u64,
+    cache: Rfd2VectorCache,
+}
+
+#[derive(Clone)]
+struct HiDpiCacheEntry {
+    handle: BitmapHandle,
+    phys_w: u32,
+    phys_h: u32,
+    scale_x: f32,
+    scale_y: f32,
+}
+
+struct BuildCmdCtx<'a, T: RenderTarget> {
+    backend: &'a mut WgpuRenderBackend<T>,
+    shape_defs: &'a BTreeMap<u32, Arc<Rfd2Shape>>,
+    shape_caches: &'a mut BTreeMap<u32, ShapeTessCache>,
+    bitmaps: &'a BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    hi_dpi_caches: &'a BTreeMap<u32, HiDpiCacheEntry>,
+}
+
+impl<T: RenderTarget> BuildCmdCtx<'_, T> {
+    fn get_or_register_shape(&mut self, shape_id: u32, current_scale: f32) -> Option<ShapeHandle> {
+        let scale = if current_scale.is_finite() && current_scale > 1e-4 {
+            current_scale
+        } else {
+            1.0
+        };
+        if let Some(cache) = self.shape_caches.get_mut(&shape_id)
+            && let Some(handle) = cache.find_near_and_touch(scale)
+        {
+            return Some(handle);
+        }
+        let shape = self.shape_defs.get(&shape_id)?;
+        let handle = register_rfd2_shape(self.backend, shape, self.bitmaps, scale);
+        self.shape_caches
+            .entry(shape_id)
+            .or_insert_with(ShapeTessCache::new)
+            .insert(scale, handle.clone());
+        Some(handle)
+    }
+}
+
+fn convert_filters(
+    filters: &[Rfd2Filter],
+    bitmaps: &BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    hi_dpi_caches: &BTreeMap<u32, HiDpiCacheEntry>,
+    scale_x: f32,
+    scale_y: f32,
+) -> Vec<Filter> {
+    let mut out = Vec::with_capacity(filters.len());
+    for f in filters {
+        let mut rf = match f {
+            Rfd2Filter::Blur {
+                blur_x,
+                blur_y,
+                passes,
+            } => Filter::BlurFilter(BlurFilter {
+                blur_x: f32_to_fixed16(*blur_x),
+                blur_y: f32_to_fixed16(*blur_y),
+                flags: BlurFilterFlags::from_passes((*passes).min(15)),
+            }),
+            Rfd2Filter::Glow {
+                color,
+                blur_x,
+                blur_y,
+                strength,
+                passes,
+                flags,
+                offset_x,
+                offset_y,
+            } => {
+                let inner = (*flags & 1) != 0;
+                let knockout = (*flags & 2) != 0;
+                let composite_source = (*flags & 4) != 0;
+                if offset_x.abs() > 1e-4 || offset_y.abs() > 1e-4 {
+                    let distance = offset_x.hypot(*offset_y);
+                    let angle = (-*offset_y).atan2(-*offset_x);
+                    let mut ds_flags = DropShadowFilterFlags::from_passes((*passes).min(15));
+                    if inner {
+                        ds_flags |= DropShadowFilterFlags::INNER_SHADOW;
+                    }
+                    if knockout {
+                        ds_flags |= DropShadowFilterFlags::KNOCKOUT;
+                    }
+                    if composite_source {
+                        ds_flags |= DropShadowFilterFlags::COMPOSITE_SOURCE;
+                    }
+                    Filter::DropShadowFilter(DropShadowFilter {
+                        color: *color,
+                        blur_x: f32_to_fixed16(*blur_x),
+                        blur_y: f32_to_fixed16(*blur_y),
+                        angle: f32_to_fixed16(angle),
+                        distance: f32_to_fixed16(distance),
+                        strength: f32_to_fixed8(*strength),
+                        flags: ds_flags,
+                    })
+                } else {
+                    let mut g_flags = GlowFilterFlags::from_passes((*passes).min(15));
+                    if inner {
+                        g_flags |= GlowFilterFlags::INNER_GLOW;
+                    }
+                    if knockout {
+                        g_flags |= GlowFilterFlags::KNOCKOUT;
+                    }
+                    if composite_source {
+                        g_flags |= GlowFilterFlags::COMPOSITE_SOURCE;
+                    }
+                    Filter::GlowFilter(GlowFilter {
+                        color: *color,
+                        blur_x: f32_to_fixed16(*blur_x),
+                        blur_y: f32_to_fixed16(*blur_y),
+                        strength: f32_to_fixed8(*strength),
+                        flags: g_flags,
+                    })
+                }
+            }
+            Rfd2Filter::ColorMatrix { matrix } => {
+                Filter::ColorMatrixFilter(ColorMatrixFilter { matrix: *matrix })
+            }
+            Rfd2Filter::Bevel {
+                shadow_color,
+                highlight_color,
+                blur_x,
+                blur_y,
+                angle,
+                distance,
+                strength,
+                flags,
+            } => Filter::BevelFilter(BevelFilter {
+                shadow_color: *shadow_color,
+                highlight_color: *highlight_color,
+                blur_x: f32_to_fixed16(*blur_x),
+                blur_y: f32_to_fixed16(*blur_y),
+                angle: f32_to_fixed16(*angle),
+                distance: f32_to_fixed16(*distance),
+                strength: f32_to_fixed8(*strength),
+                flags: BevelFilterFlags::from_bits_truncate(*flags),
+            }),
+            Rfd2Filter::DisplacementMap {
+                map_bitmap_id,
+                map_point,
+                component_x,
+                component_y,
+                scale_x: dm_sx,
+                scale_y: dm_sy,
+                viewscale_x,
+                viewscale_y,
+                mode,
+                color,
+            } => {
+                let map_bitmap = if *map_bitmap_id == 0 {
+                    None
+                } else if let Some(hc) = hi_dpi_caches.get(map_bitmap_id) {
+                    Some(hc.handle.clone())
+                } else {
+                    bitmaps.get(map_bitmap_id).map(|(h, _, _)| h.clone())
+                };
+                let dm_mode = match *mode {
+                    0 => DisplacementMapFilterMode::Clamp,
+                    1 => DisplacementMapFilterMode::Color,
+                    2 => DisplacementMapFilterMode::Ignore,
+                    _ => DisplacementMapFilterMode::Wrap,
+                };
+                Filter::DisplacementMapFilter(DisplacementMapFilter {
+                    color: *color,
+                    component_x: *component_x,
+                    component_y: *component_y,
+                    map_bitmap,
+                    map_point: *map_point,
+                    mode: dm_mode,
+                    scale_x: *dm_sx,
+                    scale_y: *dm_sy,
+                    viewscale_x: *viewscale_x,
+                    viewscale_y: *viewscale_y,
+                })
+            }
+        };
+        rf.scale(scale_x, scale_y);
+        if !rf.impotent() {
+            out.push(rf);
+        }
+    }
+    out
+}
+
+fn build_command_list<T: RenderTarget>(
     cmds: &[Rfd2Command],
-    shapes: &HashMap<u32, ShapeHandle>,
-    bitmaps: &HashMap<u32, (BitmapHandle, u32, u32)>,
-    scale: f32,
+    ctx: &mut BuildCmdCtx<'_, T>,
+    scale_x: f32,
+    scale_y: f32,
 ) -> CommandList {
     let mut out = CommandList::new();
-    let scale_mat = Matrix::scale(scale, scale);
+    let scale_mat = Matrix::scale(scale_x, scale_y);
 
     for cmd in cmds {
         match cmd {
@@ -388,11 +677,14 @@ fn build_command_list(
                 shape_id,
                 transform,
             } => {
-                if let Some(handle) = shapes.get(shape_id) {
-                    let mut t = transform.clone();
-                    t.matrix = scale_mat * t.matrix;
+                let mut t = transform.clone();
+                t.matrix = scale_mat * t.matrix;
+                let sx = t.matrix.a.hypot(t.matrix.b);
+                let sy = t.matrix.c.hypot(t.matrix.d);
+                let current_scale = sx.max(sy);
+                if let Some(handle) = ctx.get_or_register_shape(*shape_id, current_scale) {
                     out.commands.push(Command::RenderShape {
-                        shape: handle.clone(),
+                        shape: handle,
                         transform: t,
                     });
                 }
@@ -403,7 +695,32 @@ fn build_command_list(
                 smoothing,
                 region,
             } => {
-                if let Some((handle, bw, bh)) = bitmaps.get(bitmap_id) {
+                if let Some(hc) = ctx.hi_dpi_caches.get(bitmap_id) {
+                    let mut t = transform.clone();
+                    let inv_scale = Matrix::scale(1.0 / hc.scale_x, 1.0 / hc.scale_y);
+                    t.matrix = scale_mat * t.matrix * inv_scale;
+                    let pixel_region = if *region == [0, 0, 0, 0] {
+                        PixelRegion::for_whole_size(hc.phys_w, hc.phys_h)
+                    } else {
+                        let x0 = ((region[0] as f32) * hc.scale_x).floor().max(0.0) as u32;
+                        let y0 = ((region[1] as f32) * hc.scale_y).floor().max(0.0) as u32;
+                        let x1 = ((region[2] as f32) * hc.scale_x).ceil().max(0.0) as u32;
+                        let y1 = ((region[3] as f32) * hc.scale_y).ceil().max(0.0) as u32;
+                        PixelRegion {
+                            x_min: x0.min(hc.phys_w),
+                            y_min: y0.min(hc.phys_h),
+                            x_max: x1.min(hc.phys_w),
+                            y_max: y1.min(hc.phys_h),
+                        }
+                    };
+                    out.commands.push(Command::RenderBitmap {
+                        bitmap: hc.handle.clone(),
+                        transform: t,
+                        smoothing: *smoothing,
+                        pixel_snapping: PixelSnapping::Always,
+                        region: pixel_region,
+                    });
+                } else if let Some((handle, bw, bh)) = ctx.bitmaps.get(bitmap_id) {
                     let mut t = transform.clone();
                     t.matrix = scale_mat * t.matrix;
                     let pixel_region = if *region == [0, 0, 0, 0] {
@@ -448,13 +765,13 @@ fn build_command_list(
             Rfd2Command::DeactivateMask => out.commands.push(Command::DeactivateMask),
             Rfd2Command::PopMask => out.commands.push(Command::PopMask),
             Rfd2Command::Blend { mode, commands } => {
-                let inner = build_command_list(commands, shapes, bitmaps, scale);
+                let inner = build_command_list(commands, ctx, scale_x, scale_y);
                 out.commands
                     .push(Command::Blend(inner, RenderBlendMode::Builtin(*mode)));
             }
             Rfd2Command::RenderAlphaMask { maskee, mask } => {
-                let maskee_commands = build_command_list(maskee, shapes, bitmaps, scale);
-                let mask_commands = build_command_list(mask, shapes, bitmaps, scale);
+                let maskee_commands = build_command_list(maskee, ctx, scale_x, scale_y);
+                let mask_commands = build_command_list(mask, ctx, scale_x, scale_y);
                 out.commands.push(Command::RenderAlphaMask {
                     maskee_commands,
                     mask_commands,
@@ -503,12 +820,22 @@ fn append_virtual_cursor_commands(list: &mut CommandList, cx: f32, cy: f32, scal
 }
 
 /// Shared packet-driven GPU renderer wrapping Ruffle's `WgpuRenderBackend<T>`.
+/// Supports lossless `CCH1` GPU offscreen vector caches + all Flash 8 filters,
+/// `DRT1` partial dirty-rect texture uploads, 0-byte empty transparent texture
+/// placeholders, and scale-aware vector tessellation caching.
 pub struct WgpuPacketRenderer<T: RenderTarget> {
     backend: WgpuRenderBackend<T>,
-    shapes: HashMap<u32, ShapeHandle>,
-    bitmaps: HashMap<u32, (BitmapHandle, u32, u32)>,
+    shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
+    shape_caches: BTreeMap<u32, ShapeTessCache>,
+    bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    vector_caches: BTreeMap<u32, StoredVectorCache>,
+    hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
+    dirty_vector_cache_ids: BTreeSet<u32>,
+    next_vc_seq: u64,
     output_size: (u32, u32),
     scale: u32,
+    last_scale_x: f32,
+    last_scale_y: f32,
     quality: StageQuality,
 }
 
@@ -523,12 +850,20 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         let mut backend = WgpuRenderBackend::new(descriptors, target)
             .map_err(|e| format!("WgpuRenderBackend init failed: {e}"))?;
         backend.set_quality(quality);
+        let scale = scale.clamp(1, 4);
         Ok(Self {
             backend,
-            shapes: HashMap::new(),
-            bitmaps: HashMap::new(),
+            shape_defs: BTreeMap::new(),
+            shape_caches: BTreeMap::new(),
+            bitmaps: BTreeMap::new(),
+            vector_caches: BTreeMap::new(),
+            hi_dpi_caches: BTreeMap::new(),
+            dirty_vector_cache_ids: BTreeSet::new(),
+            next_vc_seq: 0,
             output_size,
-            scale: scale.clamp(1, 4),
+            scale,
+            last_scale_x: scale as f32,
+            last_scale_y: scale as f32,
             quality,
         })
     }
@@ -539,7 +874,12 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
             self.quality = quality;
             self.backend.set_quality(quality);
         }
-        self.scale = scale;
+        if self.scale != scale {
+            self.scale = scale;
+            for &id in self.vector_caches.keys() {
+                self.dirty_vector_cache_ids.insert(id);
+            }
+        }
     }
 
     pub fn output_size(&self) -> (u32, u32) {
@@ -550,14 +890,20 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         &self.backend
     }
 
-    /// Drops all cached GPU shapes and bitmaps (invoked on `retro_unserialize` / `retro_reset`
-    /// so resources from a discarded timeline are never leaked in VRAM).
+    /// Drops all cached GPU shapes, bitmaps, and `CCH1` vector caches (invoked on
+    /// `retro_unserialize` / `retro_reset` so resources from a discarded timeline
+    /// are never leaked in VRAM).
     pub fn clear_resources(&mut self) {
-        self.shapes.clear();
+        self.shape_defs.clear();
+        self.shape_caches.clear();
         self.bitmaps.clear();
+        self.vector_caches.clear();
+        self.hi_dpi_caches.clear();
+        self.dirty_vector_cache_ids.clear();
     }
 
-    /// Evicts freed resources, uploads dirty bitmaps/shapes, resizes target if needed,
+    /// Evicts freed resources, uploads dirty bitmaps / `DRT1` subrects / shapes,
+    /// rasterizes dirty `CCH1` offscreen GPU filter caches in child-before-parent order,
     /// and submits the full vector+bitmap frame to the GPU via `WgpuRenderBackend`.
     pub fn render_rfd2(
         &mut self,
@@ -565,21 +911,56 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         virtual_cursor: Option<(f32, f32)>,
     ) -> (u32, u32) {
         for id in &frame.freed_shapes {
-            self.shapes.remove(id);
+            self.shape_defs.remove(id);
+            self.shape_caches.remove(id);
         }
         for id in &frame.freed_bitmaps {
             self.bitmaps.remove(id);
+            self.vector_caches.remove(id);
+            self.hi_dpi_caches.remove(id);
+            self.dirty_vector_cache_ids.remove(id);
         }
+
+        let incoming_vc_ids: BTreeSet<u32> =
+            frame.dirty_vector_caches.iter().map(|vc| vc.id).collect();
 
         for bmp in &frame.dirty_bitmaps {
             if bmp.width == 0 || bmp.height == 0 {
                 continue;
             }
+            if incoming_vc_ids.contains(&bmp.id) {
+                // Backed by a lossless CCH1 GPU vector cache; skip the 0-byte/1x placeholder.
+                continue;
+            }
+            self.vector_caches.remove(&bmp.id);
+            self.hi_dpi_caches.remove(&bmp.id);
+            self.dirty_vector_cache_ids.remove(&bmp.id);
+
+            if bmp.rgba.is_empty() {
+                // 0-byte empty transparent texture placeholder emitted by create_empty_texture.
+                if let (Some(nw), Some(nh)) = (
+                    NonZeroU32::new(bmp.width.min(MAX_GPU_DIM)),
+                    NonZeroU32::new(bmp.height.min(MAX_GPU_DIM)),
+                ) && let Ok(handle) = self.backend.create_empty_texture(nw, nh)
+                {
+                    self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                }
+                continue;
+            }
+
+            let expected_len = (bmp.width as usize)
+                .checked_mul(bmp.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected_len != Some(bmp.rgba.len()) {
+                continue;
+            }
+
             // Reuse existing GPU texture allocation via `update_texture` when dimensions match
-            // to eliminate VRAM churn on animated `cacheAsBitmap` / `BitmapData` updates.
+            // to eliminate VRAM churn on animated `BitmapData` updates.
             if let Some((existing, ew, eh)) = self.bitmaps.get(&bmp.id)
                 && *ew == bmp.width
                 && *eh == bmp.height
+                && Arc::strong_count(&existing.0) == 1
             {
                 let handle = existing.clone();
                 let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
@@ -601,34 +982,193 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
             }
         }
 
-        for shape in &frame.dirty_shapes {
-            let handle = register_rfd2_shape(&mut self.backend, shape, &self.bitmaps);
-            self.shapes.insert(shape.id, handle);
+        // Apply DRT1 partial dirty-rect sub-uploads into existing GPU textures.
+        for rect in &frame.dirty_bitmap_rects {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let expected_len = (rect.width as usize)
+                .checked_mul(rect.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected_len != Some(rect.rgba.len()) {
+                continue;
+            }
+            let Some((existing, ew, eh)) = self
+                .bitmaps
+                .get(&rect.id)
+                .map(|(h, ew, eh)| (h.clone(), *ew, *eh))
+            else {
+                continue;
+            };
+            self.vector_caches.remove(&rect.id);
+            self.hi_dpi_caches.remove(&rect.id);
+            self.dirty_vector_cache_ids.remove(&rect.id);
+
+            let target_handle = if Arc::strong_count(&existing.0) > 1 {
+                match self.backend.clone_texture(&existing) {
+                    Ok(cloned) => {
+                        self.bitmaps.insert(rect.id, (cloned.clone(), ew, eh));
+                        cloned
+                    }
+                    Err(_) => existing,
+                }
+            } else {
+                existing
+            };
+            let _ = self.backend.update_texture_subrect(
+                &target_handle,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                &rect.rgba,
+            );
         }
 
-        let out_w = frame.width.max(1).saturating_mul(self.scale).min(4096);
-        let out_h = frame.height.max(1).saturating_mul(self.scale).min(4096);
+        for shape in &frame.dirty_shapes {
+            let id = shape.id;
+            self.shape_defs.insert(id, Arc::new(shape.clone()));
+            self.shape_caches.remove(&id);
+        }
+
+        for vc in &frame.dirty_vector_caches {
+            let id = vc.id;
+            let seq = self.next_vc_seq;
+            self.next_vc_seq = self.next_vc_seq.wrapping_add(1);
+            self.bitmaps.remove(&id);
+            self.vector_caches.insert(
+                id,
+                StoredVectorCache {
+                    seq,
+                    cache: vc.clone(),
+                },
+            );
+            self.dirty_vector_cache_ids.insert(id);
+        }
+
+        let stage_w = frame.width.max(1);
+        let stage_h = frame.height.max(1);
+        let out_w = stage_w.saturating_mul(self.scale).min(MAX_GPU_DIM);
+        let out_h = stage_h.saturating_mul(self.scale).min(MAX_GPU_DIM);
+        let scale_x = out_w as f32 / stage_w as f32;
+        let scale_y = out_h as f32 / stage_h as f32;
+
         if self.output_size != (out_w, out_h) {
             self.output_size = (out_w, out_h);
             self.backend.set_viewport_dimensions(ViewportDimensions {
                 width: out_w,
                 height: out_h,
-                scale_factor: f64::from(self.scale),
+                scale_factor: f64::from(scale_x.max(scale_y)),
             });
         }
 
-        let mut cmd_list = build_command_list(
-            &frame.commands,
-            &self.shapes,
-            &self.bitmaps,
-            self.scale as f32,
-        );
+        if (self.last_scale_x - scale_x).abs() > 1e-3 || (self.last_scale_y - scale_y).abs() > 1e-3
+        {
+            self.last_scale_x = scale_x;
+            self.last_scale_y = scale_y;
+            for &id in self.vector_caches.keys() {
+                self.dirty_vector_cache_ids.insert(id);
+            }
+        }
+
+        // Rasterize dirty CCH1 vector caches in strict child-before-parent (`seq`) order.
+        let mut dirty_vcs: Vec<(u64, u32)> = self
+            .dirty_vector_cache_ids
+            .iter()
+            .filter_map(|id| self.vector_caches.get(id).map(|vc| (vc.seq, *id)))
+            .collect();
+        dirty_vcs.sort_by_key(|&(seq, _)| seq);
+        self.dirty_vector_cache_ids.clear();
+
+        // Phase 1: allocate/reuse GPU backing textures for every dirty cache.
+        for &(_, id) in &dirty_vcs {
+            let Some(svc) = self.vector_caches.get(&id) else {
+                continue;
+            };
+            let vc = &svc.cache;
+            if vc.width == 0 || vc.height == 0 {
+                continue;
+            }
+            let phys_w = ((vc.width as f32) * scale_x)
+                .round()
+                .clamp(1.0, MAX_GPU_DIM as f32) as u32;
+            let phys_h = ((vc.height as f32) * scale_y)
+                .round()
+                .clamp(1.0, MAX_GPU_DIM as f32) as u32;
+            let eff_sx = phys_w as f32 / vc.width as f32;
+            let eff_sy = phys_h as f32 / vc.height as f32;
+            let reuse = self
+                .hi_dpi_caches
+                .get(&id)
+                .filter(|hc| {
+                    hc.phys_w == phys_w
+                        && hc.phys_h == phys_h
+                        && Arc::strong_count(&hc.handle.0) == 1
+                })
+                .map(|hc| hc.handle.clone());
+            let handle = if let Some(h) = reuse {
+                h
+            } else if let (Some(nw), Some(nh)) = (NonZeroU32::new(phys_w), NonZeroU32::new(phys_h))
+            {
+                match self.backend.create_empty_texture(nw, nh) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            self.hi_dpi_caches.insert(
+                id,
+                HiDpiCacheEntry {
+                    handle,
+                    phys_w,
+                    phys_h,
+                    scale_x: eff_sx,
+                    scale_y: eff_sy,
+                },
+            );
+        }
+
+        // Phase 2: build GPU BitmapCacheEntry list in child-before-parent order.
+        let mut cache_entries = Vec::with_capacity(dirty_vcs.len());
+        let mut cmd_ctx = BuildCmdCtx {
+            backend: &mut self.backend,
+            shape_defs: &self.shape_defs,
+            shape_caches: &mut self.shape_caches,
+            bitmaps: &self.bitmaps,
+            hi_dpi_caches: &self.hi_dpi_caches,
+        };
+        for &(_, id) in &dirty_vcs {
+            let Some(svc) = self.vector_caches.get(&id) else {
+                continue;
+            };
+            let Some(hc) = cmd_ctx.hi_dpi_caches.get(&id) else {
+                continue;
+            };
+            let (hc_handle, hc_sx, hc_sy) = (hc.handle.clone(), hc.scale_x, hc.scale_y);
+            let cmds = build_command_list(&svc.cache.commands, &mut cmd_ctx, hc_sx, hc_sy);
+            let filters = convert_filters(
+                &svc.cache.filters,
+                cmd_ctx.bitmaps,
+                cmd_ctx.hi_dpi_caches,
+                hc_sx,
+                hc_sy,
+            );
+            cache_entries.push(BitmapCacheEntry {
+                handle: hc_handle,
+                commands: cmds,
+                clear: svc.cache.clear,
+                filters,
+            });
+        }
+
+        let mut cmd_list = build_command_list(&frame.commands, &mut cmd_ctx, scale_x, scale_y);
         if let Some((cx, cy)) = virtual_cursor {
-            append_virtual_cursor_commands(&mut cmd_list, cx, cy, self.scale as f32);
+            append_virtual_cursor_commands(&mut cmd_list, cx, cy, scale_x.max(scale_y));
         }
 
         self.backend
-            .submit_frame(frame.clear_color, cmd_list, Vec::new());
+            .submit_frame(frame.clear_color, cmd_list, cache_entries);
 
         self.output_size
     }
@@ -1277,8 +1817,148 @@ pub unsafe fn create_vulkan_renderer(
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_os = "macos"))]
+struct SendSyncGl(glow::Context);
+
+// SAFETY: Libretro guarantees all OpenGL callbacks execute on the single frontend GL thread
+// while `CORE` mutex is held.
+#[cfg(not(target_os = "macos"))]
+unsafe impl Send for SendSyncGl {}
+#[cfg(not(target_os = "macos"))]
+unsafe impl Sync for SendSyncGl {}
+
+/// Bridges OpenGL state between RetroArch's frontend video driver and `wgpu-hal`'s GLES backend.
+///
+/// `wgpu-hal` assumes exclusive ownership of the GL context and binds its internal VAO once at
+/// initialization, whereas RetroArch's OpenGL driver expects clean default GL state (VAO 0,
+/// samplers unbound, scissor/blend/sRGB disabled) after `retro_run` and rebinds VAO 0 on its own
+/// draw pass. Restoring `wgpu`'s VAO before each render and resetting GL defaults after blit
+/// eliminates both Frame-1 black screens (stale sampler/scissor state) and Frame-2+ `0x502`
+/// `GL_INVALID_OPERATION` draw failures (missing VAO on OpenGL 3.3 Core).
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+pub struct GlStateBridge {
+    gl: Arc<SendSyncGl>,
+    wgpu_vao: Arc<AtomicU32>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl GlStateBridge {
+    fn capture_wgpu_vao(&self) {
+        use glow::HasContext;
+        unsafe {
+            let vao = self.gl.0.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) as u32;
+            if vao != 0 {
+                self.wgpu_vao.store(vao, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn drain_gl_errors(&self) {
+        use glow::HasContext;
+        unsafe {
+            for _ in 0..8 {
+                if self.gl.0.get_error() == glow::NO_ERROR {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Restores `wgpu-hal`'s expected OpenGL context state before calling `render_rfd2`.
+    pub fn prepare_for_wgpu(&self) {
+        use glow::HasContext;
+        let gl = &self.gl.0;
+        unsafe {
+            let vao = self.wgpu_vao.load(Ordering::Relaxed);
+            if let Some(nz) = NonZeroU32::new(vao) {
+                gl.bind_vertex_array(Some(glow::NativeVertexArray(nz)));
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::FRAMEBUFFER_SRGB);
+            gl.color_mask(true, true, true, true);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+            self.drain_gl_errors();
+        }
+    }
+
+    /// Resets OpenGL state to clean defaults expected by RetroArch's frontend `gl`/`glcore` driver.
+    pub fn reset_for_retroarch(&self) {
+        use glow::HasContext;
+        let gl = &self.gl.0;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.bind_buffer(glow::UNIFORM_BUFFER, None);
+            for unit in 0..8u32 {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.bind_sampler(unit, None);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::FRAMEBUFFER_SRGB);
+            gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func(glow::ONE, glow::ZERO);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+            gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+            self.drain_gl_errors();
+        }
+    }
+}
+
+/// Hardware OpenGL renderer pairing `WgpuPacketRenderer<LibretroGlTarget>` with `GlStateBridge`.
+#[cfg(not(target_os = "macos"))]
+pub struct GlWgpuRenderer {
+    renderer: WgpuPacketRenderer<LibretroGlTarget>,
+    gl_state: GlStateBridge,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl GlWgpuRenderer {
+    pub fn set_quality_and_scale(&mut self, quality: StageQuality, scale: u32) {
+        self.renderer.set_quality_and_scale(quality, scale);
+    }
+
+    pub fn clear_resources(&mut self) {
+        self.renderer.clear_resources();
+    }
+
+    pub fn output_size(&self) -> (u32, u32) {
+        self.renderer.output_size()
+    }
+
+    pub fn render_rfd2(
+        &mut self,
+        frame: &Rfd2Frame,
+        virtual_cursor: Option<(f32, f32)>,
+    ) -> (u32, u32) {
+        self.gl_state.prepare_for_wgpu();
+        self.renderer.render_rfd2(frame, virtual_cursor)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub struct LibretroGlTarget {
-    gl: glow::Context,
+    gl_state: GlStateBridge,
     read_fbo: glow::Framebuffer,
     get_current_framebuffer: RetroHwGetCurrentFramebufferT,
     texture: wgpu::Texture,
@@ -1339,7 +2019,7 @@ impl Drop for LibretroGlTarget {
     fn drop(&mut self) {
         use glow::HasContext;
         unsafe {
-            self.gl.delete_framebuffer(self.read_fbo);
+            self.gl_state.gl.0.delete_framebuffer(self.read_fbo);
         }
     }
 }
@@ -1386,6 +2066,8 @@ impl RenderTarget for LibretroGlTarget {
     ) -> wgpu::SubmissionIndex {
         use glow::HasContext;
         let idx = queue.submit(command_buffers);
+        // Capture wgpu-hal's internal VAO (may be bound lazily during first queue submit).
+        self.gl_state.capture_wgpu_vao();
 
         // Zero-readback GPU blit from wgpu's GL texture directly into RetroArch's current FBO.
         let raw_tex = unsafe {
@@ -1401,33 +2083,29 @@ impl RenderTarget for LibretroGlTarget {
             let dst_fbo_id = self
                 .get_current_framebuffer
                 .map_or(0, |f| unsafe { f() }) as u32;
-            let dst_fbo = std::num::NonZeroU32::new(dst_fbo_id).map(glow::NativeFramebuffer);
+            let dst_fbo = NonZeroU32::new(dst_fbo_id).map(glow::NativeFramebuffer);
             let w = self.width as i32;
             let h = self.height as i32;
+            let gl = &self.gl_state.gl.0;
             unsafe {
-                // Save prior GL bindings & scissor state so wgpu-hal's GLES state cache stays valid.
-                let prev_scissor = self.gl.is_enabled(glow::SCISSOR_TEST);
-                let prev_read_fbo = std::num::NonZeroU32::new(
-                    self.gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) as u32,
-                )
-                .map(glow::NativeFramebuffer);
-                let prev_draw_fbo = std::num::NonZeroU32::new(
-                    self.gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32,
-                )
-                .map(glow::NativeFramebuffer);
-
-                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.read_fbo));
-                self.gl.framebuffer_texture_2d(
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::FRAMEBUFFER_SRGB);
+                gl.color_mask(true, true, true, true);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.read_fbo));
+                gl.framebuffer_texture_2d(
                     glow::READ_FRAMEBUFFER,
                     glow::COLOR_ATTACHMENT0,
                     glow::TEXTURE_2D,
                     Some(gl_tex),
                     0,
                 );
-                self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, dst_fbo);
-                self.gl.disable(glow::SCISSOR_TEST);
+                gl.read_buffer(glow::COLOR_ATTACHMENT0);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, dst_fbo);
+                if dst_fbo.is_some() {
+                    gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+                }
                 // Flip Y during blit because RetroArch's OpenGL framebuffer is bottom-left origin.
-                self.gl.blit_framebuffer(
+                gl.blit_framebuffer(
                     0,
                     0,
                     w,
@@ -1439,14 +2117,18 @@ impl RenderTarget for LibretroGlTarget {
                     glow::COLOR_BUFFER_BIT,
                     glow::NEAREST,
                 );
-
-                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read_fbo);
-                self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo);
-                if prev_scissor {
-                    self.gl.enable(glow::SCISSOR_TEST);
-                }
+                gl.framebuffer_texture_2d(
+                    glow::READ_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    None,
+                    0,
+                );
             }
         }
+
+        // Always restore clean GL defaults before returning control to RetroArch's video driver.
+        self.gl_state.reset_for_retroarch();
 
         idx
     }
@@ -1474,7 +2156,7 @@ pub unsafe fn create_gl_renderer(
     height: u32,
     scale: u32,
     quality: StageQuality,
-) -> Result<WgpuPacketRenderer<LibretroGlTarget>, String> {
+) -> Result<GlWgpuRenderer, String> {
     use glow::HasContext;
     let exposed = unsafe {
         wgpu_hal::gles::Adapter::new_external(
@@ -1503,17 +2185,25 @@ pub unsafe fn create_gl_renderer(
     ))
     .map_err(|e| format!("wgpu request_device (GL) failed: {e}"))?;
 
-    let gl = unsafe { glow::Context::from_loader_function(|name| resolve_gl_proc(get_proc_address, name)) };
-    let read_fbo = unsafe { gl.create_framebuffer() }
+    let gl = Arc::new(SendSyncGl(unsafe {
+        glow::Context::from_loader_function(|name| resolve_gl_proc(get_proc_address, name))
+    }));
+    let read_fbo = unsafe { gl.0.create_framebuffer() }
         .map_err(|e| format!("glGenFramebuffers failed: {e}"))?;
 
-    let out_w = width.max(1).saturating_mul(scale.clamp(1, 4)).min(4096);
-    let out_h = height.max(1).saturating_mul(scale.clamp(1, 4)).min(4096);
+    let gl_state = GlStateBridge {
+        gl,
+        wgpu_vao: Arc::new(AtomicU32::new(0)),
+    };
+    gl_state.capture_wgpu_vao();
+
+    let out_w = width.max(1).saturating_mul(scale.clamp(1, 4)).min(MAX_GPU_DIM);
+    let out_h = height.max(1).saturating_mul(scale.clamp(1, 4)).min(MAX_GPU_DIM);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = LibretroGlTarget::make_texture(&device, out_w, out_h, format);
 
     let target = LibretroGlTarget {
-        gl,
+        gl_state: gl_state.clone(),
         read_fbo,
         get_current_framebuffer,
         texture,
@@ -1522,7 +2212,10 @@ pub unsafe fn create_gl_renderer(
         format,
     };
     let descriptors = Arc::new(Descriptors::new(wgpu_instance, adapter, device, queue));
-    WgpuPacketRenderer::new(descriptors, target, scale, quality)
+    let renderer = WgpuPacketRenderer::new(descriptors, target, scale, quality)?;
+    gl_state.capture_wgpu_vao();
+    gl_state.reset_for_retroarch();
+    Ok(GlWgpuRenderer { renderer, gl_state })
 }
 
 // ---------------------------------------------------------------------------
@@ -1648,7 +2341,7 @@ impl SoftwareFramebuffer {
 pub enum ActiveRenderer {
     Vulkan(Box<WgpuPacketRenderer<LibretroVulkanTarget>>),
     #[cfg(not(target_os = "macos"))]
-    OpenGl(Box<WgpuPacketRenderer<LibretroGlTarget>>),
+    OpenGl(Box<GlWgpuRenderer>),
     Software(SoftwareFramebuffer),
 }
 

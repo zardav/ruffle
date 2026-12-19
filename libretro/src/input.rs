@@ -371,6 +371,7 @@ pub struct InputManager {
     state: InputSnapshot,
     port_devices: [c_uint; 2],
     queued_keyboard: Vec<ReplayInputEvent>,
+    prev_ptr_raw: (i16, i16),
 }
 
 impl InputManager {
@@ -383,6 +384,7 @@ impl InputManager {
             },
             port_devices: [RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD],
             queued_keyboard: Vec::new(),
+            prev_ptr_raw: (0, 0),
         }
     }
 
@@ -402,6 +404,7 @@ impl InputManager {
             ..Default::default()
         };
         self.queued_keyboard.clear();
+        self.prev_ptr_raw = (0, 0);
     }
 
     pub fn set_controller_port_device(&mut self, port: c_uint, device: c_uint) {
@@ -522,11 +525,22 @@ impl InputManager {
         let h_max = (stage_height.saturating_sub(1)) as f32;
         let mut cursor_moved = false;
 
-        // 1. Absolute Pointer / Touchscreen (Port 0)
+        // 1. Absolute Pointer / Touchscreen / Desktop Hover (Port 0)
+        // RetroArch's `RETRO_DEVICE_POINTER` reports live absolute viewport coordinates on
+        // desktop even while hovering (`PRESSED == 0`), and simultaneously emits relative
+        // `RETRO_DEVICE_MOUSE` deltas. Track absolute pointer whenever pressed OR when its
+        // coordinates change to a non-zero viewport position (ignoring `(0, 0)` on unpressed
+        // frames / touchscreen lift so releasing a finger never snaps the cursor to center).
         let ptr_pressed = unsafe { poll(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) } != 0;
         let ptr_x_raw = unsafe { poll(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X) };
         let ptr_y_raw = unsafe { poll(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y) };
-        if ptr_pressed || self.state.prev_pointer_pressed {
+        let ptr_nonzero = ptr_x_raw != 0 || ptr_y_raw != 0;
+        let ptr_changed = (ptr_x_raw, ptr_y_raw) != self.prev_ptr_raw;
+        let use_pointer = ptr_pressed || (ptr_nonzero && ptr_changed);
+        if ptr_pressed || ptr_nonzero {
+            self.prev_ptr_raw = (ptr_x_raw, ptr_y_raw);
+        }
+        if use_pointer {
             let nx = ((f32::from(ptr_x_raw) + 32767.0) / 65534.0).clamp(0.0, 1.0);
             let ny = ((f32::from(ptr_y_raw) + 32767.0) / 65534.0).clamp(0.0, 1.0);
             let new_x = (nx * w_max).clamp(0.0, w_max);
@@ -540,9 +554,11 @@ impl InputManager {
         }
 
         // 2. Relative Mouse (Port 0)
+        // Skip relative mouse deltas on frames already positioned by `RETRO_DEVICE_POINTER`
+        // so desktop hover & click-dragging never double-apply movement.
         let mdx = unsafe { poll(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X) };
         let mdy = unsafe { poll(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y) };
-        if mdx != 0 || mdy != 0 {
+        if !use_pointer && (mdx != 0 || mdy != 0) {
             self.state.cursor_x = (self.state.cursor_x + f32::from(mdx)).clamp(0.0, w_max);
             self.state.cursor_y = (self.state.cursor_y + f32::from(mdy)).clamp(0.0, h_max);
             cursor_moved = true;

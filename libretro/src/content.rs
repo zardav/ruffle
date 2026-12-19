@@ -19,6 +19,8 @@ struct RuffleManifest {
     #[serde(default)]
     swf_url: String,
     #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
     parameters: BTreeMap<String, String>,
     #[serde(default)]
     assets: Vec<String>,
@@ -246,9 +248,10 @@ fn load_from_zip(
 
     let save_file_path = compute_save_path(save_dir, content_path, &swf_bytes);
     let initial_sols = load_persisted_sols(save_file_path.as_deref());
-    let (swf_url, parameters, fixed_fps, seed, start_epoch_ms, tz) = match manifest {
+    let (swf_url, base_url, parameters, fixed_fps, seed, start_epoch_ms, tz) = match manifest {
         Some(m) => (
             m.swf_url,
+            m.base_url,
             m.parameters.into_iter().collect(),
             m.fixed_fps.unwrap_or_else(|| match options.fps_mode {
                 FpsMode::SwfNative => 0.0,
@@ -260,6 +263,7 @@ fn load_from_zip(
         ),
         None => (
             String::new(),
+            None,
             Vec::new(),
             match options.fps_mode {
                 FpsMode::SwfNative => 0.0,
@@ -275,6 +279,7 @@ fn load_from_zip(
         boot_config: VmBootConfig {
             swf_bytes,
             swf_url,
+            base_url,
             virtual_assets,
             parameters,
             initial_sols,
@@ -323,6 +328,7 @@ fn load_from_manifest(
         boot_config: VmBootConfig {
             swf_bytes,
             swf_url: manifest.swf_url,
+            base_url: manifest.base_url,
             virtual_assets,
             parameters: manifest.parameters.into_iter().collect(),
             initial_sols,
@@ -379,6 +385,7 @@ pub fn load_content(
         boot_config: VmBootConfig {
             swf_bytes,
             swf_url: String::new(),
+            base_url: None,
             virtual_assets: BTreeMap::new(),
             parameters: Vec::new(),
             initial_sols,

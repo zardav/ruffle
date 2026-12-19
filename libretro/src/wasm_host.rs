@@ -88,6 +88,7 @@ fn get_or_compile_runtime(system_dir: Option<&Path>) -> Result<Arc<CompiledRunti
 pub struct VmBootConfig {
     pub swf_bytes: Vec<u8>,
     pub swf_url: String,
+    pub base_url: Option<String>,
     pub virtual_assets: BTreeMap<String, Vec<u8>>,
     pub parameters: Vec<(String, String)>,
     pub initial_sols: Vec<(String, Vec<u8>)>,
@@ -101,6 +102,7 @@ pub struct VmBootConfig {
 #[derive(Serialize)]
 struct WireCreateConfig<'a> {
     swf_url: &'a str,
+    base_url: Option<&'a str>,
     seed_lo: u32,
     seed_hi: u32,
     start_epoch_ms: i64,
@@ -211,6 +213,7 @@ pub struct WasmVmHost {
     stage_height: u32,
     effective_fps: f64,
     max_seen_mem_len: usize,
+    max_serialized_len: usize,
 }
 
 impl WasmVmHost {
@@ -223,6 +226,7 @@ impl WasmVmHost {
 
         let wire_cfg = WireCreateConfig {
             swf_url: &boot_cfg.swf_url,
+            base_url: boot_cfg.base_url.as_deref(),
             seed_lo: boot_cfg.seed as u32,
             seed_hi: (boot_cfg.seed >> 32) as u32,
             start_epoch_ms: boot_cfg.start_epoch_ms,
@@ -300,6 +304,7 @@ impl WasmVmHost {
             stage_height,
             effective_fps,
             max_seen_mem_len,
+            max_serialized_len: 0,
         })
     }
 
@@ -604,10 +609,11 @@ impl WasmVmHost {
         let cur = self.exports.memory.data(&self.store).len();
         let high_water = self.max_seen_mem_len.max(cur);
         // RetroArch's Rewind ring buffer queries `retro_serialize_size()` once at startup
-        // and fixes its slot size for the entire session. Reserve generous headroom above
-        // initial linear memory (2x high-water + 16 MiB, floor 32 MiB) so mid-game heap
-        // growth (e.g. level/bitmap allocation) never overflows pre-allocated Rewind slots.
-        let grown_budget = high_water.saturating_mul(2).saturating_add(16 * 1024 * 1024);
+        // and fixes its slot size for the entire session. Since `RLRS` encodes a 4 KB page
+        // delta against T0, reserving `high_water + 16 MiB` (floor 32 MiB) accommodates
+        // full-memory mutation plus 16 MiB of mid-game heap growth while keeping Rewind
+        // XOR buffers ~35-45% smaller and faster than a 2x over-allocation.
+        let grown_budget = high_water.saturating_add(16 * 1024 * 1024);
         let page_overhead = (grown_budget / 4096 + 16) * 8 + 4096;
         grown_budget.saturating_add(page_overhead).max(32 * 1024 * 1024)
     }
@@ -663,6 +669,14 @@ impl WasmVmHost {
         dst[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         dst[36..52].copy_from_slice(&input_snapshot.to_bytes());
         dst[SAVESTATE_HEADER_LEN..total_len].copy_from_slice(&payload);
+
+        // Zero any stale trailing bytes left over from a prior larger state inside a
+        // reused RetroArch Rewind buffer so XOR compression stays compact and deterministic.
+        let clear_end = self.max_serialized_len.min(dst.len());
+        if clear_end > total_len {
+            dst[total_len..clear_end].fill(0);
+        }
+        self.max_serialized_len = self.max_serialized_len.max(total_len);
 
         Ok(total_len)
     }

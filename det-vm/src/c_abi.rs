@@ -52,6 +52,8 @@ struct CreateConfig {
     #[serde(default)]
     swf_url: String,
     #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
     seed_lo: u32,
     #[serde(default)]
     seed_hi: u32,
@@ -166,6 +168,7 @@ pub unsafe extern "C" fn det_vm_create(
     let cfg: CreateConfig = if config_bytes.is_empty() {
         CreateConfig {
             swf_url: String::new(),
+            base_url: None,
             seed_lo: 0,
             seed_hi: 0,
             start_epoch_ms: 1_700_000_000_000,
@@ -219,12 +222,14 @@ pub unsafe extern "C" fn det_vm_create(
         cfg.wasm_build_id
     };
 
-    match DeterministicVm::new_with_options(
+    match DeterministicVm::new_with_full_options(
         swf_bytes,
         &cfg.swf_url,
+        cfg.base_url.as_deref(),
         det_cfg,
         cfg.initial_sols,
         virtual_assets,
+        false,
         cfg.parameters,
         build_id,
         cfg.ruffle_commit,

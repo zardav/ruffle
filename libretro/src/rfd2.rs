@@ -10,6 +10,8 @@ use ruffle_render::transform::Transform;
 use swf::{BlendMode, Color, ColorTransform, Fixed8, Twips};
 
 const RFD2_MAGIC: [u8; 4] = *b"RFD2";
+const CCH1_MAGIC: [u8; 4] = *b"CCH1";
+const DRT1_MAGIC: [u8; 4] = *b"DRT1";
 
 #[derive(Debug, Clone)]
 pub struct Rfd2GradientStop {
@@ -127,6 +129,70 @@ pub enum Rfd2Command {
 }
 
 #[derive(Debug, Clone)]
+pub enum Rfd2Filter {
+    Blur {
+        blur_x: f32,
+        blur_y: f32,
+        passes: u8,
+    },
+    Glow {
+        color: Color,
+        blur_x: f32,
+        blur_y: f32,
+        strength: f32,
+        passes: u8,
+        flags: u8,
+        offset_x: f32,
+        offset_y: f32,
+    },
+    ColorMatrix {
+        matrix: [f32; 20],
+    },
+    Bevel {
+        shadow_color: Color,
+        highlight_color: Color,
+        blur_x: f32,
+        blur_y: f32,
+        angle: f32,
+        distance: f32,
+        strength: f32,
+        flags: u8,
+    },
+    DisplacementMap {
+        map_bitmap_id: u32,
+        map_point: (i32, i32),
+        component_x: u32,
+        component_y: u32,
+        scale_x: f32,
+        scale_y: f32,
+        viewscale_x: f32,
+        viewscale_y: f32,
+        mode: u8,
+        color: Color,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Rfd2VectorCache {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub clear: Color,
+    pub commands: Vec<Rfd2Command>,
+    pub filters: Vec<Rfd2Filter>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Rfd2BitmapRect {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Rfd2Frame {
     pub width: u32,
     pub height: u32,
@@ -138,6 +204,8 @@ pub struct Rfd2Frame {
     pub freed_bitmaps: Vec<u32>,
     pub dirty_shapes: Vec<Rfd2Shape>,
     pub dirty_bitmaps: Vec<Rfd2Bitmap>,
+    pub dirty_vector_caches: Vec<Rfd2VectorCache>,
+    pub dirty_bitmap_rects: Vec<Rfd2BitmapRect>,
     pub commands: Vec<Rfd2Command>,
     /// Interleaved stereo `i16` PCM at 44,100 Hz ready for `retro_audio_sample_batch_t`.
     pub pcm_stereo_i16: Vec<i16>,
@@ -151,6 +219,10 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -187,6 +259,11 @@ impl<'a> Reader<'a> {
     fn read_u32(&mut self) -> Result<u32, String> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn read_u64(&mut self) -> Result<u64, String> {
@@ -420,6 +497,103 @@ impl<'a> Reader<'a> {
         }
         Ok(cmds)
     }
+
+    fn read_filters(&mut self) -> Result<Vec<Rfd2Filter>, String> {
+        let count = self.read_u32()? as usize;
+        if count > 256 {
+            return Err(format!("CCH1 filter count {count} out of bounds"));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tag = self.read_u8()?;
+            match tag {
+                1 => {
+                    let blur_x = self.read_f32()?;
+                    let blur_y = self.read_f32()?;
+                    let passes = self.read_u8()?;
+                    out.push(Rfd2Filter::Blur {
+                        blur_x,
+                        blur_y,
+                        passes,
+                    });
+                }
+                2 => {
+                    let color = self.read_color()?;
+                    let blur_x = self.read_f32()?;
+                    let blur_y = self.read_f32()?;
+                    let strength = self.read_f32()?;
+                    let passes = self.read_u8()?;
+                    let flags = self.read_u8()?;
+                    let offset_x = self.read_f32()?;
+                    let offset_y = self.read_f32()?;
+                    out.push(Rfd2Filter::Glow {
+                        color,
+                        blur_x,
+                        blur_y,
+                        strength,
+                        passes,
+                        flags,
+                        offset_x,
+                        offset_y,
+                    });
+                }
+                3 => {
+                    let mut matrix = [0.0f32; 20];
+                    for m in &mut matrix {
+                        *m = self.read_f32()?;
+                    }
+                    out.push(Rfd2Filter::ColorMatrix { matrix });
+                }
+                4 => {
+                    let shadow_color = self.read_color()?;
+                    let highlight_color = self.read_color()?;
+                    let blur_x = self.read_f32()?;
+                    let blur_y = self.read_f32()?;
+                    let angle = self.read_f32()?;
+                    let distance = self.read_f32()?;
+                    let strength = self.read_f32()?;
+                    let flags = self.read_u8()?;
+                    out.push(Rfd2Filter::Bevel {
+                        shadow_color,
+                        highlight_color,
+                        blur_x,
+                        blur_y,
+                        angle,
+                        distance,
+                        strength,
+                        flags,
+                    });
+                }
+                5 => {
+                    let map_bitmap_id = self.read_u32()?;
+                    let map_x = self.read_i32()?;
+                    let map_y = self.read_i32()?;
+                    let component_x = self.read_u32()?;
+                    let component_y = self.read_u32()?;
+                    let scale_x = self.read_f32()?;
+                    let scale_y = self.read_f32()?;
+                    let viewscale_x = self.read_f32()?;
+                    let viewscale_y = self.read_f32()?;
+                    let mode = self.read_u8()?;
+                    let color = self.read_color()?;
+                    out.push(Rfd2Filter::DisplacementMap {
+                        map_bitmap_id,
+                        map_point: (map_x, map_y),
+                        component_x,
+                        component_y,
+                        scale_x,
+                        scale_y,
+                        viewscale_x,
+                        viewscale_y,
+                        mode,
+                        color,
+                    });
+                }
+                other => return Err(format!("Unknown CCH1 filter tag {other}")),
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Decodes a complete `RFD2` binary frame packet.
@@ -549,6 +723,70 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
         pcm_stereo_i16.push((clamped * 32767.0).round() as i16);
     }
 
+    let mut dirty_vector_caches = Vec::new();
+    let mut dirty_bitmap_rects = Vec::new();
+    if decode_video {
+        while r.remaining() >= 8 {
+            let chunk_magic = r.read_bytes(4)?;
+            if chunk_magic == CCH1_MAGIC {
+                let vc_count = r.read_u32()? as usize;
+                dirty_vector_caches.reserve(vc_count.min(256));
+                for _ in 0..vc_count {
+                    let id = r.read_u32()?;
+                    let vw = r.read_u32()?;
+                    let vh = r.read_u32()?;
+                    let clear = r.read_color()?;
+                    let vc_cmd_len = r.read_u32()? as usize;
+                    let vc_cmd_bytes = r.read_bytes(vc_cmd_len)?;
+                    let vc_commands = if vc_cmd_len > 0 {
+                        let mut vr = Reader::new(vc_cmd_bytes);
+                        vr.read_command_list(0)?
+                    } else {
+                        Vec::new()
+                    };
+                    let vc_filt_len = r.read_u32()? as usize;
+                    let vc_filt_bytes = r.read_bytes(vc_filt_len)?;
+                    let vc_filters = if vc_filt_len > 0 {
+                        let mut fr = Reader::new(vc_filt_bytes);
+                        fr.read_filters()?
+                    } else {
+                        Vec::new()
+                    };
+                    dirty_vector_caches.push(Rfd2VectorCache {
+                        id,
+                        width: vw,
+                        height: vh,
+                        clear,
+                        commands: vc_commands,
+                        filters: vc_filters,
+                    });
+                }
+            } else if chunk_magic == DRT1_MAGIC {
+                let rect_count = r.read_u32()? as usize;
+                dirty_bitmap_rects.reserve(rect_count.min(256));
+                for _ in 0..rect_count {
+                    let id = r.read_u32()?;
+                    let rx = r.read_u32()?;
+                    let ry = r.read_u32()?;
+                    let rw = r.read_u32()?;
+                    let rh = r.read_u32()?;
+                    let byte_len = r.read_u32()? as usize;
+                    let rgba = r.read_bytes(byte_len)?.to_vec();
+                    dirty_bitmap_rects.push(Rfd2BitmapRect {
+                        id,
+                        x: rx,
+                        y: ry,
+                        width: rw,
+                        height: rh,
+                        rgba,
+                    });
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     Ok(Rfd2Frame {
         width,
         height,
@@ -560,6 +798,8 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
         freed_bitmaps,
         dirty_shapes,
         dirty_bitmaps,
+        dirty_vector_caches,
+        dirty_bitmap_rects,
         commands,
         pcm_stereo_i16,
     })

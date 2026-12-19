@@ -40,7 +40,7 @@ use ruffle_det_libretro::options::{CoreOptions, read_core_options};
 use ruffle_det_libretro::renderer::{
     OffscreenWgpuRenderer, VULKAN_NEGOTIATION_V2, create_vulkan_renderer,
 };
-use ruffle_det_libretro::rfd2::{Rfd2DrawPath, Rfd2FillStyle, decode_rfd2_packet};
+use ruffle_det_libretro::rfd2::{Rfd2Bitmap, Rfd2BitmapRect, Rfd2Command, Rfd2DrawPath, Rfd2FillStyle, Rfd2Frame, decode_rfd2_packet};
 use ruffle_det_libretro::wasm_host::{VmBootConfig, WasmVmHost};
 use ruffle_det_libretro::{
     retro_api_version, retro_deinit, retro_get_memory_data, retro_get_memory_size,
@@ -315,6 +315,14 @@ fn test_1_c_abi_lifecycle_options_video_audio_and_runahead_skip() {
     let exts = unsafe { CStr::from_ptr(sys_info.valid_extensions) }.to_str().unwrap();
     assert_eq!(name, "Ruffle Deterministic");
     assert!(exts.contains("swf") && exts.contains("zip") && exts.contains("ruffle"));
+    assert!(
+        sys_info.need_fullpath,
+        "need_fullpath MUST be true so RetroArch passes .zip/.ruffle paths directly instead of extracting .zip"
+    );
+    assert!(
+        sys_info.block_extract,
+        "block_extract MUST be true so RetroArch does not pre-extract multi-asset .zip bundles"
+    );
 
     setup_frontend(None);
     {
@@ -508,6 +516,7 @@ fn test_3_netplay_2p_rollback_cross_instance_parity() {
     let cfg = VmBootConfig {
         swf_bytes,
         swf_url: String::new(),
+        base_url: None,
         virtual_assets: BTreeMap::new(),
         parameters: Vec::new(),
         initial_sols: Vec::new(),
@@ -722,6 +731,7 @@ fn test_5_wgpu_offscreen_rfd2_gpu_rendering() {
     let cfg = VmBootConfig {
         swf_bytes,
         swf_url: String::new(),
+        base_url: None,
         virtual_assets: BTreeMap::new(),
         parameters: Vec::new(),
         initial_sols: Vec::new(),
@@ -1187,6 +1197,7 @@ fn test_8_vulkan_hw_renderer_negotiation_and_context_reset() {
     let cfg = VmBootConfig {
         swf_bytes,
         swf_url: String::new(),
+        base_url: None,
         virtual_assets: BTreeMap::new(),
         parameters: Vec::new(),
         initial_sols: Vec::new(),
@@ -1480,4 +1491,319 @@ fn test_10_full_input_surface_and_rewind_heap_growth() {
 
     retro_unload_game();
     retro_deinit();
+}
+
+// ===========================================================================
+// TEST 11: Regression Suite for CCH1 GPU Filters, DRT1 Dirty-Rect Sub-Uploads,
+//          0-Byte Empty Placeholders, Desktop/Touch Mouse Input Fixes,
+//          Rewind Tail Zeroing, and Manifest `base_url` Resolution
+// ===========================================================================
+
+#[test]
+fn test_11_cch1_drt1_gpu_filters_input_fixes_rewind_tail_and_base_url() {
+    // 11a. CCH1 GPU Filter Rendering + Unchanged-Frame Skip (Bug #1 regression guard)
+    let glow_swf = std::fs::read(swf_path("visual/filters/glow/test.swf")).expect("read glow swf");
+    let glow_cfg = VmBootConfig {
+        swf_bytes: glow_swf,
+        swf_url: String::new(),
+        base_url: None,
+        virtual_assets: BTreeMap::new(),
+        parameters: Vec::new(),
+        initial_sols: Vec::new(),
+        seed: 0xC111,
+        start_epoch_ms: 1_700_000_000_000,
+        fixed_fps: 30.0,
+        timezone_offset_secs: 0,
+        max_timeout_checks: Some(200_000),
+    };
+    let mut glow_vm = WasmVmHost::boot(&glow_cfg, None).expect("boot glow vm");
+    let pkt1 = glow_vm.step_frame(&[], true).expect("step glow f1");
+    let rfd1 = decode_rfd2_packet(&pkt1, true).expect("decode glow f1");
+    assert!(
+        !rfd1.dirty_vector_caches.is_empty(),
+        "Libretro RFD2 decoder MUST decode trailing CCH1 vector caches!"
+    );
+    assert!(
+        rfd1.dirty_vector_caches.iter().any(|vc| !vc.filters.is_empty()),
+        "Decoded CCH1 vector cache must preserve Flash 8 filter descriptors"
+    );
+    let pkt2 = glow_vm.step_frame(&[], true).expect("step glow f2");
+    let rfd2 = decode_rfd2_packet(&pkt2, true).expect("decode glow f2");
+    assert!(
+        rfd2.dirty_vector_caches.is_empty(),
+        "Static unchanged frame should skip re-emitting CCH1 vector caches"
+    );
+
+    if let Ok(mut gpu2x) = OffscreenWgpuRenderer::new(rfd1.width, rfd1.height, 2, StageQuality::High)
+    {
+        let (gw1, gh1, rgba1) = gpu2x.render_and_capture_rgba(&rfd1, None);
+        assert_eq!((gw1, gh1), (rfd1.width * 2, rfd1.height * 2));
+        let bg = [rfd1.clear_color.r, rfd1.clear_color.g, rfd1.clear_color.b, 255u8];
+        let mut unique_colors = std::collections::BTreeSet::new();
+        let mut non_bg_pixels = 0usize;
+        for px in rgba1.as_chunks::<4>().0 {
+            unique_colors.insert(*px);
+            if *px != bg {
+                non_bg_pixels += 1;
+            }
+        }
+        assert!(
+            non_bg_pixels > 50 && unique_colors.len() >= 4,
+            "GPU CCH1 Glow filter must render crisp multi-color filtered pixels at 2x (non_bg={non_bg_pixels}, unique={})",
+            unique_colors.len()
+        );
+        // Frame 2 (no dirty CCH1 caches) MUST retain cached HiDPI GPU texture!
+        let (_gw2, _gh2, rgba2) = gpu2x.render_and_capture_rgba(&rfd2, None);
+        assert_eq!(
+            rgba1, rgba2,
+            "Cached CCH1 GPU texture must stay pixel-identical on unchanged subsequent frame"
+        );
+
+        // 11b. 0-byte empty texture placeholder + DRT1 partial dirty-rect sub-upload
+        let mut drt_gpu =
+            OffscreenWgpuRenderer::new(64, 64, 1, StageQuality::High).expect("offscreen drt gpu");
+        let empty_and_patch = Rfd2Frame {
+            width: 64,
+            height: 64,
+            clear_color: swf::Color::BLACK,
+            frame_index: 1,
+            render_digest: 0,
+            audio_digest: 0,
+            freed_shapes: Vec::new(),
+            freed_bitmaps: Vec::new(),
+            dirty_shapes: Vec::new(),
+            dirty_bitmaps: vec![Rfd2Bitmap {
+                id: 99,
+                width: 64,
+                height: 64,
+                rgba: Vec::new(), // 0-byte empty transparent texture placeholder!
+            }],
+            dirty_vector_caches: Vec::new(),
+            dirty_bitmap_rects: vec![Rfd2BitmapRect {
+                id: 99,
+                x: 16,
+                y: 16,
+                width: 16,
+                height: 16,
+                rgba: [255u8, 0, 255, 255].repeat(16 * 16),
+            }],
+            commands: vec![Rfd2Command::RenderBitmap {
+                bitmap_id: 99,
+                transform: ruffle_render::transform::Transform::default(),
+                smoothing: false,
+                region: [0, 0, 0, 0],
+            }],
+            pcm_stereo_i16: Vec::new(),
+        };
+        let (dw, dh, drt_rgba) = drt_gpu.render_and_capture_rgba(&empty_and_patch, None);
+        assert_eq!((dw, dh), (64, 64));
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * 64 + x) * 4;
+            [drt_rgba[idx], drt_rgba[idx + 1], drt_rgba[idx + 2], drt_rgba[idx + 3]]
+        };
+        assert_eq!(px_at(2, 2), [0, 0, 0, 255], "Outside DRT1 patch must remain clear black");
+        assert_eq!(
+            px_at(24, 24),
+            [255, 0, 255, 255],
+            "Inside DRT1 patch must render bright magenta after 0-byte placeholder + sub-upload"
+        );
+    } else if std::env::var("REQUIRE_WGPU_GPU").as_deref() == Ok("1") {
+        panic!("REQUIRE_WGPU_GPU=1 set, but OffscreenWgpuRenderer::new failed in test_11");
+    }
+
+    // 11c. InputManager Desktop Hover + No Double-Delta Drag + Touch Lift No Center-Snap (Bug #4)
+    let mut im = InputManager::new(640, 480);
+    let opts = CoreOptions::default();
+
+    // Case 1: Desktop hover without clicking (`pointer_pressed = false`, `pointer_pos` changes)
+    // AND simultaneous relative `mouse_delta` — cursor MUST track exact absolute pointer (NOT drift)!
+    {
+        let mut f = fe().lock().unwrap_or_else(|e| e.into_inner());
+        *f = MockFrontend::default();
+        f.pointer_pressed = false;
+        f.pointer_pos = [-16384, -16384]; // ~ (160, 120)
+        f.mouse_delta = [90, 90];
+    }
+    let _ = unsafe { im.poll_frame(Some(mock_input_state), &opts, 640, 480) };
+    let (hx, hy) = im
+        .virtual_cursor_pos(ruffle_det_libretro::options::VirtualCursorMode::Always)
+        .unwrap();
+    assert!(
+        (hx - 160.0).abs() < 2.0 && (hy - 120.0).abs() < 2.0,
+        "Desktop hover must track exact absolute pointer (~160,120) without adding relative delta; got ({hx}, {hy})"
+    );
+    assert!(
+        im.virtual_cursor_pos(ruffle_det_libretro::options::VirtualCursorMode::Auto)
+            .is_none(),
+        "Desktop pointer hover must hide redundant virtual crosshair"
+    );
+
+    // Case 2: Click-and-drag (`pointer_pressed = true`, moving pointer AND simultaneous `mouse_delta`)
+    // MUST NOT double-apply relative mouse deltas!
+    {
+        let mut f = fe().lock().unwrap();
+        f.pointer_pressed = true;
+        f.pointer_pos = [16384, 0]; // ~ (480, 240)
+        f.mouse_delta = [80, 50];
+    }
+    let _ = unsafe { im.poll_frame(Some(mock_input_state), &opts, 640, 480) };
+    let (dx, dy) = im
+        .virtual_cursor_pos(ruffle_det_libretro::options::VirtualCursorMode::Always)
+        .unwrap();
+    assert!(
+        (dx - 480.0).abs() < 2.0 && (dy - 240.0).abs() < 2.0,
+        "Click-drag must NOT double-apply mouse_delta on top of absolute pointer (~480,240); got ({dx}, {dy})"
+    );
+
+    // Case 3: Touchscreen lift (`pointer_pressed` 1 -> 0 while frontend zeroes `pointer_pos` to (0,0))
+    // MUST keep cursor at (480, 240) and emit MouseUp there (NOT snap to center (320, 240)!)
+    {
+        let mut f = fe().lock().unwrap();
+        f.pointer_pressed = false;
+        f.pointer_pos = [0, 0];
+        f.mouse_delta = [0, 0];
+    }
+    let lift_evs = unsafe { im.poll_frame(Some(mock_input_state), &opts, 640, 480) };
+    let (lx, ly) = im
+        .virtual_cursor_pos(ruffle_det_libretro::options::VirtualCursorMode::Always)
+        .unwrap();
+    assert!(
+        (lx - 480.0).abs() < 2.0 && (ly - 240.0).abs() < 2.0,
+        "Touch lift to (0,0) must NOT snap cursor back to stage center; got ({lx}, {ly})"
+    );
+    assert!(
+        lift_evs.iter().any(|e| matches!(
+            e,
+            ReplayInputEvent::MouseUp { x, y, button: 0 }
+            if (*x - 480.0).abs() < 2.0 && (*y - 240.0).abs() < 2.0
+        )),
+        "MouseUp on touch lift must fire at release position (~480,240), got {lift_evs:?}"
+    );
+
+    // Case 4: Pure relative grabbed mouse (pointer unchanged, mouse_delta active) moves cursor & shows crosshair
+    {
+        let mut f = fe().lock().unwrap();
+        f.pointer_pressed = false;
+        f.pointer_pos = [0, 0];
+        f.mouse_delta = [20, -10];
+    }
+    let _ = unsafe { im.poll_frame(Some(mock_input_state), &opts, 640, 480) };
+    let (mx, my) = im
+        .virtual_cursor_pos(ruffle_det_libretro::options::VirtualCursorMode::Auto)
+        .expect("Relative grabbed mouse must activate Auto virtual crosshair");
+    assert!((mx - 500.0).abs() < 2.0 && (my - 230.0).abs() < 2.0, "Got ({mx}, {my})");
+
+    // 11d. Rewind Buffer Stale-Tail Zeroing (Bug #5 regression guard)
+    let mut buf = vec![0xAAu8; glow_vm.serialize_size_bound()];
+    let len_raw = glow_vm
+        .serialize_into(&mut buf, Default::default(), false, true)
+        .expect("serialize raw");
+    assert!(len_raw > 64);
+    let len_gz = glow_vm
+        .serialize_into(&mut buf, Default::default(), true, true)
+        .expect("serialize gzip");
+    assert!(len_gz < len_raw, "Expected gzip ({len_gz}) < raw ({len_raw})");
+    assert!(
+        buf[len_gz..len_raw].iter().all(|&b| b == 0),
+        "Rewind buffer tail [len_gz..len_raw] must be zeroed to prevent stale XOR bytes!"
+    );
+
+    // 11e. Manifest `base_url` resolution (Bug #7 regression guard)
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ruffle_libretro_base_url_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let parent_swf = std::fs::read(swf_path("avm1/loadmovie/test.swf")).expect("read loadmovie");
+    let target_swf = std::fs::read(swf_path("avm1/loadmovie/target.swf")).expect("read target");
+    std::fs::write(tmp_dir.join("parent.swf"), &parent_swf).unwrap();
+    std::fs::write(tmp_dir.join("target.swf"), &target_swf).unwrap();
+    let manifest_path = tmp_dir.join("game.ruffle");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "swf": "parent.swf",
+            "swf_url": "https://sitelock.example/play/game.swf",
+            "base_url": "https://cdn.example/assets/",
+            "assets": ["target.swf"]
+        }"#,
+    )
+    .unwrap();
+    let loaded = load_content(None, Some(&manifest_path), &CoreOptions::default(), None)
+        .expect("load .ruffle manifest with base_url");
+    assert_eq!(
+        loaded.boot_config.base_url.as_deref(),
+        Some("https://cdn.example/assets/")
+    );
+    let mut base_vm = WasmVmHost::boot(&loaded.boot_config, None).expect("boot base_url vm");
+    for _ in 0..8 {
+        let _ = base_vm.step_frame(&[], false).expect("step base_url vm");
+    }
+    assert_eq!(base_vm.frame_index(), 8);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+// ===========================================================================
+// TEST 12: Real RetroArch End-to-End Harness (runs automatically whenever
+//          `retroarch`, `Xvfb`, and `dbus-run-session` are installed)
+// ===========================================================================
+
+#[test]
+fn test_12_real_retroarch_e2e_when_available() {
+    let has_bin = |name: &str| {
+        std::process::Command::new("which")
+            .arg(name)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let require_ra = std::env::var("REQUIRE_RETROARCH_E2E").as_deref() == Ok("1");
+    if !(has_bin("retroarch") && has_bin("Xvfb") && has_bin("dbus-run-session") && has_bin("python3"))
+    {
+        assert!(
+            !require_ra,
+            "REQUIRE_RETROARCH_E2E=1 set, but retroarch/Xvfb/dbus-run-session/python3 not found on PATH"
+        );
+        eprintln!(
+            "Skipping test_12_real_retroarch_e2e_when_available (retroarch/Xvfb/dbus-run-session not installed on runner)"
+        );
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let profile_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.parent()).map(Path::to_path_buf))
+        .unwrap_or_else(|| manifest_dir.join("target/release"));
+    let so_path = profile_dir.join("libruffle_det_libretro.so");
+    if !so_path.exists() {
+        assert!(
+            !require_ra,
+            "Expected compiled cdylib at {}",
+            so_path.display()
+        );
+        eprintln!(
+            "Skipping test_12_real_retroarch_e2e_when_available ({} not built yet)",
+            so_path.display()
+        );
+        return;
+    }
+
+    let script = manifest_dir.join("tests/retroarch_e2e.py");
+    let info = manifest_dir.join("ruffle_det_libretro.info");
+    let swfs = manifest_dir.parent().unwrap().join("tests/tests/swfs");
+    let status = std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--core")
+        .arg(&so_path)
+        .arg("--info")
+        .arg(&info)
+        .arg("--swfs")
+        .arg(&swfs)
+        .status()
+        .expect("spawn retroarch_e2e.py");
+    assert!(
+        status.success(),
+        "Real RetroArch E2E suite failed with status: {status}"
+    );
 }
