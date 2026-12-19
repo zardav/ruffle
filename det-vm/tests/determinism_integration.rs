@@ -2302,7 +2302,15 @@ fn inspect_rfd2_chunks(pkt: &[u8]) -> Rfd2ChunkSummary {
 fn rfd2_cch1_deferred_filter_cache_unchanged_skip_and_post_restore_sync_regression() {
     let swf = repo_swf("visual/filters/glow/test.swf");
     let cfg = DeterministicConfig::new(0xC001_CAFE, 1_700_000_000_000).with_fixed_fps(Some(30.0));
-    let mut vm = DeterministicVm::new(&swf, cfg).expect("boot glow filter SWF");
+    let mut vm = DeterministicVm::new(
+        &swf,
+        "",
+        cfg,
+        Vec::new(),
+        DEFAULT_WASM_BUILD_ID.to_string(),
+        String::new(),
+    )
+    .expect("boot glow filter SWF");
 
     // Frame 1: Glow filter must emit a CCH1 vector cache entry with 0-byte dirty_bitmaps
     // placeholder (avoiding multi-MB per-frame CPU rasterization on RFD2 packets).
@@ -2369,8 +2377,24 @@ fn rfd2_cch1_deferred_filter_cache_unchanged_skip_and_post_restore_sync_regressi
 fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
     let swf = repo_swf("avm1/bitmap_data_fillrect/test.swf");
     let cfg = DeterministicConfig::new(0xD871_1234, 1_700_000_000_000).with_fixed_fps(Some(30.0));
-    let mut vm_a = DeterministicVm::new(&swf, cfg).expect("boot bitmap_data_fillrect A");
-    let mut vm_b = DeterministicVm::new(&swf, cfg).expect("boot bitmap_data_fillrect B");
+    let mut vm_a = DeterministicVm::new(
+        &swf,
+        "",
+        cfg,
+        Vec::new(),
+        DEFAULT_WASM_BUILD_ID.to_string(),
+        String::new(),
+    )
+    .expect("boot bitmap_data_fillrect A");
+    let mut vm_b = DeterministicVm::new(
+        &swf,
+        "",
+        cfg,
+        Vec::new(),
+        DEFAULT_WASM_BUILD_ID.to_string(),
+        String::new(),
+    )
+    .expect("boot bitmap_data_fillrect B");
 
     let mut saw_drt1_or_empty_placeholder = false;
     for _ in 0..4 {

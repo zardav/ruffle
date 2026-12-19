@@ -1536,7 +1536,7 @@ fn test_11_cch1_drt1_gpu_filters_input_fixes_rewind_tail_and_base_url() {
 
     if let Ok(mut gpu2x) = OffscreenWgpuRenderer::new(rfd1.width, rfd1.height, 2, StageQuality::High)
     {
-        let (gw1, gh1, rgba1) = gpu2x.render_and_capture_rgba(&rfd1, None);
+        let (gw1, gh1, rgba1) = gpu2x.render_and_capture_rgba(&rfd1, None).expect("capture f1");
         assert_eq!((gw1, gh1), (rfd1.width * 2, rfd1.height * 2));
         let bg = [rfd1.clear_color.r, rfd1.clear_color.g, rfd1.clear_color.b, 255u8];
         let mut unique_colors = std::collections::BTreeSet::new();
@@ -1553,7 +1553,7 @@ fn test_11_cch1_drt1_gpu_filters_input_fixes_rewind_tail_and_base_url() {
             unique_colors.len()
         );
         // Frame 2 (no dirty CCH1 caches) MUST retain cached HiDPI GPU texture!
-        let (_gw2, _gh2, rgba2) = gpu2x.render_and_capture_rgba(&rfd2, None);
+        let (_gw2, _gh2, rgba2) = gpu2x.render_and_capture_rgba(&rfd2, None).expect("capture f2");
         assert_eq!(
             rgba1, rgba2,
             "Cached CCH1 GPU texture must stay pixel-identical on unchanged subsequent frame"
@@ -1595,7 +1595,7 @@ fn test_11_cch1_drt1_gpu_filters_input_fixes_rewind_tail_and_base_url() {
             }],
             pcm_stereo_i16: Vec::new(),
         };
-        let (dw, dh, drt_rgba) = drt_gpu.render_and_capture_rgba(&empty_and_patch, None);
+        let (dw, dh, drt_rgba) = drt_gpu.render_and_capture_rgba(&empty_and_patch, None).expect("capture drt1");
         assert_eq!((dw, dh), (64, 64));
         let px_at = |x: usize, y: usize| -> [u8; 4] {
             let idx = (y * 64 + x) * 4;
