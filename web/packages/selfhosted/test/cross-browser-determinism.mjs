@@ -3651,6 +3651,17 @@ try {
                             workerRgbaHash = Math.imul(workerRgbaHash, 0x01000193) >>> 0;
                         }
 
+                        await pMain.saveStateDelta();
+                        const mainPostSaveHash = pMain.getStateHash();
+                        const saveBlob = await pWorker.saveStateDelta();
+                        const workerPostSaveHash = pWorker.getStateHash();
+                        const replayBlob = await pWorker.exportReplay();
+
+                        await pWorker.stepFrameAsync([], { render: true, playAudio: false });
+                        const loadRes = await pWorker.loadStateDelta(saveBlob);
+                        const restoredHash = pWorker.getStateHash();
+                        const restoredLogical = pWorker.getLogicalStateHash();
+
                         // Verify rollbackAndResimulate + rewindFrames + seekLiveFrame + exportSols/importSols in Worker mode
                         await pWorker.rollbackAndResimulate(4, new Map());
                         const postRollbackLogical = pWorker.getLogicalStateHash();
@@ -3663,17 +3674,6 @@ try {
                             ([k, v]) => k === "worker_test_sol" && v.length === 4 && v[0] === 1 && v[3] === 4,
                         );
                         await pWorker.importSols([]);
-
-                        await pMain.saveStateDelta();
-                        const mainPostSaveHash = pMain.getStateHash();
-                        const saveBlob = await pWorker.saveStateDelta();
-                        const workerPostSaveHash = pWorker.getStateHash();
-                        const replayBlob = await pWorker.exportReplay();
-
-                        await pWorker.stepFrameAsync([], { render: true, playAudio: false });
-                        const loadRes = await pWorker.loadStateDelta(saveBlob);
-                        const restoredHash = pWorker.getStateHash();
-                        const restoredLogical = pWorker.getLogicalStateHash();
 
                         await pWorker.loadReplay(replayBlob);
                         await pWorker.seekReplay(8);
