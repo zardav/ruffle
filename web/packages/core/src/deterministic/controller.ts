@@ -428,6 +428,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #lazyAssetFailures = new Map<string, string>();
     #inFlightAssetFetches = new Map<string, Promise<LazyAssetFetchOutcome>>();
     #resolvingAssetsPromise: Promise<number> | null = null;
+    #backgroundAssetResolutionObserver: (() => void) | null = null;
     #pendingRequestsSnapshot: VirtualAssetRequest[] | null = null;
     #vmSwfUrlCache = "";
     #vmBaseUrlCache = "";
@@ -597,6 +598,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
     setRemoteBridgeObserver(observer: CanvasBridgeRemoteObserver | null): void {
         this.#bridge.setRemoteObserver(observer);
+    }
+
+    setBackgroundAssetResolutionObserver(
+        observer: (() => void) | null,
+    ): void {
+        this.#backgroundAssetResolutionObserver = observer;
     }
 
     getInternalWasmHeapBytes(): number {
@@ -1846,6 +1853,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
             .finally(() => {
                 if (this.#resolvingAssetsPromise === promise) {
                     this.#resolvingAssetsPromise = null;
+                }
+                if (!this.#destroyed) {
+                    this.#backgroundAssetResolutionObserver?.();
                 }
             });
         this.#resolvingAssetsPromise = promise;
@@ -5322,6 +5332,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#lazyAssetFailures.clear();
         this.#inFlightAssetFetches.clear();
         this.#resolvingAssetsPromise = null;
+        this.#backgroundAssetResolutionObserver = null;
         this.#pendingRequestsSnapshot = null;
     }
 

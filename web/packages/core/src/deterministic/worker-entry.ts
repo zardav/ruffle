@@ -193,8 +193,11 @@ export function attachDeterministicWorkerHost(
         return out;
     };
 
-    const flushDetachedBridgeOps = (includeSnapshot: boolean): void => {
-        if (pendingBridgeOps.length === 0) {
+    const flushDetachedBridgeOps = (
+        includeSnapshot: boolean,
+        forcePushSnapshot: boolean = false,
+    ): void => {
+        if (pendingBridgeOps.length === 0 && !forcePushSnapshot) {
             return;
         }
         const rawOps = pendingBridgeOps;
@@ -202,13 +205,14 @@ export function attachDeterministicWorkerHost(
         const seen = new Set<ArrayBuffer>();
         const transfer: Transferable[] = [];
         const bridgeOps = prepareBridgeOpsForTransfer(rawOps, seen, transfer);
-        const snapshot = includeSnapshot
-            ? buildSnapshot({
-                  includeHeavyStats:
-                      controller.getInternalWasmHeapBytes() <=
-                      LIVE_TICK_HEAVY_STATS_HEAP_LIMIT,
-              })
-            : undefined;
+        const snapshot =
+            includeSnapshot || forcePushSnapshot
+                ? buildSnapshot({
+                      includeHeavyStats:
+                          controller.getInternalWasmHeapBytes() <=
+                          LIVE_TICK_HEAVY_STATS_HEAP_LIMIT,
+                  })
+                : undefined;
         postToMain(
             {
                 type: "bridgeOps",
@@ -218,6 +222,12 @@ export function attachDeterministicWorkerHost(
             transfer,
         );
     };
+
+    controller.setBackgroundAssetResolutionObserver(() => {
+        if (!destroyed) {
+            flushDetachedBridgeOps(true, true);
+        }
+    });
 
     const unsubs: Array<() => void> = [];
     for (const eventName of ALWAYS_FORWARDED_EVENTS) {
@@ -678,24 +688,7 @@ export function attachDeterministicWorkerHost(
                     new Error(msg.error ?? "Main-thread assetResolver failed"),
                 );
             }
-            // After background live-play asset resolution settles in a microtask,
-            // push a fresh snapshot so the main-thread rAF loop sees cleared pending flags.
-            queueMicrotask(() => {
-                queueMicrotask(() => {
-                    if (!destroyed && pendingAssetCalls.size === 0) {
-                        const snap = buildSnapshot({
-                            includeHeavyStats:
-                                controller.getInternalWasmHeapBytes() <=
-                                LIVE_TICK_HEAVY_STATS_HEAP_LIMIT,
-                        });
-                        postToMain({
-                            type: "bridgeOps",
-                            bridgeOps: [],
-                            snapshot: snap,
-                        });
-                    }
-                });
-            });
+
             return;
         }
 
@@ -747,6 +740,7 @@ export function attachDeterministicWorkerHost(
         }
         pendingAssetCalls.clear();
         controller.setRemoteBridgeObserver(null);
+        controller.setBackgroundAssetResolutionObserver(null);
         controller.destroy();
     };
 
