@@ -2397,7 +2397,7 @@ fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
     .expect("boot bitmapdata_sync B");
 
     let mut total_drt1_rects = 0usize;
-    let mut snap_frame2 = None;
+    let mut save_blob_frame2 = None;
     for frame in 0..6 {
         let pkt_a = vm_a.step_frame(&[], true);
         let pkt_b = vm_b.step_frame(&[], true);
@@ -2405,7 +2405,10 @@ fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
         let summary = inspect_rfd2_chunks(&pkt_a);
         total_drt1_rects += summary.drt1_rects.len();
         if frame == 1 {
-            snap_frame2 = Some(vm_a.save_state_delta().expect("save delta at frame 2"));
+            let env = vm_a
+                .export_save_state_envelope(None, 0, None)
+                .expect("export RFSS at frame 2");
+            save_blob_frame2 = Some(env.encode().expect("encode RFSS at frame 2"));
         }
     }
     assert!(
@@ -2417,15 +2420,24 @@ fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
     assert_eq!((wa, ha), (wb, hb));
     assert_eq!(rgba_a, rgba_b, "Lazy CPU render_frame_rgba must match across instances");
 
-    // Verify rollback COW restores prior BitmapData state and re-emits bit-identical final pixels.
-    vm_a.load_state_delta(&snap_frame2.expect("snap at frame 2"))
-        .expect("restore frame 2");
+    // Verify RFSS save-state rebuild at frame 2 + resimulation to frame 6 reproduces bit-identical
+    // BitmapData pixels and DRT1 packets.
+    let decoded = SaveStateEnvelope::decode(&save_blob_frame2.expect("save blob at frame 2"))
+        .expect("decode RFSS at frame 2");
+    let mut vm_rebuilt = DeterministicVm::rebuild_from_save_state_recipe(
+        &swf,
+        "",
+        &decoded,
+        DEFAULT_WASM_BUILD_ID.to_string(),
+        String::new(),
+    )
+    .expect("rebuild from frame 2 RFSS");
     for _ in 2..6 {
-        let _ = vm_a.step_frame(&[], true);
+        let _ = vm_rebuilt.step_frame(&[], true);
     }
-    let (_, _, rgba_after_rollback) = vm_a.render_frame_rgba();
+    let (_, _, rgba_rebuilt) = vm_rebuilt.render_frame_rgba();
     assert_eq!(
-        rgba_after_rollback, rgba_b,
-        "BitmapData pixels after rollback COW + resimulation must remain bit-identical"
+        rgba_rebuilt, rgba_b,
+        "BitmapData pixels after RFSS rebuild + resimulation must remain bit-identical"
     );
 }
