@@ -3837,7 +3837,7 @@ try {
     //       actually paint multi-color filtered pixels on the composited `<canvas>`
     //       (even though `dirtyBitmaps` carries 0 RGBA bytes) AND retain them across
     //       unchanged frames and `saveStateDelta` -> `loadStateDelta`
-    //     - Verifies `DRT1` / `BitmapData` (`avm1/bitmap_data_fillrect/test.swf`)
+    //     - Verifies `DRT1` / `BitmapData` (`avm2/bitmapdata_sync/test.swf`)
     //       renders non-blank pixels and preserves clean pixels across rollback COW
     //       (`rollbackAndResimulate`)
     // =========================================================================
@@ -3849,7 +3849,7 @@ try {
             .readFileSync(path.join(repoRoot, "tests/tests/swfs/visual/filters/glow/test.swf"))
             .toString("base64");
         const fillRectSwfB64 = fs
-            .readFileSync(path.join(repoRoot, "tests/tests/swfs/avm1/bitmap_data_fillrect/test.swf"))
+            .readFileSync(path.join(repoRoot, "tests/tests/swfs/avm2/bitmapdata_sync/test.swf"))
             .toString("base64");
 
         const { inflateSync } = await import("node:zlib");
@@ -3902,11 +3902,9 @@ try {
                     }
                 }
                 prev.set(row);
-                if (y % 2 === 0) {
-                    for (let x = 0; x < width; x += 2) {
-                        const o = x * bpp;
-                        colors.add((row[o] << 16) | (row[o + 1] << 8) | row[o + 2]);
-                    }
+                for (let x = 0; x < width; x += 1) {
+                    const o = x * bpp;
+                    colors.add((row[o] << 16) | (row[o + 1] << 8) | row[o + 2]);
                 }
             }
             return { width, height, uniqueColors: colors.size };
@@ -3961,7 +3959,7 @@ try {
                 p.configureDeterminism({ seed: 0xD871, startEpochMs: 1710000000000, fixedFps: 30 });
                 await p.load({ data: window.__fromB64(b64) });
                 p.enableRollbackBuffer(12, 1);
-                for (let i = 0; i < 4; i++) {
+                for (let i = 0; i < 5; i++) {
                     await p.stepFrameAsync([], { render: true, playAudio: false });
                 }
                 window.__drtPlayer = p;

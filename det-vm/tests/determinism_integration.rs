@@ -2375,7 +2375,7 @@ fn rfd2_cch1_deferred_filter_cache_unchanged_skip_and_post_restore_sync_regressi
 
 #[test]
 fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
-    let swf = repo_swf("avm1/bitmap_data_fillrect/test.swf");
+    let swf = repo_swf("avm2/bitmapdata_sync/test.swf");
     let cfg = DeterministicConfig::new(0xD871_1234, 1_700_000_000_000).with_fixed_fps(Some(30.0));
     let mut vm_a = DeterministicVm::new(
         &swf,
@@ -2385,7 +2385,7 @@ fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
         DEFAULT_WASM_BUILD_ID.to_string(),
         String::new(),
     )
-    .expect("boot bitmap_data_fillrect A");
+    .expect("boot bitmapdata_sync A");
     let mut vm_b = DeterministicVm::new(
         &swf,
         "",
@@ -2394,26 +2394,38 @@ fn rfd2_drt1_and_bitmap_data_deterministic_render_regression() {
         DEFAULT_WASM_BUILD_ID.to_string(),
         String::new(),
     )
-    .expect("boot bitmap_data_fillrect B");
+    .expect("boot bitmapdata_sync B");
 
-    let mut saw_drt1_or_empty_placeholder = false;
-    for _ in 0..4 {
+    let mut total_drt1_rects = 0usize;
+    let mut snap_frame2 = None;
+    for frame in 0..6 {
         let pkt_a = vm_a.step_frame(&[], true);
         let pkt_b = vm_b.step_frame(&[], true);
         assert_eq!(pkt_a, pkt_b, "RFD2 + DRT1 packets must be bit-identical across instances");
         let summary = inspect_rfd2_chunks(&pkt_a);
-        if !summary.drt1_rects.is_empty()
-            || summary.dirty_bitmap_bytes.values().any(|&len| len == 0)
-        {
-            saw_drt1_or_empty_placeholder = true;
+        total_drt1_rects += summary.drt1_rects.len();
+        if frame == 1 {
+            snap_frame2 = Some(vm_a.save_state_delta().expect("save delta at frame 2"));
         }
     }
     assert!(
-        saw_drt1_or_empty_placeholder,
-        "Expected bitmap_data_fillrect to emit 0-byte empty placeholder or DRT1 dirty-rect chunk"
+        total_drt1_rects > 0,
+        "Expected avm2/bitmapdata_sync to emit DRT1 dirty-rect sub-upload chunks across frames"
     );
     let (wa, ha, rgba_a) = vm_a.render_frame_rgba();
     let (wb, hb, rgba_b) = vm_b.render_frame_rgba();
     assert_eq!((wa, ha), (wb, hb));
     assert_eq!(rgba_a, rgba_b, "Lazy CPU render_frame_rgba must match across instances");
+
+    // Verify rollback COW restores prior BitmapData state and re-emits bit-identical final pixels.
+    vm_a.load_state_delta(&snap_frame2.expect("snap at frame 2"))
+        .expect("restore frame 2");
+    for _ in 2..6 {
+        let _ = vm_a.step_frame(&[], true);
+    }
+    let (_, _, rgba_after_rollback) = vm_a.render_frame_rgba();
+    assert_eq!(
+        rgba_after_rollback, rgba_b,
+        "BitmapData pixels after rollback COW + resimulation must remain bit-identical"
+    );
 }

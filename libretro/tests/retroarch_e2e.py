@@ -246,8 +246,6 @@ def run_retroarch_scenario(
             "XDG_CONFIG_HOME": str(home_dir / ".config"),
             "XDG_RUNTIME_DIR": str(work),
             "LIBGL_ALWAYS_SOFTWARE": "1",
-            "MESA_GL_VERSION_OVERRIDE": "3.3",
-            "MESA_GLSL_VERSION_OVERRIDE": "330",
         }
     )
     if extra_env:
