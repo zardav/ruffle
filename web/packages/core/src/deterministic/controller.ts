@@ -4670,8 +4670,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     }
                     if (steps > 0) {
                         // det-allow: host rAF pacing measurement only (never enters VM state)
-                        const perStepMs =
-                            Math.max(0, performance.now() - stepStartMs) / steps;
+                        const stepEndMs = performance.now();
+                        const perStepMs = Math.max(0, stepEndMs - stepStartMs) / steps;
                         this.#recentStepMs.push(perStepMs);
                         if (this.#recentStepMs.length > 10) {
                             this.#recentStepMs.shift();

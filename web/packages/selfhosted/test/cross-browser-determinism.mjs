@@ -2817,8 +2817,11 @@ try {
 
         // Strict smoothness, frame-pacing & upstream parity assertions (catch jank/lag in CI!)
         const minExpectedFrames = Math.max(
-            20,
-            Math.floor(swf.fixedFps * 0.55),
+            10,
+            Math.min(
+                Math.floor(swf.fixedFps * 0.55),
+                Math.floor(bench.upstream.achievedFps * 1.4 * 0.65),
+            ),
         );
         assert.ok(
             bench.detLive.framesAdvanced >= minExpectedFrames,

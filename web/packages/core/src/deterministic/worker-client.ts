@@ -135,6 +135,8 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
     #lastRafMs = 0;
     #accumulatorMs = 0;
     #liveStepInFlight = false;
+    #recentStepMs: number[] = [];
+    #recentRafDtMs: number[] = [];
 
     #listeners: Map<
         DeterministicEventName,
@@ -1115,6 +1117,8 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         // det-allow: host rAF frame pacing only (never enters deterministic VM state)
         this.#lastRafMs = performance.now();
         this.#accumulatorMs = 0;
+        this.#recentStepMs = [];
+        this.#recentRafDtMs = [];
 
         const tick = (nowMs: number): void => {
             const dt = Math.min(100, Math.max(0, nowMs - this.#lastRafMs));
@@ -1149,8 +1153,44 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                 const speed = isReplayActive
                     ? this.#snapshot.replayState.speed
                     : this.#snapshot.playbackSpeed;
+                if (dt > 0) {
+                    this.#recentRafDtMs.push(dt);
+                    if (this.#recentRafDtMs.length > 10) {
+                        this.#recentRafDtMs.shift();
+                    }
+                }
                 const scaledDt = dt * speed;
-                const maxSteps = Math.min(64, Math.max(1, Math.ceil(speed * 4)));
+                const maxCap = Math.min(64, Math.max(1, Math.ceil(speed * 5)));
+                let avgStepMs = 0;
+                if (this.#recentStepMs.length > 0) {
+                    for (let i = 0; i < this.#recentStepMs.length; i++) {
+                        avgStepMs += this.#recentStepMs[i]!;
+                    }
+                    avgStepMs /= this.#recentStepMs.length;
+                }
+                let avgRafDtMs = 0;
+                if (this.#recentRafDtMs.length > 0) {
+                    for (let i = 0; i < this.#recentRafDtMs.length; i++) {
+                        avgRafDtMs += this.#recentRafDtMs[i]!;
+                    }
+                    avgRafDtMs /= this.#recentRafDtMs.length;
+                }
+                const effectiveCostMs = Math.max(
+                    avgStepMs,
+                    avgRafDtMs > 40 ? avgRafDtMs * 0.75 : 0,
+                );
+                const maxSteps =
+                    effectiveCostMs > 0
+                        ? Math.max(
+                              1,
+                              Math.min(
+                                  maxCap,
+                                  Math.floor(
+                                      Math.max(frameMs, 16.67) / effectiveCostMs,
+                                  ),
+                              ),
+                          )
+                        : maxCap;
                 // Preserve elapsed wall-clock debt while a live worker tick is in flight
                 // instead of wiping `#accumulatorMs = 0` (which caused slow-motion stutter
                 // whenever a worker step overlapped an rAF boundary).
@@ -1176,8 +1216,8 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     this.#accumulatorMs -= frameMs;
                     steps++;
                 }
-                if (steps === maxSteps && this.#accumulatorMs > frameMs) {
-                    this.#accumulatorMs = frameMs;
+                if (steps >= maxSteps && this.#accumulatorMs >= frameMs) {
+                    this.#accumulatorMs = 0;
                 }
 
                 if (steps > 0) {
@@ -1194,12 +1234,24 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                         this.#pendingLiveInputs = [];
                     }
                     this.#liveStepInFlight = true;
+                    // det-allow: host rAF pacing measurement only (never enters VM state)
+                    const rpcStartMs = performance.now();
+                    const dispatchedSteps = steps;
                     void this.#callRpc<{
                         stepped: number;
                         replayEnded: boolean;
                         triggeredAssetResolution: boolean;
                     }>("stepLiveTick", [liveInputs, steps, playAudio])
                         .then((res) => {
+                            // det-allow: host rAF pacing measurement only (never enters VM state)
+                            const rpcEndMs = performance.now();
+                            const perStepMs =
+                                Math.max(0, rpcEndMs - rpcStartMs) /
+                                Math.max(1, dispatchedSteps);
+                            this.#recentStepMs.push(perStepMs);
+                            if (this.#recentStepMs.length > 10) {
+                                this.#recentStepMs.shift();
+                            }
                             if (res.triggeredAssetResolution) {
                                 this.#accumulatorMs = 0;
                             }

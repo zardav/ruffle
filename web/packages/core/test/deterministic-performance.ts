@@ -1200,6 +1200,16 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 total31 >= 59 && total31 <= 63,
                 `31 FPS over ~2.0s advanced ${total31} frames (expected 59..63)`,
             );
+
+            // Sustained 66.7ms rAFs (15 Hz GPU-bound / SwiftShader) at 60 FPS must clamp
+            // adaptive maxSteps to 1 frame/rAF instead of spiraling into 4-5 catch-up steps/rAF.
+            const slowDeltas = Array.from({ length: 30 }, () => 66.7);
+            const stepsSlow60 = await runPacingTrial(60, slowDeltas);
+            const steadySlow = stepsSlow60.slice(5);
+            assert.ok(
+                steadySlow.every((s) => s === 1),
+                `60 FPS under sustained 66.7ms rAFs must clamp to 1 step/rAF (no catch-up spiral), got: ${steadySlow.join(",")}`,
+            );
         } finally {
             if (origRaf) g.requestAnimationFrame = origRaf;
             else delete g.requestAnimationFrame;
