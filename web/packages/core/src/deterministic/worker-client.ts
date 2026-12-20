@@ -1177,7 +1177,7 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                 }
                 const effectiveCostMs = Math.max(
                     avgStepMs,
-                    avgRafDtMs > 40 ? avgRafDtMs * 0.75 : 0,
+                    this.#recentRafDtMs.length >= 4 && avgRafDtMs > 40 ? avgRafDtMs * 0.75 : 0,
                 );
                 const maxSteps =
                     effectiveCostMs > 0
