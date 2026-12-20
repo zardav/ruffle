@@ -1125,7 +1125,7 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                     seed: 0x123456n,
                     startEpochMs: 1_715_000_000_000,
                     fixedFps,
-                    wasmLoader: makePerfWasmLoader(),
+                    wasmLoader: makeWasmLoader(),
                 });
                 await ctrl.loadSwf(swfBytes);
                 ctrl.startLiveLoop();
@@ -1223,7 +1223,7 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 seed: 0x778899n,
                 startEpochMs: 1_715_000_000_000,
                 fixedFps: 30,
-                wasmLoader: makePerfWasmLoader(),
+                wasmLoader: makeWasmLoader(),
             });
             await ctrl.loadSwf(swfBytes);
             // Frame 1 contains initial dirty shapes/bitmaps; Frame 2 is steady-state
@@ -1300,7 +1300,17 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 },
             };
             const bridge = new CanvasAudioBridge();
-            bridge.attachGpuPresenter(mockGpu);
+            const makeStubCanvas = (): HTMLCanvasElement =>
+    ({
+        width: 550,
+        height: 400,
+        style: {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 550, height: 400 }),
+        focus: () => {},
+    }) as unknown as HTMLCanvasElement;
+            bridge.attachCanvas(makeStubCanvas(), () => {}, null, mockGpu);
             bridge.presentPacket(pkt1, { drawCanvas: true, playAudio: false });
             bridge.presentPacket(pkt2, { drawCanvas: true, playAudio: false });
             assert.strictEqual(gpuPresentCalls, 2);
@@ -1344,12 +1354,22 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
 
         const ctrl = new DeterministicController();
         try {
-            ctrl.attachGpuPresenter(mockGpu);
+            const makeStubCanvas = (): HTMLCanvasElement =>
+    ({
+        width: 550,
+        height: 400,
+        style: {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 550, height: 400 }),
+        focus: () => {},
+    }) as unknown as HTMLCanvasElement;
+            ctrl.attachCanvas(makeStubCanvas(), null, mockGpu);
             ctrl.configureDeterminism({
                 seed: 0x334455n,
                 startEpochMs: 1_715_000_000_000,
                 fixedFps: 30,
-                wasmLoader: makePerfWasmLoader(),
+                wasmLoader: makeWasmLoader(),
             });
             await ctrl.loadSwf(swfBytes);
             ctrl.enableRollbackBuffer(5, 1);
@@ -1448,7 +1468,7 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
 
         const { mainPort, workerPort } = createPair();
         const detachHost = attachDeterministicWorkerHost(workerPort, {
-            wasmLoader: makePerfWasmLoader(),
+            wasmLoader: makeWasmLoader(),
         });
         const client = new DeterministicWorkerClient({
             workerFactory: () => mainPort,
