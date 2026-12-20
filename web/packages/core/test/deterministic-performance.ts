@@ -5,10 +5,14 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import {
+    CanvasAudioBridge,
     DeterministicController,
+    DeterministicWorkerClient,
+    attachDeterministicWorkerHost,
     computeWasmBuildIdFromBytes,
     crc32,
     decodeFramePacket,
+    decodeFramePacketMetaAndPcm,
     encodeInputBatch,
     encodePageDeltaRaw,
     findDirtyPageIndices,
@@ -24,6 +28,8 @@ import type {
     DetVmWasmBinding,
     DeterminismConfig,
     ReplayInputEvent,
+    WgpuPresenterLike,
+    WorkerPortLike,
 } from "../src/deterministic/index.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
@@ -1079,6 +1085,439 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
         } finally {
             ctrl.destroy();
             truth.destroy();
+        }
+    });
+
+    it("startLiveLoop early_frame_tolerance eliminates 0/2 judder at 60 FPS and 3-rAF stalls at 31 FPS under VSync jitter", async function () {
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/array_sort_random/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const g = globalThis as unknown as {
+            requestAnimationFrame?: (cb: (t: number) => void) => number;
+            cancelAnimationFrame?: (id: number) => void;
+        };
+        const origRaf = g.requestAnimationFrame;
+        const origCancel = g.cancelAnimationFrame;
+
+        const runPacingTrial = async (
+            fixedFps: number,
+            dts: number[],
+        ): Promise<number[]> => {
+            let nextRafId = 1;
+            const pending = new Map<number, (t: number) => void>();
+            g.requestAnimationFrame = (cb) => {
+                const id = nextRafId++;
+                pending.set(id, cb);
+                return id;
+            };
+            g.cancelAnimationFrame = (id) => {
+                pending.delete(id);
+            };
+            const ctrl = new DeterministicController();
+            try {
+                ctrl.configureDeterminism({
+                    seed: 0x123456n,
+                    startEpochMs: 1_715_000_000_000,
+                    fixedFps,
+                    wasmLoader: makePerfWasmLoader(),
+                });
+                await ctrl.loadSwf(swfBytes);
+                ctrl.startLiveLoop();
+                let now = performance.now();
+                const stepsPerTick: number[] = [];
+                for (const dt of dts) {
+                    now += dt;
+                    const before = ctrl.frameIndex;
+                    const entries = Array.from(pending.entries());
+                    pending.clear();
+                    for (const [, cb] of entries) {
+                        cb(now);
+                    }
+                    stepsPerTick.push(ctrl.frameIndex - before);
+                }
+                ctrl.stopLiveLoop();
+                return stepsPerTick;
+            } finally {
+                ctrl.destroy();
+            }
+        };
+
+        try {
+            // 1. 60 FPS on jittery 60 Hz display (16.2ms..17.1ms): MUST achieve 100%
+            //    1-step-per-rAF cadence (zero 0-step / 2-step alternating judder!).
+            const jitter60: number[] = [];
+            for (let i = 0; i < 120; i++) {
+                // Consecutive slightly-short 16.25ms ticks followed by slightly-long 17.08ms ticks
+                const delta = i % 4 < 2 ? 16.25 : 17.083;
+                jitter60.push(delta);
+            }
+            const steps60 = await runPacingTrial(60, jitter60);
+            const steady60 = steps60.slice(2);
+            const doubleSteps60 = steady60.filter((s) => s >= 2).length;
+            const zeroSteps60 = steady60.filter((s) => s === 0).length;
+            assert.strictEqual(
+                doubleSteps60,
+                0,
+                `60 FPS jitter test produced ${doubleSteps60} double-step judder ticks: ${steady60.slice(0, 30).join(",")}`,
+            );
+            assert.strictEqual(
+                zeroSteps60,
+                0,
+                `60 FPS jitter test produced ${zeroSteps60} dropped-step ticks: ${steady60.slice(0, 30).join(",")}`,
+            );
+
+            // 2. 31 FPS (Orbox 2 native rate) on jittery 60 Hz display:
+            //    Must never stall for 3 consecutive rAFs (zero 3-zero runs -> zero 50ms stalls!)
+            //    and must advance ~31 game frames per 60 rAFs.
+            const jitter31: number[] = [];
+            for (let i = 0; i < 120; i++) {
+                jitter31.push(i % 3 === 0 ? 16.1 : i % 3 === 1 ? 16.3 : 17.6);
+            }
+            const steps31 = await runPacingTrial(31, jitter31);
+            let zeroRun = 0;
+            let maxZeroRun = 0;
+            let total31 = 0;
+            for (const s of steps31.slice(2)) {
+                total31 += s;
+                if (s === 0) {
+                    zeroRun++;
+                    if (zeroRun > maxZeroRun) maxZeroRun = zeroRun;
+                } else {
+                    zeroRun = 0;
+                }
+            }
+            assert.ok(
+                maxZeroRun <= 1,
+                `31 FPS jitter test stalled for ${maxZeroRun + 1} rAFs (expected <= 2 rAFs between game frames): ${steps31.slice(0, 40).join(",")}`,
+            );
+            assert.ok(
+                total31 >= 59 && total31 <= 63,
+                `31 FPS over ~2.0s advanced ${total31} frames (expected 59..63)`,
+            );
+        } finally {
+            if (origRaf) g.requestAnimationFrame = origRaf;
+            else delete g.requestAnimationFrame;
+            if (origCancel) g.cancelAnimationFrame = origCancel;
+            else delete g.cancelAnimationFrame;
+        }
+    });
+
+    it("decodeFramePacketMetaAndPcm matches decodeFramePacket bit-for-bit and skips allocations on GPU/silent frames", async function () {
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/array_sort_random/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        try {
+            ctrl.configureDeterminism({
+                seed: 0x778899n,
+                startEpochMs: 1_715_000_000_000,
+                fixedFps: 30,
+                wasmLoader: makePerfWasmLoader(),
+            });
+            await ctrl.loadSwf(swfBytes);
+            // Frame 1 contains initial dirty shapes/bitmaps; Frame 2 is steady-state
+            const pkt1 = ctrl.stepFrame([], { render: true, playAudio: false });
+            const pkt2 = ctrl.stepFrame([], { render: true, playAudio: false });
+            assert.ok(pkt1 && pkt1.byteLength > 36);
+            assert.ok(pkt2 && pkt2.byteLength > 36);
+
+            for (const pkt of [pkt1, pkt2]) {
+                const full = decodeFramePacket(pkt);
+                const metaNoPcm = decodeFramePacketMetaAndPcm(pkt, false);
+                const metaPcm = decodeFramePacketMetaAndPcm(pkt, true);
+                assert.strictEqual(metaNoPcm.width, full.width);
+                assert.strictEqual(metaNoPcm.height, full.height);
+                assert.deepStrictEqual(metaNoPcm.clear, full.clear);
+                assert.strictEqual(metaNoPcm.frameIndex, full.frameIndex);
+                assert.strictEqual(metaNoPcm.renderDigest, full.renderDigest);
+                assert.strictEqual(metaNoPcm.audioDigest, full.audioDigest);
+                assert.strictEqual(metaNoPcm.pcmInterleaved.length, 0);
+
+                assert.strictEqual(metaPcm.frameIndex, full.frameIndex);
+                assert.strictEqual(metaPcm.renderDigest, full.renderDigest);
+                assert.strictEqual(metaPcm.audioDigest, full.audioDigest);
+                const hasNonZero = full.pcmInterleaved.some((v) => v !== 0);
+                if (!hasNonZero) {
+                    assert.strictEqual(
+                        metaPcm.pcmInterleaved.length,
+                        0,
+                        "Silent frame should return empty zero-alloc PCM slice",
+                    );
+                } else {
+                    assert.strictEqual(
+                        metaPcm.pcmInterleaved.length,
+                        full.pcmInterleaved.length,
+                    );
+                    for (let i = 0; i < full.pcmInterleaved.length; i++) {
+                        assert.strictEqual(
+                            metaPcm.pcmInterleaved[i],
+                            full.pcmInterleaved[i],
+                        );
+                    }
+                }
+            }
+
+            // Benchmark GPU fast path: 2000 meta parses must take < 25ms
+            const t0 = performance.now();
+            for (let i = 0; i < 2000; i++) {
+                decodeFramePacketMetaAndPcm(pkt2, true);
+            }
+            const elapsedMs = performance.now() - t0;
+            assert.ok(
+                elapsedMs < 25,
+                `decodeFramePacketMetaAndPcm x2000 took ${elapsedMs.toFixed(2)}ms (budget < 25ms)`,
+            );
+
+            // Verify GPU presenter fast path delegates cleanly via CanvasAudioBridge
+            let gpuPresentCalls = 0;
+            const activeSnaps = new Set<number>();
+            let nextSnapId = 1;
+            const mockGpu: WgpuPresenterLike = {
+                renderer_name: () => "wgpu-webgl",
+                clear_resources: () => activeSnaps.clear(),
+                snapshot_resources: () => {
+                    const id = nextSnapId++;
+                    activeSnaps.add(id);
+                    return id;
+                },
+                restore_resources: (id) => activeSnaps.has(id),
+                release_snapshot: (id) => {
+                    activeSnaps.delete(id);
+                },
+                present_packet: () => {
+                    gpuPresentCalls++;
+                },
+            };
+            const bridge = new CanvasAudioBridge();
+            bridge.attachGpuPresenter(mockGpu);
+            bridge.presentPacket(pkt1, { drawCanvas: true, playAudio: false });
+            bridge.presentPacket(pkt2, { drawCanvas: true, playAudio: false });
+            assert.strictEqual(gpuPresentCalls, 2);
+            const snap = bridge.snapshotResources();
+            assert.strictEqual(activeSnaps.size, 1);
+            bridge.releaseResourceSnapshot(snap);
+            assert.strictEqual(activeSnaps.size, 0);
+            bridge.destroy();
+        } finally {
+            ctrl.destroy();
+        }
+    });
+
+    it("rollback ring releases evicted, pruned, and cleared GPU resource snapshots (zero snapshot leak)", async function () {
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/array_sort_random/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const activeSnaps = new Set<number>();
+        let nextSnapId = 1;
+        let releaseCalls = 0;
+        const mockGpu: WgpuPresenterLike = {
+            renderer_name: () => "wgpu-webgl",
+            clear_resources: () => activeSnaps.clear(),
+            snapshot_resources: () => {
+                const id = nextSnapId++;
+                activeSnaps.add(id);
+                return id;
+            },
+            restore_resources: (id) => activeSnaps.has(id),
+            release_snapshot: (id) => {
+                releaseCalls++;
+                activeSnaps.delete(id);
+            },
+            present_packet: () => {},
+        };
+
+        const ctrl = new DeterministicController();
+        try {
+            ctrl.attachGpuPresenter(mockGpu);
+            ctrl.configureDeterminism({
+                seed: 0x334455n,
+                startEpochMs: 1_715_000_000_000,
+                fixedFps: 30,
+                wasmLoader: makePerfWasmLoader(),
+            });
+            await ctrl.loadSwf(swfBytes);
+            ctrl.enableRollbackBuffer(5, 1);
+            for (let f = 0; f < 25; f++) {
+                ctrl.stepFrame([], { render: true, playAudio: false });
+            }
+            // Ring holds 5 slots + T0 baseline snapshot = at most 6 live GPU snapshots
+            assert.ok(
+                activeSnaps.size <= 6,
+                `GPU snapshot leak: ${activeSnaps.size} snapshots live for ring capacity 5`,
+            );
+            assert.ok(
+                releaseCalls >= 19,
+                `Expected >= 19 release_snapshot calls during eviction, got ${releaseCalls}`,
+            );
+            // Rollback & prune must also release pruned slots
+            await ctrl.rewindFrames(3);
+            assert.ok(
+                activeSnaps.size <= 6,
+                `GPU snapshot leak after rewind: ${activeSnaps.size} live`,
+            );
+            // Disabling rollback buffer must release all ring snapshots (leaving only T0)
+            ctrl.enableRollbackBuffer(0, 1);
+            assert.ok(
+                activeSnaps.size <= 1,
+                `Expected <= 1 live GPU snapshot after disabling rollback ring, got ${activeSnaps.size}`,
+            );
+        } finally {
+            ctrl.destroy();
+        }
+    });
+
+    it("worker mode skips full-heap hashing on stepLiveTick and preserves accumulator across in-flight ticks", async function () {
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/array_sort_random/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const createPair = (): {
+            mainPort: WorkerPortLike;
+            workerPort: WorkerPortLike;
+        } => {
+            const mainListeners = new Set<
+                (ev: MessageEvent | ErrorEvent) => void
+            >();
+            const workerListeners = new Set<
+                (ev: MessageEvent | ErrorEvent) => void
+            >();
+            const mainPort: WorkerPortLike = {
+                postMessage(msg: unknown) {
+                    queueMicrotask(() => {
+                        for (const fn of workerListeners) {
+                            fn({ data: msg } as MessageEvent);
+                        }
+                    });
+                },
+                addEventListener(type, fn) {
+                    if (type === "message") mainListeners.add(fn);
+                },
+                removeEventListener(type, fn) {
+                    if (type === "message") mainListeners.delete(fn);
+                },
+                terminate() {
+                    mainListeners.clear();
+                    workerListeners.clear();
+                },
+            };
+            const workerPort: WorkerPortLike = {
+                postMessage(msg: unknown) {
+                    queueMicrotask(() => {
+                        for (const fn of mainListeners) {
+                            fn({ data: msg } as MessageEvent);
+                        }
+                    });
+                },
+                addEventListener(type, fn) {
+                    if (type === "message") workerListeners.add(fn);
+                },
+                removeEventListener(type, fn) {
+                    if (type === "message") workerListeners.delete(fn);
+                },
+            };
+            return { mainPort, workerPort };
+        };
+
+        const g = globalThis as unknown as {
+            requestAnimationFrame?: (cb: (t: number) => void) => number;
+            cancelAnimationFrame?: (id: number) => void;
+        };
+        const origRaf = g.requestAnimationFrame;
+        const origCancel = g.cancelAnimationFrame;
+
+        const { mainPort, workerPort } = createPair();
+        const detachHost = attachDeterministicWorkerHost(workerPort, {
+            wasmLoader: makePerfWasmLoader(),
+        });
+        const client = new DeterministicWorkerClient({
+            workerFactory: () => mainPort,
+        });
+        try {
+            let nextRafId = 1;
+            const pending = new Map<number, (t: number) => void>();
+            g.requestAnimationFrame = (cb) => {
+                const id = nextRafId++;
+                pending.set(id, cb);
+                return id;
+            };
+            g.cancelAnimationFrame = (id) => {
+                pending.delete(id);
+            };
+
+            client.configureDeterminism({
+                seed: 0x998877n,
+                startEpochMs: 1_715_000_000_000,
+                fixedFps: 31,
+            });
+            await client.loadSwf(swfBytes);
+            const t0Hash = client.getStateHash();
+            const t0Logical = client.getLogicalStateHash();
+            client.startLiveLoop();
+
+            // Drive 30 rAF ticks at ~16.67ms each (~500ms -> ~15 game frames at 31 FPS),
+            // including back-to-back ticks while the previous worker tick is still in flight.
+            let now = performance.now();
+            for (let i = 0; i < 30; i++) {
+                now += i % 2 === 0 ? 16.2 : 17.1;
+                const entries = Array.from(pending.entries());
+                pending.clear();
+                for (const [, cb] of entries) {
+                    cb(now);
+                }
+                if (i % 3 !== 1) {
+                    await new Promise((r) => setTimeout(r, 2));
+                }
+            }
+            await new Promise((r) => setTimeout(r, 15));
+            // During live ticks, logical hash & frameIndex advance while expensive
+            // RAM stateHash stays untouched (no full-heap scan per live frame!)
+            assert.ok(
+                client.frameIndex >= 13 && client.frameIndex <= 17,
+                `Worker 31 FPS live loop advanced ${client.frameIndex} frames over ~500ms (expected 13..17; accumulator preserved across in-flight overlap)`,
+            );
+            assert.notStrictEqual(client.getLogicalStateHash(), t0Logical);
+            assert.strictEqual(
+                client.getStateHash(),
+                t0Hash,
+                "stepLiveTick must skip full-heap hashDirtyPages during live playback",
+            );
+
+            // Pausing triggers syncSnapshot -> refreshes exact RAM stateHash
+            client.stopLiveLoop();
+            await new Promise((r) => setTimeout(r, 20));
+            assert.notStrictEqual(
+                client.getStateHash(),
+                t0Hash,
+                "stopLiveLoop() must refresh exact RAM stateHash via syncSnapshot",
+            );
+        } finally {
+            client.destroy();
+            detachHost();
+            if (origRaf) g.requestAnimationFrame = origRaf;
+            else delete g.requestAnimationFrame;
+            if (origCancel) g.cancelAnimationFrame = origCancel;
+            else delete g.cancelAnimationFrame;
         }
     });
 });

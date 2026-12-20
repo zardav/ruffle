@@ -1165,6 +1165,13 @@ impl ShapeTessCache {
     }
 
     fn find_near_and_touch(&mut self, target_scale: f32) -> Option<ShapeHandle> {
+        // Fast path: most shapes render at the exact same scale every frame and sit at MRU slot.
+        if self.len > 0
+            && let Some((cached_scale, handle)) = &self.entries[self.len - 1]
+            && *cached_scale == target_scale
+        {
+            return Some(handle.clone());
+        }
         let mut best_index = None;
         let mut best_deviation = f32::INFINITY;
         for (index, entry) in self.entries[..self.len].iter().enumerate() {
@@ -1399,6 +1406,7 @@ fn build_command_list(
     scale_y: f32,
 ) -> CommandList {
     let mut out = CommandList::new();
+    out.commands.reserve(cmds.len());
     let scale_mat = Matrix::scale(scale_x, scale_y);
     for cmd in cmds {
         match cmd {
@@ -1514,7 +1522,6 @@ fn build_command_list(
 #[derive(Clone)]
 struct PresenterSnapshot {
     shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
-    shape_caches: BTreeMap<u32, ShapeTessCache>,
     bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
     hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
@@ -1537,8 +1544,18 @@ pub struct Rfd2WgpuPresenter {
     output_size: (u32, u32),
     scale_x: f32,
     scale_y: f32,
-    snapshots: BTreeMap<u32, PresenterSnapshot>,
+    resource_gen: u64,
+    last_snapshot: Option<(u64, Arc<PresenterSnapshot>)>,
+    snapshots: BTreeMap<u32, Arc<PresenterSnapshot>>,
     next_snapshot_id: u32,
+}
+
+impl Rfd2WgpuPresenter {
+    #[inline]
+    fn mark_resources_dirty(&mut self) {
+        self.resource_gen = self.resource_gen.wrapping_add(1);
+        self.last_snapshot = None;
+    }
 }
 
 #[wasm_bindgen]
@@ -1563,6 +1580,8 @@ impl Rfd2WgpuPresenter {
             output_size: (0, 0),
             scale_x: 1.0,
             scale_y: 1.0,
+            resource_gen: 1,
+            last_snapshot: None,
             snapshots: BTreeMap::new(),
             next_snapshot_id: 1,
         })
@@ -1580,6 +1599,7 @@ impl Rfd2WgpuPresenter {
         self.hi_dpi_caches.clear();
         self.dirty_vector_cache_ids.clear();
         self.snapshots.clear();
+        self.mark_resources_dirty();
     }
 
     pub fn snapshot_resources(&mut self) -> u32 {
@@ -1590,17 +1610,24 @@ impl Rfd2WgpuPresenter {
         {
             self.snapshots.remove(&oldest);
         }
-        self.snapshots.insert(
-            id,
-            PresenterSnapshot {
+        // Copy-on-write O(1) reuse when no GPU shapes/bitmaps/caches mutated since the
+        // previous rollback snapshot (99%+ of steady gameplay frames).
+        let snap = if let Some((snap_gen, ref cached)) = self.last_snapshot
+            && snap_gen == self.resource_gen
+        {
+            Arc::clone(cached)
+        } else {
+            let fresh = Arc::new(PresenterSnapshot {
                 shape_defs: self.shape_defs.clone(),
-                shape_caches: self.shape_caches.clone(),
                 bitmaps: self.bitmaps.clone(),
                 vector_caches: self.vector_caches.clone(),
                 hi_dpi_caches: self.hi_dpi_caches.clone(),
                 dirty_vector_cache_ids: self.dirty_vector_cache_ids.clone(),
-            },
-        );
+            });
+            self.last_snapshot = Some((self.resource_gen, Arc::clone(&fresh)));
+            fresh
+        };
+        self.snapshots.insert(id, snap);
         id
     }
 
@@ -1608,12 +1635,20 @@ impl Rfd2WgpuPresenter {
         let Some(snap) = self.snapshots.get(&snap_id).cloned() else {
             return false;
         };
-        self.shape_defs = snap.shape_defs;
-        self.shape_caches = snap.shape_caches;
-        self.bitmaps = snap.bitmaps;
-        self.vector_caches = snap.vector_caches;
-        self.hi_dpi_caches = snap.hi_dpi_caches;
-        self.dirty_vector_cache_ids = snap.dirty_vector_cache_ids;
+        let prev_shape_defs = std::mem::replace(&mut self.shape_defs, snap.shape_defs.clone());
+        // Preserve already-tessellated GPU shapes whose definitions did not change.
+        self.shape_caches.retain(|id, _| {
+            matches!(
+                (prev_shape_defs.get(id), self.shape_defs.get(id)),
+                (Some(old_def), Some(new_def)) if Arc::ptr_eq(old_def, new_def)
+            )
+        });
+        self.bitmaps = snap.bitmaps.clone();
+        self.vector_caches = snap.vector_caches.clone();
+        self.hi_dpi_caches = snap.hi_dpi_caches.clone();
+        self.dirty_vector_cache_ids = snap.dirty_vector_cache_ids.clone();
+        self.resource_gen = self.resource_gen.wrapping_add(1);
+        self.last_snapshot = Some((self.resource_gen, snap));
         true
     }
 
@@ -1630,6 +1665,16 @@ impl Rfd2WgpuPresenter {
     ) -> Result<(), JsValue> {
         let frame = decode_rfd2_packet(packet_bytes, !draw_canvas, &mut self.next_vc_seq)
             .map_err(|e| JsValue::from_str(&e))?;
+
+        let has_resource_mutation = !frame.freed_shapes.is_empty()
+            || !frame.freed_bitmaps.is_empty()
+            || !frame.dirty_bitmaps.is_empty()
+            || !frame.dirty_bitmap_rects.is_empty()
+            || !frame.dirty_shapes.is_empty()
+            || !frame.dirty_vector_caches.is_empty();
+        if has_resource_mutation {
+            self.mark_resources_dirty();
+        }
 
         for id in &frame.freed_shapes {
             self.shape_defs.remove(id);
@@ -1781,8 +1826,11 @@ impl Rfd2WgpuPresenter {
         if scale_changed {
             self.scale_x = scale_x;
             self.scale_y = scale_y;
-            for &id in self.vector_caches.keys() {
-                self.dirty_vector_cache_ids.insert(id);
+            if !self.vector_caches.is_empty() {
+                self.mark_resources_dirty();
+                for &id in self.vector_caches.keys() {
+                    self.dirty_vector_cache_ids.insert(id);
+                }
             }
         }
 
@@ -1792,6 +1840,9 @@ impl Rfd2WgpuPresenter {
             .iter()
             .filter_map(|id| self.vector_caches.get(id).map(|vc| (vc.seq, *id)))
             .collect();
+        if !dirty_vcs.is_empty() {
+            self.mark_resources_dirty();
+        }
         dirty_vcs.sort_by_key(|&(seq, _)| seq);
         self.dirty_vector_cache_ids.clear();
 

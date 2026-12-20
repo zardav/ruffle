@@ -41,7 +41,7 @@ function hasCommand(cmd: string): boolean {
     }
 }
 
-const profile = process.env["DET_VM_PROFILE"] ?? "release";
+const profile = process.env["DET_VM_PROFILE"] ?? "det-vm-wasm";
 const cargoArgs = [
     "build",
     "--package",
@@ -87,12 +87,12 @@ const outJs = path.join(outDir, "ruffle_det_vm.js");
 const jsSource = readFileSync(outJs, "utf8");
 const outWasm = path.join(outDir, "ruffle_det_vm_bg.wasm");
 if (process.env["SKIP_WASM_OPT"] !== "1" && hasCommand("wasm-opt")) {
-    // Use speed-oriented `-O` (matching upstream build_wasm.ts) rather than `-Oz`
-    // so hot AVM1/AVM2 interpreter loops match upstream Ruffle throughput.
+    // Use speed-oriented `-O3` (deterministic IEEE-754 optimizations only; no fast-math)
+    // so hot AVM1/AVM2 interpreter and sync mixer loops match/beat upstream throughput.
     run(
         "wasm-opt",
         [
-            "-O",
+            "-O3",
             "--enable-bulk-memory",
             "--enable-nontrapping-float-to-int",
             "--enable-sign-ext",

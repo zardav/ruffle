@@ -346,7 +346,11 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     ) {
                         const oldest = this.#remoteSnapshots.keys().next();
                         if (!oldest.done) {
+                            const evictedSnap = this.#remoteSnapshots.get(
+                                oldest.value,
+                            );
                             this.#remoteSnapshots.delete(oldest.value);
+                            this.#bridge.releaseResourceSnapshot(evictedSnap);
                         }
                     }
                     this.#remoteSnapshots.set(
@@ -359,6 +363,14 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     const snap = this.#remoteSnapshots.get(op.id);
                     if (snap) {
                         this.#bridge.restoreResources(snap);
+                    }
+                    break;
+                }
+                case "releaseSnapshot": {
+                    const snap = this.#remoteSnapshots.get(op.id);
+                    if (snap) {
+                        this.#remoteSnapshots.delete(op.id);
+                        this.#bridge.releaseResourceSnapshot(snap);
                     }
                     break;
                 }
@@ -1113,9 +1125,12 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                 return;
             }
 
+            const nonLiveRpcCount = Math.max(
+                0,
+                this.#activeRpcCount - (this.#liveStepInFlight ? 1 : 0),
+            );
             if (
-                this.#liveStepInFlight ||
-                this.#activeRpcCount > 0 ||
+                nonLiveRpcCount > 0 ||
                 (this.#isLazyAssetsEnabled() &&
                     this.#snapshot.hasPendingAssetRequests)
             ) {
@@ -1134,11 +1149,30 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                 const speed = isReplayActive
                     ? this.#snapshot.replayState.speed
                     : this.#snapshot.playbackSpeed;
-                this.#accumulatorMs += dt * speed;
-
+                const scaledDt = dt * speed;
                 const maxSteps = Math.min(64, Math.max(1, Math.ceil(speed * 4)));
+                // Preserve elapsed wall-clock debt while a live worker tick is in flight
+                // instead of wiping `#accumulatorMs = 0` (which caused slow-motion stutter
+                // whenever a worker step overlapped an rAF boundary).
+                if (this.#liveStepInFlight) {
+                    this.#accumulatorMs = Math.min(
+                        frameMs * maxSteps,
+                        this.#accumulatorMs + scaledDt,
+                    );
+                    this.#rafId = requestAnimationFrame(tick);
+                    return;
+                }
+                this.#accumulatorMs += scaledDt;
+                const earlyFrameTolerance = Math.max(
+                    0,
+                    Math.min(scaledDt, frameMs) * 0.5,
+                );
+
                 let steps = 0;
-                while (this.#accumulatorMs >= frameMs && steps < maxSteps) {
+                while (
+                    this.#accumulatorMs + earlyFrameTolerance >= frameMs &&
+                    steps < maxSteps
+                ) {
                     this.#accumulatorMs -= frameMs;
                     steps++;
                 }

@@ -2525,26 +2525,34 @@ try {
     );
     const SMOOTHNESS_SWFS = [
         {
-            name: "visual/heavy_tesselation",
+            name: "visual/heavy_tesselation@60fps",
             url: "/swfs/visual/simple_shapes/heavy_tesselation/test.swf",
+            fixedFps: 60,
             rollbackInterval: 15,
         },
         {
-            name: "shumway/acid-blend",
+            name: "visual/heavy_tesselation@31fps",
+            url: "/swfs/visual/simple_shapes/heavy_tesselation/test.swf",
+            fixedFps: 31,
+            rollbackInterval: 15,
+        },
+        {
+            name: "shumway/acid-blend@60fps",
             url: "/swfs/from_shumway/acid/acid-blend/test.swf",
+            fixedFps: 60,
             rollbackInterval: 15,
         },
         {
-            name: "audio/stream_incomplete_loop",
+            name: "audio/stream_incomplete_loop@60fps",
             url: "/swfs/audio/stream_incomplete_loop/test.swf",
+            fixedFps: 60,
             rollbackInterval: 2,
         },
     ];
-
     for (const swf of SMOOTHNESS_SWFS) {
         const bench = await runInBrowser(primaryEngine, "/", async (page) => {
             return await page.evaluate(
-                async ({ swfUrl, rollbackInterval }) => {
+                async ({ swfUrl, fixedFps, rollbackInterval }) => {
                     const percentile = (sorted, pct) => {
                         if (sorted.length === 0) return 0;
                         const idx = Math.min(
@@ -2553,13 +2561,11 @@ try {
                         );
                         return sorted[idx];
                     };
-
                     const measureRafWindow = async (
                         warmupMs,
                         windowMs,
                         onTick,
                     ) => {
-                        // Warmup window so JIT + initial Path2D/bitmap caches settle
                         await new Promise((resolve) => {
                             const start = performance.now();
                             const step = (now) => {
@@ -2571,7 +2577,6 @@ try {
                             };
                             requestAnimationFrame(step);
                         });
-
                         const deltas = [];
                         const startWall = performance.now();
                         let lastTs = startWall;
@@ -2580,7 +2585,7 @@ try {
                                 const dt = now - lastTs;
                                 lastTs = now;
                                 deltas.push(dt);
-                                if (onTick) onTick(now);
+                                if (onTick) onTick(now, dt);
                                 if (
                                     (now - startWall >= windowMs &&
                                         deltas.length >= 25) ||
@@ -2604,30 +2609,30 @@ try {
                             achievedFps: (deltas.length * 1000) / elapsedMs,
                             p50Ms: percentile(sorted, 0.5),
                             p95Ms: percentile(sorted, 0.95),
+                            p99Ms: percentile(sorted, 0.99),
                             maxMs: sorted[sorted.length - 1] ?? 0,
+                            longFrames34Ms: deltas.filter((d) => d > 34).length,
                             longFrames50Ms: deltas.filter((d) => d > 50).length,
                         };
                     };
 
                     const mount = document.getElementById("mount");
 
-                    // Mode A: Upstream Standard <ruffle-player>
+                    // Mode A: Standard upstream <ruffle-player> (non-deterministic baseline)
                     mount.innerHTML = "";
-                    const up = window.RufflePlayer.newest().createPlayer();
-                    up.id = "stage";
-                    mount.appendChild(up);
-                    await up.load({
+                    const upstream = window.RufflePlayer.newest().createPlayer();
+                    upstream.id = "stage";
+                    mount.appendChild(upstream);
+                    await upstream.load({
                         url: swfUrl,
                         autoplay: "on",
                         unmuteOverlay: "hidden",
                         splashScreen: false,
-                        warnOnUnsupportedContent: false,
                     });
-                    if (typeof up.play === "function") up.play();
                     const upstreamStats = await measureRafWindow(350, 1400);
-                    up.remove();
+                    upstream.remove();
 
-                    // Mode B: Deterministic <ruffle-player> live playback (default)
+                    // Mode B: Deterministic <ruffle-player> (clean main-thread live play)
                     mount.innerHTML = "";
                     const det = window.RufflePlayer.newest().createPlayer();
                     det.id = "stage";
@@ -2635,7 +2640,7 @@ try {
                     det.configureDeterminism({
                         seed: 0x5544332211n,
                         startEpochMs: 1_715_000_000_000,
-                        fixedFps: 60,
+                        fixedFps,
                     });
                     await det.load({
                         url: swfUrl,
@@ -2644,14 +2649,67 @@ try {
                         splashScreen: false,
                     });
                     det.play();
-                    const detStartFrame = det.getFrameIndex();
-                    const detLiveStats = await measureRafWindow(350, 1400);
+                    let prevLiveFrame = det.getFrameIndex();
+                    const stepsPerRaf = [];
+                    const detStartFrame = prevLiveFrame;
+                    const detLiveStats = await measureRafWindow(
+                        350,
+                        1400,
+                        () => {
+                            const cur = det.getFrameIndex();
+                            stepsPerRaf.push(Math.max(0, cur - prevLiveFrame));
+                            prevLiveFrame = cur;
+                        },
+                    );
                     const detFramesAdvanced =
                         det.getFrameIndex() - detStartFrame;
                     det.remove();
 
-                    // Mode C: Deterministic <ruffle-player> with live rollback buffer
-                    // + periodic getStateHash() every 250ms (real webapp / netplay HUD load)
+                    const cadenceDoubleTicks = stepsPerRaf.filter(
+                        (s) => s >= 2,
+                    ).length;
+                    let maxZeroStreak = 0;
+                    let curZeroStreak = 0;
+                    for (const s of stepsPerRaf) {
+                        if (s === 0) {
+                            curZeroStreak++;
+                            if (curZeroStreak > maxZeroStreak) {
+                                maxZeroStreak = curZeroStreak;
+                            }
+                        } else {
+                            curZeroStreak = 0;
+                        }
+                    }
+
+                    // Mode C: Deterministic <ruffle-player> with Dedicated Web Worker (worker: true)
+                    // + live rollback buffer (off-main-thread execution!)
+                    mount.innerHTML = "";
+                    const detWorker = window.RufflePlayer.newest().createPlayer();
+                    detWorker.id = "stage";
+                    mount.appendChild(detWorker);
+                    detWorker.configureDeterminism({
+                        seed: 0x5544332211n,
+                        startEpochMs: 1_715_000_000_000,
+                        fixedFps,
+                        worker: true,
+                    });
+                    await detWorker.load({
+                        url: swfUrl,
+                        autoplay: "on",
+                        unmuteOverlay: "hidden",
+                        splashScreen: false,
+                    });
+                    detWorker.enableRollbackBuffer(180, rollbackInterval);
+                    detWorker.play();
+                    const workerStartFrame = detWorker.getFrameIndex();
+                    const detWorkerStats = await measureRafWindow(350, 1400);
+                    const workerFramesAdvanced =
+                        detWorker.getFrameIndex() - workerStartFrame;
+                    detWorker.pause();
+                    detWorker.remove();
+
+                    // Mode D: Main-thread Deterministic <ruffle-player> with live rollback buffer
+                    // + periodic getLogicalStateHash() (100ms) + getStateHash() (250ms)
                     mount.innerHTML = "";
                     const detRb = window.RufflePlayer.newest().createPlayer();
                     detRb.id = "stage";
@@ -2659,7 +2717,7 @@ try {
                     detRb.configureDeterminism({
                         seed: 0x5544332211n,
                         startEpochMs: 1_715_000_000_000,
-                        fixedFps: 60,
+                        fixedFps,
                     });
                     await detRb.load({
                         url: swfUrl,
@@ -2670,12 +2728,20 @@ try {
                     detRb.enableRollbackBuffer(180, rollbackInterval);
                     detRb.play();
                     const hashDurations = [];
+                    const logicalDurations = [];
                     let lastHashAt = performance.now();
+                    let lastLogicalAt = lastHashAt;
                     const rbStartFrame = detRb.getFrameIndex();
                     const detRbStats = await measureRafWindow(
                         350,
                         1400,
                         (now) => {
+                            if (now - lastLogicalAt >= 100) {
+                                lastLogicalAt = now;
+                                const l0 = performance.now();
+                                detRb.getLogicalStateHash();
+                                logicalDurations.push(performance.now() - l0);
+                            }
                             if (now - lastHashAt >= 250) {
                                 lastHashAt = now;
                                 const h0 = performance.now();
@@ -2688,7 +2754,7 @@ try {
                         detRb.getFrameIndex() - rbStartFrame;
                     detRb.pause();
 
-                    // Mode D: Synchronous step+render+rollback throughput (60 frames, interval=2)
+                    // Mode E: Synchronous step+render+rollback throughput (60 frames, interval=2)
                     detRb.enableRollbackBuffer(60, 2);
                     const stepStart = performance.now();
                     for (let i = 0; i < 60; i++) {
@@ -2700,11 +2766,21 @@ try {
                     detRb.remove();
 
                     const sortedHash = [...hashDurations].sort((a, b) => a - b);
+                    const sortedLogical = [...logicalDurations].sort(
+                        (a, b) => a - b,
+                    );
                     return {
                         upstream: upstreamStats,
                         detLive: {
                             ...detLiveStats,
                             framesAdvanced: detFramesAdvanced,
+                            cadenceDoubleTicks,
+                            cadenceSamples: stepsPerRaf.length,
+                            maxZeroStreak,
+                        },
+                        detWorker: {
+                            ...detWorkerStats,
+                            framesAdvanced: workerFramesAdvanced,
                         },
                         detRbHash: {
                             ...detRbStats,
@@ -2713,6 +2789,7 @@ try {
                             p95HashMs: percentile(sortedHash, 0.95),
                             maxHashMs:
                                 sortedHash[sortedHash.length - 1] ?? 0,
+                            p95LogicalMs: percentile(sortedLogical, 0.95),
                         },
                         avgStepAndPresentMs,
                         rollbackRingBytes: memStats.rollbackRingBytes,
@@ -2720,74 +2797,125 @@ try {
                 },
                 {
                     swfUrl: swf.url,
+                    fixedFps: swf.fixedFps,
                     rollbackInterval: swf.rollbackInterval,
                 },
             );
         });
+        console.log(
+            `  [${swf.name}] upstream:   fps=${bench.upstream.achievedFps.toFixed(1)}, p50=${bench.upstream.p50Ms.toFixed(1)}ms, p95=${bench.upstream.p95Ms.toFixed(1)}ms, p99=${bench.upstream.p99Ms.toFixed(1)}ms, max=${bench.upstream.maxMs.toFixed(1)}ms, >50ms=${bench.upstream.longFrames50Ms}`,
+        );
+        console.log(
+            `  [${swf.name}] det-live:   fps=${bench.detLive.achievedFps.toFixed(1)}, p50=${bench.detLive.p50Ms.toFixed(1)}ms, p95=${bench.detLive.p95Ms.toFixed(1)}ms, p99=${bench.detLive.p99Ms.toFixed(1)}ms, max=${bench.detLive.maxMs.toFixed(1)}ms, >50ms=${bench.detLive.longFrames50Ms} (steps=${bench.detLive.framesAdvanced}, 2xTicks=${bench.detLive.cadenceDoubleTicks}/${bench.detLive.cadenceSamples}, maxZeroStreak=${bench.detLive.maxZeroStreak})`,
+        );
+        console.log(
+            `  [${swf.name}] det-worker: fps=${bench.detWorker.achievedFps.toFixed(1)}, p50=${bench.detWorker.p50Ms.toFixed(1)}ms, p95=${bench.detWorker.p95Ms.toFixed(1)}ms, p99=${bench.detWorker.p99Ms.toFixed(1)}ms, max=${bench.detWorker.maxMs.toFixed(1)}ms, >50ms=${bench.detWorker.longFrames50Ms} (steps=${bench.detWorker.framesAdvanced})`,
+        );
+        console.log(
+            `  [${swf.name}] det+rb+h:   fps=${bench.detRbHash.achievedFps.toFixed(1)}, p50=${bench.detRbHash.p50Ms.toFixed(1)}ms, p95=${bench.detRbHash.p95Ms.toFixed(1)}ms, max=${bench.detRbHash.maxMs.toFixed(1)}ms (steps=${bench.detRbHash.framesAdvanced}, logP95=${bench.detRbHash.p95LogicalMs.toFixed(2)}ms, hashP95=${bench.detRbHash.p95HashMs.toFixed(1)}ms, step+draw(int=2)=${bench.avgStepAndPresentMs.toFixed(2)}ms/f, ring=${(bench.rollbackRingBytes / 1024).toFixed(0)}KB)`,
+        );
 
-        console.log(
-            `  [${swf.name}] upstream:  fps=${bench.upstream.achievedFps.toFixed(1)}, p50=${bench.upstream.p50Ms.toFixed(1)}ms, p95=${bench.upstream.p95Ms.toFixed(1)}ms, max=${bench.upstream.maxMs.toFixed(1)}ms`,
-        );
-        console.log(
-            `  [${swf.name}] det-live:  fps=${bench.detLive.achievedFps.toFixed(1)}, p50=${bench.detLive.p50Ms.toFixed(1)}ms, p95=${bench.detLive.p95Ms.toFixed(1)}ms, max=${bench.detLive.maxMs.toFixed(1)}ms (steps=${bench.detLive.framesAdvanced})`,
-        );
-        console.log(
-            `  [${swf.name}] det+rb+h:  fps=${bench.detRbHash.achievedFps.toFixed(1)}, p50=${bench.detRbHash.p50Ms.toFixed(1)}ms, p95=${bench.detRbHash.p95Ms.toFixed(1)}ms, max=${bench.detRbHash.maxMs.toFixed(1)}ms (steps=${bench.detRbHash.framesAdvanced}, hashP95=${bench.detRbHash.p95HashMs.toFixed(1)}ms, hashMax=${bench.detRbHash.maxHashMs.toFixed(1)}ms, step+draw(int=2)=${bench.avgStepAndPresentMs.toFixed(2)}ms/f, ring=${(bench.rollbackRingBytes / 1024).toFixed(0)}KB)`,
-        );
-
-        // Hard smoothness & upstream parity assertions (catch jank/slowdowns in CI!)
-        assert.ok(
-            bench.detLive.framesAdvanced >= 25,
-            `${swf.name}: det-live barely advanced (${bench.detLive.framesAdvanced} frames in 1.4s)`,
+        // Strict smoothness, frame-pacing & upstream parity assertions (catch jank/lag in CI!)
+        const minExpectedFrames = Math.max(
+            20,
+            Math.floor(swf.fixedFps * 0.55),
         );
         assert.ok(
-            bench.detRbHash.framesAdvanced >= 25,
-            `${swf.name}: det+rb+hash barely advanced (${bench.detRbHash.framesAdvanced} frames in 1.4s)`,
+            bench.detLive.framesAdvanced >= minExpectedFrames,
+            `${swf.name}: det-live barely advanced (${bench.detLive.framesAdvanced} frames in 1.4s; expected >= ${minExpectedFrames})`,
         );
         assert.ok(
-            bench.detLive.achievedFps >= bench.upstream.achievedFps * 0.65,
-            `${swf.name}: det-live FPS (${bench.detLive.achievedFps.toFixed(1)}) fell behind upstream (${bench.upstream.achievedFps.toFixed(1)})`,
+            bench.detWorker.framesAdvanced >= minExpectedFrames,
+            `${swf.name}: det-worker barely advanced (${bench.detWorker.framesAdvanced} frames in 1.4s; expected >= ${minExpectedFrames})`,
         );
         assert.ok(
-            bench.detRbHash.achievedFps >= bench.upstream.achievedFps * 0.65,
-            `${swf.name}: det+rb+hash FPS (${bench.detRbHash.achievedFps.toFixed(1)}) fell behind upstream (${bench.upstream.achievedFps.toFixed(1)})`,
+            bench.detRbHash.framesAdvanced >= minExpectedFrames,
+            `${swf.name}: det+rb+hash barely advanced (${bench.detRbHash.framesAdvanced} frames in 1.4s; expected >= ${minExpectedFrames})`,
         );
-        const p95BudgetLive = Math.max(bench.upstream.p95Ms * 2.0 + 18, 50);
-        const p95BudgetRb = Math.max(bench.upstream.p95Ms * 2.2 + 20, 55);
+        assert.ok(
+            bench.detLive.achievedFps >= bench.upstream.achievedFps * 0.80,
+            `${swf.name}: det-live FPS (${bench.detLive.achievedFps.toFixed(1)}) fell behind strict 0.80x upstream parity (${bench.upstream.achievedFps.toFixed(1)})`,
+        );
+        assert.ok(
+            bench.detWorker.achievedFps >= bench.upstream.achievedFps * 0.85,
+            `${swf.name}: det-worker FPS (${bench.detWorker.achievedFps.toFixed(1)}) fell behind strict 0.85x upstream parity (${bench.upstream.achievedFps.toFixed(1)})`,
+        );
+        assert.ok(
+            bench.detRbHash.achievedFps >= bench.upstream.achievedFps * 0.75,
+            `${swf.name}: det+rb+hash FPS (${bench.detRbHash.achievedFps.toFixed(1)}) fell behind strict 0.75x upstream parity (${bench.upstream.achievedFps.toFixed(1)})`,
+        );
+        const p95BudgetLive = Math.max(bench.upstream.p95Ms * 1.6 + 10, 34);
+        const p95BudgetWorker = Math.max(bench.upstream.p95Ms * 1.5 + 8, 30);
+        const p95BudgetRb = Math.max(bench.upstream.p95Ms * 1.8 + 12, 40);
         assert.ok(
             bench.detLive.p95Ms <= p95BudgetLive,
-            `${swf.name}: det-live p95 frame delta (${bench.detLive.p95Ms.toFixed(1)}ms) exceeded upstream parity budget (${p95BudgetLive.toFixed(1)}ms; upstream=${bench.upstream.p95Ms.toFixed(1)}ms)`,
+            `${swf.name}: det-live p95 frame delta (${bench.detLive.p95Ms.toFixed(1)}ms) exceeded strict parity budget (${p95BudgetLive.toFixed(1)}ms; upstream=${bench.upstream.p95Ms.toFixed(1)}ms)`,
+        );
+        assert.ok(
+            bench.detWorker.p95Ms <= p95BudgetWorker,
+            `${swf.name}: det-worker p95 frame delta (${bench.detWorker.p95Ms.toFixed(1)}ms) exceeded strict parity budget (${p95BudgetWorker.toFixed(1)}ms; upstream=${bench.upstream.p95Ms.toFixed(1)}ms)`,
         );
         assert.ok(
             bench.detRbHash.p95Ms <= p95BudgetRb,
-            `${swf.name}: det+rb+hash p95 frame delta (${bench.detRbHash.p95Ms.toFixed(1)}ms) exceeded upstream parity budget (${p95BudgetRb.toFixed(1)}ms; upstream=${bench.upstream.p95Ms.toFixed(1)}ms)`,
+            `${swf.name}: det+rb+hash p95 frame delta (${bench.detRbHash.p95Ms.toFixed(1)}ms) exceeded strict parity budget (${p95BudgetRb.toFixed(1)}ms; upstream=${bench.upstream.p95Ms.toFixed(1)}ms)`,
         );
-        const maxBudgetLive = Math.max(bench.upstream.maxMs * 2.5 + 60, 160);
-        const maxBudgetRb = Math.max(bench.upstream.maxMs * 2.5 + 80, 180);
+        const maxBudgetLive = Math.max(bench.upstream.maxMs * 2.0 + 40, 120);
+        const maxBudgetWorker = Math.max(bench.upstream.maxMs * 2.0 + 35, 110);
+        const maxBudgetRb = Math.max(bench.upstream.maxMs * 2.2 + 50, 140);
         assert.ok(
             bench.detLive.maxMs <= maxBudgetLive,
-            `${swf.name}: det-live max frame spike (${bench.detLive.maxMs.toFixed(1)}ms) exceeded budget (${maxBudgetLive.toFixed(1)}ms)`,
+            `${swf.name}: det-live max frame spike (${bench.detLive.maxMs.toFixed(1)}ms) exceeded strict budget (${maxBudgetLive.toFixed(1)}ms)`,
+        );
+        assert.ok(
+            bench.detWorker.maxMs <= maxBudgetWorker,
+            `${swf.name}: det-worker max frame spike (${bench.detWorker.maxMs.toFixed(1)}ms) exceeded strict budget (${maxBudgetWorker.toFixed(1)}ms)`,
         );
         assert.ok(
             bench.detRbHash.maxMs <= maxBudgetRb,
-            `${swf.name}: det+rb+hash max frame spike (${bench.detRbHash.maxMs.toFixed(1)}ms) exceeded budget (${maxBudgetRb.toFixed(1)}ms)`,
+            `${swf.name}: det+rb+hash max frame spike (${bench.detRbHash.maxMs.toFixed(1)}ms) exceeded strict budget (${maxBudgetRb.toFixed(1)}ms)`,
         );
+        assert.ok(
+            bench.detLive.longFrames50Ms <= bench.upstream.longFrames50Ms + 3,
+            `${swf.name}: det-live had ${bench.detLive.longFrames50Ms} >50ms jank frames (upstream=${bench.upstream.longFrames50Ms})`,
+        );
+        assert.ok(
+            bench.detWorker.longFrames50Ms <= bench.upstream.longFrames50Ms + 3,
+            `${swf.name}: det-worker had ${bench.detWorker.longFrames50Ms} >50ms jank frames (upstream=${bench.upstream.longFrames50Ms})`,
+        );
+        // Cadence judder gate: when running smoothly at 60 FPS on a 60Hz compositor,
+        // early_frame_tolerance must prevent chronic 0-step/2-step alternating stutter.
+        if (
+            swf.fixedFps === 60 &&
+            bench.detLive.achievedFps >= 50 &&
+            bench.detLive.cadenceSamples >= 30
+        ) {
+            const doubleRatio =
+                bench.detLive.cadenceDoubleTicks / bench.detLive.cadenceSamples;
+            assert.ok(
+                doubleRatio < 0.2,
+                `${swf.name}: det-live suffered 0/2 alternating pacing judder (${bench.detLive.cadenceDoubleTicks}/${bench.detLive.cadenceSamples} = ${(doubleRatio * 100).toFixed(1)}% double-step ticks)`,
+            );
+        }
         assert.ok(
             bench.detRbHash.hashCalls >= 3,
             `${swf.name}: expected >= 3 getStateHash() polls during smoothness window`,
         );
         assert.ok(
-            bench.detRbHash.p95HashMs < 40,
-            `${swf.name}: getStateHash() p95 latency (${bench.detRbHash.p95HashMs.toFixed(1)}ms) exceeded 40ms budget`,
+            bench.detRbHash.p95LogicalMs < 2,
+            `${swf.name}: getLogicalStateHash() p95 latency (${bench.detRbHash.p95LogicalMs.toFixed(2)}ms) exceeded 2ms budget`,
         );
         assert.ok(
-            bench.detRbHash.maxHashMs < 80,
-            `${swf.name}: getStateHash() max latency (${bench.detRbHash.maxHashMs.toFixed(1)}ms) exceeded 80ms budget`,
+            bench.detRbHash.p95HashMs < 25,
+            `${swf.name}: getStateHash() p95 latency (${bench.detRbHash.p95HashMs.toFixed(1)}ms) exceeded 25ms budget`,
         );
-        const stepBudgetMs = Math.max(bench.upstream.p50Ms * 1.15 + 10, 28);
+        assert.ok(
+            bench.detRbHash.maxHashMs < 60,
+            `${swf.name}: getStateHash() max latency (${bench.detRbHash.maxHashMs.toFixed(1)}ms) exceeded 60ms budget`,
+        );
+        const stepBudgetMs = Math.max(bench.upstream.p50Ms * 1.1 + 8, 22);
         assert.ok(
             bench.avgStepAndPresentMs < stepBudgetMs,
-            `${swf.name}: sync step+present+rollback(interval=2) took ${bench.avgStepAndPresentMs.toFixed(2)}ms/frame (upstream parity budget < ${stepBudgetMs.toFixed(1)}ms; upstream p50=${bench.upstream.p50Ms.toFixed(1)}ms)`,
+            `${swf.name}: sync step+present+rollback(interval=2) took ${bench.avgStepAndPresentMs.toFixed(2)}ms/frame (strict upstream parity budget < ${stepBudgetMs.toFixed(1)}ms; upstream p50=${bench.upstream.p50Ms.toFixed(1)}ms)`,
         );
     }
 

@@ -439,9 +439,11 @@ export function attachDeterministicWorkerHost(
                         stepCount,
                         playAudio,
                     );
-                    includeHeavyStats =
-                        controller.getInternalWasmHeapBytes() <=
-                        LIVE_TICK_HEAVY_STATS_HEAP_LIMIT;
+                    // Never run full linear-memory dirty-page scans / xxHash64 on live
+                    // rAF playback ticks (saves 5-15 ms/frame on real games like Orbox 2).
+                    // Exact `stateHash` and `dirtyPageCount` remain fresh on pause (`syncSnapshot`),
+                    // `stepFrameAsync`, `saveStateDelta`, `loadStateDelta`, `rollback`, etc.
+                    includeHeavyStats = false;
                     includeRecordedEvents = liveInputs.length > 0;
                     break;
                 }

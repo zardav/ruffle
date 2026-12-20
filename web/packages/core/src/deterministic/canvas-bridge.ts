@@ -248,6 +248,225 @@ export interface DecodeFramePacketOptions {
     skipCch1?: boolean | undefined;
 }
 
+export interface DecodedFramePacketMeta {
+    width: number;
+    height: number;
+    clear: ProxyColor;
+    frameIndex: number;
+    renderDigest: bigint;
+    audioDigest: bigint;
+    pcmInterleaved: Float32Array;
+}
+
+/**
+ * Zero-allocation fast path for GPU-presented frames (`Rfd2WgpuPresenter`):
+ * extracts header metadata, digests, and optional PCM audio without parsing
+ * freed/dirty shape or bitmap JS objects (which Rust decodes directly).
+ */
+export function decodeFramePacketMetaAndPcm(
+    packet: Uint8Array,
+    wantPcm: boolean,
+): DecodedFramePacketMeta {
+    const len = packet.byteLength;
+    if (len < 36) {
+        throw new Error("Frame packet too short");
+    }
+    if (
+        packet[0] !== 0x52 ||
+        packet[1] !== 0x46 ||
+        packet[2] !== 0x44 ||
+        packet[3] !== 0x32
+    ) {
+        throw new Error("Invalid frame packet magic (expected RFD2)");
+    }
+    const view = new DataView(packet.buffer, packet.byteOffset, len);
+    const width = view.getUint32(4, true);
+    const height = view.getUint32(8, true);
+    const clear: ProxyColor = {
+        r: packet[12]!,
+        g: packet[13]!,
+        b: packet[14]!,
+        a: packet[15]!,
+    };
+    const frameIndex = view.getUint32(16, true);
+    const renderDigest = view.getBigUint64(20, true);
+    const audioDigest = view.getBigUint64(28, true);
+
+    if (!wantPcm) {
+        return {
+            width,
+            height,
+            clear,
+            frameIndex,
+            renderDigest,
+            audioDigest,
+            pcmInterleaved: EMPTY_PCM,
+        };
+    }
+
+    let pos = 36;
+    const ensure = (n: number): void => {
+        if (n < 0 || pos + n > len) {
+            throw new Error(
+                `Truncated RFD2 frame packet (need ${n} bytes at offset ${pos}/${len})`,
+            );
+        }
+    };
+    const readU8 = (): number => {
+        ensure(1);
+        return packet[pos++]!;
+    };
+    const readU16 = (): number => {
+        ensure(2);
+        const v = view.getUint16(pos, true);
+        pos += 2;
+        return v;
+    };
+    const readU32 = (): number => {
+        ensure(4);
+        const v = view.getUint32(pos, true);
+        pos += 4;
+        return v;
+    };
+    const skipFillStyle = (): void => {
+        const kind = readU8();
+        if (kind === 0) {
+            ensure(4);
+            pos += 4;
+        } else if (kind === 1) {
+            ensure(25);
+            pos += 25;
+            const stopCount = readU16();
+            const stopBytes = stopCount * 8;
+            ensure(stopBytes);
+            pos += stopBytes;
+        } else if (kind === 2) {
+            ensure(29);
+            pos += 29;
+            const stopCount = readU16();
+            const stopBytes = stopCount * 8;
+            ensure(stopBytes);
+            pos += stopBytes;
+        } else if (kind === 3) {
+            ensure(29);
+            pos += 29;
+        }
+    };
+    const skipOps = (): void => {
+        const count = readU32();
+        if (count > len - pos) {
+            throw new Error(`RFD2 op count ${count} exceeds remaining bytes`);
+        }
+        for (let i = 0; i < count; i++) {
+            const opKind = readU8();
+            const skipBytes =
+                opKind === 0 || opKind === 1 ? 8 : opKind === 2 ? 16 : 24;
+            ensure(skipBytes);
+            pos += skipBytes;
+        }
+    };
+
+    const freedShapeCount = readU32();
+    const freedShapeBytes = freedShapeCount * 4;
+    ensure(freedShapeBytes);
+    pos += freedShapeBytes;
+
+    const freedBitmapCount = readU32();
+    const freedBitmapBytes = freedBitmapCount * 4;
+    ensure(freedBitmapBytes);
+    pos += freedBitmapBytes;
+
+    const dirtyShapeCount = readU32();
+    if (dirtyShapeCount * 8 > len - pos) {
+        throw new Error(`RFD2 dirtyShapeCount ${dirtyShapeCount} out of bounds`);
+    }
+    for (let i = 0; i < dirtyShapeCount; i++) {
+        ensure(8);
+        pos += 4; // id
+        const pathCount = readU32();
+        if (pathCount > len - pos) {
+            throw new Error(`RFD2 pathCount ${pathCount} out of bounds`);
+        }
+        for (let p = 0; p < pathCount; p++) {
+            const kind = readU8();
+            if (kind === 0) {
+                ensure(1);
+                pos += 1; // even_odd
+            } else {
+                ensure(11);
+                pos += 11; // stroke_width(4) + cap(1) + join(1) + miter(4) + closed(1)
+            }
+            skipFillStyle();
+            skipOps();
+        }
+    }
+
+    const dirtyBitmapCount = readU32();
+    if (dirtyBitmapCount * 16 > len - pos) {
+        throw new Error(`RFD2 dirtyBitmapCount ${dirtyBitmapCount} out of bounds`);
+    }
+    for (let i = 0; i < dirtyBitmapCount; i++) {
+        ensure(16);
+        pos += 12; // id, bw, bh
+        const rgbaLen = readU32();
+        ensure(rgbaLen);
+        pos += rgbaLen;
+    }
+
+    const cmdBytesLen = readU32();
+    ensure(cmdBytesLen);
+    pos += cmdBytesLen;
+
+    const pcmCount = readU32();
+    const pcmByteLen = pcmCount * 4;
+    ensure(pcmByteLen);
+    let pcmInterleaved: Float32Array = EMPTY_PCM;
+    if (pcmCount > 0) {
+        if (((packet.byteOffset + pos) & 3) === 0) {
+            const pcmView = new Float32Array(
+                packet.buffer,
+                packet.byteOffset + pos,
+                pcmCount,
+            );
+            let nonZero = false;
+            for (let i = 0; i < pcmCount; i++) {
+                if (pcmView[i] !== 0) {
+                    nonZero = true;
+                    break;
+                }
+            }
+            if (nonZero) {
+                pcmInterleaved = pcmView;
+            }
+        } else {
+            let nonZero = false;
+            for (let i = 0; i < pcmCount; i++) {
+                if (view.getFloat32(pos + (i << 2), true) !== 0) {
+                    nonZero = true;
+                    break;
+                }
+            }
+            if (nonZero) {
+                const copy = new Float32Array(pcmCount);
+                for (let i = 0; i < pcmCount; i++) {
+                    copy[i] = view.getFloat32(pos + (i << 2), true);
+                }
+                pcmInterleaved = copy;
+            }
+        }
+    }
+
+    return {
+        width,
+        height,
+        clear,
+        frameIndex,
+        renderDigest,
+        audioDigest,
+        pcmInterleaved,
+    };
+}
+
 export function decodeFramePacket(
     packet: Uint8Array,
     options?: DecodeFramePacketOptions,
@@ -1573,6 +1792,7 @@ export type BridgeRemoteOp =
     | { op: "clear" }
     | { op: "snapshot"; id: number }
     | { op: "restore"; id: number }
+    | { op: "releaseSnapshot"; id: number }
     | {
           op: "present";
           packet: Uint8Array;
@@ -2469,6 +2689,28 @@ export class CanvasAudioBridge {
             : null;
     }
 
+    releaseResourceSnapshot(
+        snapshot: BridgeResourceSnapshot | null | undefined,
+    ): void {
+        if (!snapshot) {
+            return;
+        }
+        if (this.#remoteObserver && snapshot.remoteSnapshotId !== undefined) {
+            this.#remoteObserver({
+                op: "releaseSnapshot",
+                id: snapshot.remoteSnapshotId,
+            });
+            return;
+        }
+        if (
+            this.#gpuPresenter &&
+            snapshot.gpuSnapshotId !== undefined &&
+            typeof this.#gpuPresenter.release_snapshot === "function"
+        ) {
+            this.#gpuPresenter.release_snapshot(snapshot.gpuSnapshotId);
+        }
+    }
+
     rePresentLastPacket(): void {
         if (this.#remoteObserver) {
             this.#remoteObserver({ op: "rePresentLast" });
@@ -2635,30 +2877,26 @@ export class CanvasAudioBridge {
             this.#lastPacket = packetBytes;
         }
         const gpuPresenter = this.#gpuPresenter;
-        const shouldRenderCanvas2d =
-            gpuPresenter === null &&
-            drawCanvas &&
-            this.#canvas !== null &&
-            this.#ctx !== null;
-        const packet = decodeFramePacket(packetBytes, {
-            skipCommands: !shouldRenderCanvas2d,
-            skipCch1: gpuPresenter !== null,
-        });
-        this.#stageWidth = packet.width;
-        this.#stageHeight = packet.height;
-        this.#lastFrameDigests = {
-            frameIndex: packet.frameIndex,
-            renderDigest: formatHex64(packet.renderDigest),
-            audioDigest: formatHex64(packet.audioDigest),
-        };
-
         if (gpuPresenter !== null) {
+            const wantPcm =
+                playAudio &&
+                this.#volume > 0 &&
+                this.#audioCtx !== null &&
+                this.#audioCtx.state === "running";
+            const meta = decodeFramePacketMetaAndPcm(packetBytes, wantPcm);
+            this.#stageWidth = meta.width;
+            this.#stageHeight = meta.height;
+            this.#lastFrameDigests = {
+                frameIndex: meta.frameIndex,
+                renderDigest: formatHex64(meta.renderDigest),
+                audioDigest: formatHex64(meta.audioDigest),
+            };
             const shouldDrawGpu = drawCanvas && this.#canvas !== null;
             const backing = shouldDrawGpu
-                ? this.#computeBackingSize(packet.width, packet.height)
+                ? this.#computeBackingSize(meta.width, meta.height)
                 : {
-                      width: Math.max(1, packet.width),
-                      height: Math.max(1, packet.height),
+                      width: Math.max(1, meta.width),
+                      height: Math.max(1, meta.height),
                       scale: this.#renderScale,
                   };
             if (shouldDrawGpu) {
@@ -2672,7 +2910,42 @@ export class CanvasAudioBridge {
                 backing.height,
                 shouldDrawGpu,
             );
-        } else {
+            if (wantPcm && meta.pcmInterleaved.length > 0) {
+                this.#playPcm(meta.pcmInterleaved);
+            }
+            return {
+                width: meta.width,
+                height: meta.height,
+                clear: meta.clear,
+                frameIndex: meta.frameIndex,
+                renderDigest: meta.renderDigest,
+                audioDigest: meta.audioDigest,
+                freedShapeIds: [],
+                freedBitmapIds: [],
+                dirtyShapes: [],
+                dirtyBitmaps: [],
+                dirtyBitmapRects: [],
+                commands: [],
+                pcmInterleaved: meta.pcmInterleaved,
+                dirtyVectorCaches: [],
+            };
+        }
+
+        const shouldRenderCanvas2d =
+            drawCanvas && this.#canvas !== null && this.#ctx !== null;
+        const packet = decodeFramePacket(packetBytes, {
+            skipCommands: !shouldRenderCanvas2d,
+            skipCch1: false,
+        });
+        this.#stageWidth = packet.width;
+        this.#stageHeight = packet.height;
+        this.#lastFrameDigests = {
+            frameIndex: packet.frameIndex,
+            renderDigest: formatHex64(packet.renderDigest),
+            audioDigest: formatHex64(packet.audioDigest),
+        };
+
+        {
             if (packet.freedShapeIds.length > 0 || packet.dirtyShapes.length > 0) {
                 this.#shapesSnapshotCache = null;
                 for (const id of packet.freedShapeIds) {
@@ -3702,6 +3975,25 @@ export class CanvasAudioBridge {
         }
         const frames = interleaved.length >>> 1;
         if (frames === 0) {
+            return;
+        }
+        // Avoid allocating WebAudio AudioBuffer + AudioBufferSourceNode 30-60x/sec
+        // when a frame's mixed PCM is completely silent.
+        let nonZero = false;
+        for (let i = 0; i < interleaved.length; i++) {
+            if (interleaved[i] !== 0) {
+                nonZero = true;
+                break;
+            }
+        }
+        if (!nonZero) {
+            const now = ctx.currentTime;
+            if (this.#nextAudioTime > now) {
+                this.#nextAudioTime = Math.min(
+                    now + 0.25,
+                    this.#nextAudioTime + frames / 44100,
+                );
+            }
             return;
         }
         const buffer = ctx.createBuffer(2, frames, 44100);

@@ -4449,13 +4449,25 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 const speed = isReplayActive
                     ? this.#replaySpeed
                     : this.#playbackSpeed;
-                this.#accumulatorMs += dt * speed;
+                const scaledDt = dt * speed;
+                this.#accumulatorMs += scaledDt;
+                // Match upstream Ruffle core/src/player.rs `early_frame_tolerance`:
+                // display refresh timestamps jitter by fractions of a millisecond, which
+                // otherwise causes 0/2 alternating stutter at 60 FPS and 3-rAF stalls on
+                // non-divisor rates (e.g. 31 FPS on 60 Hz / 120 Hz displays).
+                const earlyFrameTolerance = Math.max(
+                    0,
+                    Math.min(scaledDt, frameMs) * 0.5,
+                );
 
                 let steps = 0;
                 const maxSteps = Math.min(64, Math.max(1, Math.ceil(speed * 4)));
                 const playAudio = Math.abs(speed - 1) < 1e-6;
                 try {
-                    while (this.#accumulatorMs >= frameMs && steps < maxSteps) {
+                    while (
+                        this.#accumulatorMs + earlyFrameTolerance >= frameMs &&
+                        steps < maxSteps
+                    ) {
                         this.#accumulatorMs -= frameMs;
                         steps++;
                         const isFinalReplayFrame =
@@ -4465,7 +4477,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             this.frameIndex + 1 >=
                                 this.#loadedReplay!.total_frames;
                         const isLastStep =
-                            this.#accumulatorMs < frameMs ||
+                            this.#accumulatorMs + earlyFrameTolerance <
+                                frameMs ||
                             steps === maxSteps ||
                             isFinalReplayFrame;
                         // At 1x real-time speed (`playAudio === true`), always run VM `render: true`
@@ -5022,6 +5035,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
     }
 
     #clearRollbackRing(): void {
+        if (!this.#rollbackHeadMemShared) {
+            for (const slot of this.#rollbackRing) {
+                this.#bridge.releaseResourceSnapshot(slot.bridgeResources);
+            }
+        }
         this.#rollbackRing = [];
         this.#rollbackHeadMem = null;
         this.#rollbackHeadMemShared = false;
@@ -5163,6 +5181,13 @@ export class DeterministicController implements DeterministicPlayerAPI {
         } else if (this.#rollbackHeadAltMem === nextHead) {
             this.#rollbackHeadAltMem = null;
         }
+        if (!this.#rollbackHeadMemShared) {
+            for (let i = keepIdx + 1; i < this.#rollbackRing.length; i++) {
+                this.#bridge.releaseResourceSnapshot(
+                    this.#rollbackRing[i]?.bridgeResources,
+                );
+            }
+        }
         this.#rollbackHeadMemShared = false;
         this.#rollbackRing.length = keepIdx + 1;
     }
@@ -5271,7 +5296,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
             rendered: this.#lastPresentedFrame === frameIndex,
         });
         if (this.#rollbackRing.length > this.#rollbackCapacity) {
-            this.#rollbackRing.shift();
+            const evicted = this.#rollbackRing.shift();
+            if (evicted && !this.#rollbackHeadMemShared) {
+                this.#bridge.releaseResourceSnapshot(evicted.bridgeResources);
+            }
             if (this.#rollbackRing.length > 0) {
                 this.#rollbackRing[0]!.reversePatch = null;
             } else {
