@@ -1253,6 +1253,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
      */
     captureBaseline(): void {
         this.#captureMemoryBaseline();
+        if (this.#bridgeResourcesT0 && !this.#rollbackHeadMemShared) {
+            this.#bridge.releaseResourceSnapshot(this.#bridgeResourcesT0);
+        }
         this.#bridgeResourcesT0 = this.#bridge.snapshotResources();
     }
 
@@ -2828,6 +2831,38 @@ export class DeterministicController implements DeterministicPlayerAPI {
         return {
             release: (): void => {
                 prevMemSnap?.release();
+                if (!this.#destroyed) {
+                    this.#bridge.releaseResourceSnapshot(prevBridgeResources);
+                    if (!restored) {
+                        const retained = new Set<unknown>();
+                        if (this.#bridgeResourcesT0) {
+                            retained.add(this.#bridgeResourcesT0);
+                        }
+                        for (const slot of this.#rollbackRing) {
+                            if (slot.bridgeResources) {
+                                retained.add(slot.bridgeResources);
+                            }
+                        }
+                        for (const slot of prevRollbackRing) {
+                            if (
+                                slot.bridgeResources &&
+                                !retained.has(slot.bridgeResources)
+                            ) {
+                                this.#bridge.releaseResourceSnapshot(
+                                    slot.bridgeResources,
+                                );
+                            }
+                        }
+                        if (
+                            prevBridgeResourcesT0 &&
+                            !retained.has(prevBridgeResourcesT0)
+                        ) {
+                            this.#bridge.releaseResourceSnapshot(
+                                prevBridgeResourcesT0,
+                            );
+                        }
+                    }
+                }
                 if (
                     !restored &&
                     !this.#destroyed &&
@@ -2845,6 +2880,33 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     return;
                 }
                 restored = true;
+                const prevRetained = new Set<unknown>();
+                if (prevBridgeResourcesT0) {
+                    prevRetained.add(prevBridgeResourcesT0);
+                }
+                for (const slot of prevRollbackRing) {
+                    if (slot.bridgeResources) {
+                        prevRetained.add(slot.bridgeResources);
+                    }
+                }
+                for (const slot of this.#rollbackRing) {
+                    if (
+                        slot.bridgeResources &&
+                        !prevRetained.has(slot.bridgeResources)
+                    ) {
+                        this.#bridge.releaseResourceSnapshot(
+                            slot.bridgeResources,
+                        );
+                    }
+                }
+                if (
+                    this.#bridgeResourcesT0 &&
+                    !prevRetained.has(this.#bridgeResourcesT0)
+                ) {
+                    this.#bridge.releaseResourceSnapshot(
+                        this.#bridgeResourcesT0,
+                    );
+                }
                 this.#config = prevConfig;
                 this.#swfUrl = prevSwfUrl;
                 this.#baseUrl = prevBaseUrl;
@@ -3275,9 +3337,16 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#clearRollbackRing();
             this.#rollbackHeadAltMem = null;
         } else if (this.#rollbackRing.length > this.#rollbackCapacity) {
-            this.#rollbackRing = this.#rollbackRing.slice(
-                this.#rollbackRing.length - this.#rollbackCapacity,
-            );
+            const dropCount =
+                this.#rollbackRing.length - this.#rollbackCapacity;
+            if (!this.#rollbackHeadMemShared) {
+                for (let i = 0; i < dropCount; i++) {
+                    this.#bridge.releaseResourceSnapshot(
+                        this.#rollbackRing[i]?.bridgeResources,
+                    );
+                }
+            }
+            this.#rollbackRing = this.#rollbackRing.slice(dropCount);
             if (this.#rollbackRing.length > 0) {
                 this.#rollbackRing[0]!.reversePatch = null;
             } else {
