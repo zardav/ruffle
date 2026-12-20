@@ -489,6 +489,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #rafId: number | null = null;
     #lastRafMs = 0;
     #accumulatorMs = 0;
+    /** Rolling host per-step execution durations (ms) for upstream-parity adaptive maxSteps. */
+    #recentStepMs: number[] = [];
+    /** Rolling host rAF intervals (ms) to detect async GPU/compositor saturation. */
+    #recentRafDtMs: number[] = [];
     #playbackSpeed = 1;
     // Set if synchronous `stepUntil(predicate, { renderLastOnly: true })` triggered `memory.grow()`.
     #memoryGrewDuringSyncPreview = false;
@@ -4485,6 +4489,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
         // det-allow: host rAF frame pacing only (never enters deterministic VM state)
         this.#lastRafMs = performance.now();
         this.#accumulatorMs = 0;
+        this.#recentStepMs = [];
+        this.#recentRafDtMs = [];
 
         const tick = (nowMs: number): void => {
             const dt = Math.min(100, Math.max(0, nowMs - this.#lastRafMs));
@@ -4529,9 +4535,50 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     Math.min(scaledDt, frameMs) * 0.5,
                 );
 
+                if (dt > 0) {
+                    this.#recentRafDtMs.push(dt);
+                    if (this.#recentRafDtMs.length > 10) {
+                        this.#recentRafDtMs.shift();
+                    }
+                }
+                // Match upstream Ruffle core/src/player.rs `max_frames_per_tick()`:
+                // adapt catch-up step limit to recent frame cost so slow/GPU-bound frames
+                // run 1 step per rAF instead of entering a multi-step spiral of death.
+                const maxCap = Math.min(64, Math.max(1, Math.ceil(speed * 5)));
+                let avgStepMs = 0;
+                if (this.#recentStepMs.length > 0) {
+                    for (let i = 0; i < this.#recentStepMs.length; i++) {
+                        avgStepMs += this.#recentStepMs[i]!;
+                    }
+                    avgStepMs /= this.#recentStepMs.length;
+                }
+                let avgRafDtMs = 0;
+                if (this.#recentRafDtMs.length > 0) {
+                    for (let i = 0; i < this.#recentRafDtMs.length; i++) {
+                        avgRafDtMs += this.#recentRafDtMs[i]!;
+                    }
+                    avgRafDtMs /= this.#recentRafDtMs.length;
+                }
+                const effectiveCostMs = Math.max(
+                    avgStepMs,
+                    avgRafDtMs > 40 ? avgRafDtMs * 0.75 : 0,
+                );
+                const maxSteps =
+                    effectiveCostMs > 0
+                        ? Math.max(
+                              1,
+                              Math.min(
+                                  maxCap,
+                                  Math.floor(
+                                      Math.max(frameMs, 16.67) / effectiveCostMs,
+                                  ),
+                              ),
+                          )
+                        : maxCap;
                 let steps = 0;
-                const maxSteps = Math.min(64, Math.max(1, Math.ceil(speed * 4)));
                 const playAudio = Math.abs(speed - 1) < 1e-6;
+                // det-allow: host rAF pacing measurement only (never enters VM state)
+                const stepStartMs = performance.now();
                 try {
                     while (
                         this.#accumulatorMs + earlyFrameTolerance >= frameMs &&
@@ -4621,10 +4668,19 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             break;
                         }
                     }
-                    // Prevent accumulator spiral when falling behind at high playback speeds
-                    // or on slow devices by capping leftover debt to 1 frame.
-                    if (steps === maxSteps && this.#accumulatorMs > frameMs) {
-                        this.#accumulatorMs = frameMs;
+                    if (steps > 0) {
+                        // det-allow: host rAF pacing measurement only (never enters VM state)
+                        const perStepMs =
+                            Math.max(0, performance.now() - stepStartMs) / steps;
+                        this.#recentStepMs.push(perStepMs);
+                        if (this.#recentStepMs.length > 10) {
+                            this.#recentStepMs.shift();
+                        }
+                    }
+                    // Match upstream core/src/player.rs: drop excess backlog when capped at
+                    // maxSteps to avoid permanent catch-up spirals on slow/GPU-bound frames.
+                    if (steps >= maxSteps && this.#accumulatorMs >= frameMs) {
+                        this.#accumulatorMs = 0;
                     }
                 } catch (error) {
                     this.#emit("error", { error, context: "liveLoop" });
