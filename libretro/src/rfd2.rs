@@ -958,19 +958,27 @@ mod tests {
         pkt.push(0); // flags
         pkt.extend_from_slice(b"1TFR");
 
-        let frame = decode_rfd2(&pkt).expect("decode_rfd2 must succeed");
+        let frame = decode_rfd2_packet(&pkt, true).expect("decode_rfd2_packet must succeed");
         assert_eq!(frame.stage_quality, Some(StageQuality::High));
         assert!(!frame.mouse_visible);
         assert_eq!(frame.mouse_cursor, 3);
         assert_eq!(frame.dirty_shapes.len(), 1);
         match &frame.dirty_shapes[0].paths[0] {
-            Rfd2Path::Stroke { style, .. } => {
-                assert_eq!(style.start_cap(), swf::LineCapStyle::None);
-                assert_eq!(style.end_cap(), swf::LineCapStyle::Square);
-                assert!(!style.allow_scale_x());
-                assert!(style.allow_scale_y());
-                assert!(style.is_pixel_hinted());
-                assert!(!style.allow_close());
+            Rfd2DrawPath::Stroke {
+                cap,
+                end_cap,
+                allow_scale_x,
+                allow_scale_y,
+                is_pixel_hinted,
+                allow_close,
+                ..
+            } => {
+                assert_eq!(*cap, 0);
+                assert_eq!(*end_cap, 2);
+                assert!(!*allow_scale_x);
+                assert!(*allow_scale_y);
+                assert!(*is_pixel_hinted);
+                assert!(!*allow_close);
             }
             _ => panic!("expected Stroke path"),
         }

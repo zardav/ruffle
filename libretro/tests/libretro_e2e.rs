@@ -1591,9 +1591,13 @@ fn test_11_cch1_drt1_gpu_filters_input_fixes_rewind_tail_and_base_url() {
                 bitmap_id: 99,
                 transform: ruffle_render::transform::Transform::default(),
                 smoothing: false,
+                pixel_snapping: ruffle_render::bitmap::PixelSnapping::Never,
                 region: [0, 0, 0, 0],
             }],
             pcm_stereo_i16: Vec::new(),
+            stage_quality: None,
+            mouse_visible: true,
+            mouse_cursor: 0,
         };
         let (dw, dh, drt_rgba) = drt_gpu.render_and_capture_rgba(&empty_and_patch, None).expect("capture drt1");
         assert_eq!((dw, dh), (64, 64));
@@ -1606,6 +1610,97 @@ fn test_11_cch1_drt1_gpu_filters_input_fixes_rewind_tail_and_base_url() {
             px_at(24, 24),
             [255, 0, 255, 255],
             "Inside DRT1 patch must render bright magenta after 0-byte placeholder + sub-upload"
+        );
+
+        // 11c. Dynamic beginBitmapFill shape-cache invalidation when bitmap handle is replaced
+        use ruffle_det_libretro::rfd2::{Rfd2DrawOp, Rfd2DrawPath, Rfd2FillStyle, Rfd2Shape};
+        let mut fill_gpu =
+            OffscreenWgpuRenderer::new(64, 64, 1, StageQuality::High).expect("offscreen fill gpu");
+        let shape_cmd = Rfd2Command::RenderShape {
+            shape_id: 7,
+            transform: ruffle_render::transform::Transform::default(),
+        };
+        let red_frame = Rfd2Frame {
+            width: 64,
+            height: 64,
+            clear_color: swf::Color::BLACK,
+            frame_index: 1,
+            render_digest: 0,
+            audio_digest: 0,
+            freed_shapes: Vec::new(),
+            freed_bitmaps: Vec::new(),
+            dirty_shapes: vec![Rfd2Shape {
+                id: 7,
+                paths: vec![Rfd2DrawPath::Fill {
+                    style: Rfd2FillStyle::Bitmap {
+                        bitmap_id: 55,
+                        matrix: [20.0, 0.0, 0.0, 20.0, 0.0, 0.0],
+                        is_smoothed: false,
+                        is_repeating: true,
+                    },
+                    even_odd: false,
+                    ops: vec![
+                        Rfd2DrawOp::MoveTo { x: 0.0, y: 0.0 },
+                        Rfd2DrawOp::LineTo { x: 64.0, y: 0.0 },
+                        Rfd2DrawOp::LineTo { x: 64.0, y: 64.0 },
+                        Rfd2DrawOp::LineTo { x: 0.0, y: 64.0 },
+                        Rfd2DrawOp::LineTo { x: 0.0, y: 0.0 },
+                    ],
+                }],
+            }],
+            dirty_bitmaps: vec![Rfd2Bitmap {
+                id: 55,
+                width: 16,
+                height: 16,
+                rgba: [255u8, 0, 0, 255].repeat(16 * 16),
+            }],
+            dirty_vector_caches: Vec::new(),
+            dirty_bitmap_rects: Vec::new(),
+            commands: vec![shape_cmd.clone()],
+            pcm_stereo_i16: Vec::new(),
+            stage_quality: None,
+            mouse_visible: true,
+            mouse_cursor: 0,
+        };
+        let (_, _, red_rgba) = fill_gpu.render_and_capture_rgba(&red_frame, None).expect("red bitmap fill");
+        let center_red = &red_rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+        assert!(
+            center_red[0] > 200 && center_red[1] < 30,
+            "Frame 1 beginBitmapFill must render red, got {:?}",
+            center_red
+        );
+        // Now update bitmap 55 with a fresh 32x32 green texture (forces handle replacement!)
+        // WITHOUT re-sending shape 7 in dirty_shapes. Shape cache MUST invalidate and rebind!
+        let green_frame = Rfd2Frame {
+            width: 64,
+            height: 64,
+            clear_color: swf::Color::BLACK,
+            frame_index: 2,
+            render_digest: 0,
+            audio_digest: 0,
+            freed_shapes: Vec::new(),
+            freed_bitmaps: Vec::new(),
+            dirty_shapes: Vec::new(),
+            dirty_bitmaps: vec![Rfd2Bitmap {
+                id: 55,
+                width: 32,
+                height: 32,
+                rgba: [0u8, 255, 0, 255].repeat(32 * 32),
+            }],
+            dirty_vector_caches: Vec::new(),
+            dirty_bitmap_rects: Vec::new(),
+            commands: vec![shape_cmd],
+            pcm_stereo_i16: Vec::new(),
+            stage_quality: None,
+            mouse_visible: true,
+            mouse_cursor: 0,
+        };
+        let (_, _, green_rgba) = fill_gpu.render_and_capture_rgba(&green_frame, None).expect("green bitmap fill");
+        let center_green = &green_rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+        assert!(
+            center_green[1] > 200 && center_green[0] < 30,
+            "Frame 2 updated BitmapData in cached beginBitmapFill shape must render green (not frozen red), got {:?}",
+            center_green
         );
     } else if std::env::var("REQUIRE_WGPU_GPU").as_deref() == Ok("1") {
         panic!("REQUIRE_WGPU_GPU=1 set, but OffscreenWgpuRenderer::new failed in test_11");

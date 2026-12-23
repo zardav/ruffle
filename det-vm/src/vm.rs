@@ -493,10 +493,12 @@ impl DeterministicVm {
             self.prepared_snapshot_frame = None;
 
             if render {
-                final_packet = self.render_handle.encode_frame_packet(
+                final_packet = self.render_handle.encode_frame_packet_with_ui(
                     self.frame_index,
                     pcm,
                     audio_digest,
+                    self.ui_handle.mouse_visible(),
+                    self.ui_handle.mouse_cursor_code(),
                 );
             }
         }

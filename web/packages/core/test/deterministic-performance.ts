@@ -1640,10 +1640,28 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 lastCheckpointHash = p.stateHash;
             });
 
+            const canvasListeners = new Map<string, (ev: unknown) => void>();
+            const stubCanvas = {
+                width: 550,
+                height: 400,
+                style: { objectFit: "contain", cursor: "" },
+                getBoundingClientRect: () => ({ width: 550, height: 400, left: 0, top: 0 }),
+                addEventListener: (ev: string, fn: (e: unknown) => void) => {
+                    canvasListeners.set(ev, fn);
+                },
+                removeEventListener: () => {},
+                getContext: () => null,
+            } as unknown as HTMLCanvasElement;
+            client.attachCanvas(stubCanvas);
             client.startLiveLoop();
             let now = 1000;
             for (let i = 0; i < 60; i++) {
-                client.queueInput({ type: "mouse_move", x: 10 + i, y: 20 + i });
+                canvasListeners.get("pointermove")?.({
+                    clientX: 10 + i,
+                    clientY: 20 + i,
+                    pointerType: "mouse",
+                    buttons: 0,
+                });
                 now += 34;
                 const entries = Array.from(pending.entries());
                 pending.clear();
@@ -1738,13 +1756,14 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 `Expected 2..5 thinned checkpoints, got ${stats.checkpointCount}`,
             );
             const replay = await ctrl.exportReplay({ compression: "none" });
-            const info = inspectReplay(replay);
+            const info = await inspectReplay(replay);
             assert.ok(
-                info.checkpoints.length <= 5 && info.checkpoints.length >= 2,
-                `Exported replay must contain thinned checkpoints, got ${info.checkpoints.length}`,
+                info.checkpointFrames.length <= 5 &&
+                    info.checkpointFrames.length >= 2,
+                `Exported replay must contain thinned checkpoints, got ${info.checkpointFrames.length}`,
             );
             assert.strictEqual(
-                info.checkpoints[info.checkpoints.length - 1]!.frame,
+                info.checkpointFrames[info.checkpointFrames.length - 1],
                 20,
                 "Newest checkpoint must be preserved during thinning",
             );
@@ -1938,15 +1957,21 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
 
             // Unlock audio via pointerdown or explicit volume change after unlock
             // Trigger unlock via private-free path: attach a minimal listener-capable canvas
-            const listeners = new Map<string, () => void>();
+            const listeners = new Map<string, (e: unknown) => void>();
             const unlockCanvas = {
                 ...fakeCanvas,
-                addEventListener: (ev: string, fn: () => void) => {
+                addEventListener: (ev: string, fn: (e: unknown) => void) => {
                     listeners.set(ev, fn);
                 },
             } as unknown as HTMLCanvasElement;
             bridge.attachCanvas(unlockCanvas, () => {}, null, fakeGpu);
-            listeners.get("pointerdown")?.();
+            listeners.get("pointerdown")?.({
+                clientX: 10,
+                clientY: 10,
+                button: 0,
+                pointerType: "mouse",
+                preventDefault: () => {},
+            });
             bridge.presentPacket(pktAudioOnly, { drawCanvas: false, playAudio: true });
             assert.ok(createdSourceNodes >= 1);
             bridge.setVolume(0);
