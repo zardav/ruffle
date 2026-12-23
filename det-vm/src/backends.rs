@@ -111,6 +111,7 @@ impl Drop for ProxyBitmapHandle {
         if let Some(state) = self.state.upgrade()
             && let Ok(mut st) = state.lock()
         {
+            st.live_bitmap_handles.remove(&self.id);
             st.bitmaps.remove(&self.id);
             st.dirty_bitmaps.remove(&self.id);
             st.dirty_bitmap_rects.remove(&self.id);
@@ -642,10 +643,10 @@ fn encode_shape_paths(paths: &[ProxyDrawPath]) -> Vec<u8> {
 pub struct StoredShape {
     pub id: u32,
     pub paths: Vec<ProxyDrawPath>,
-    /// Retained BitmapHandles referenced by FillStyle::Bitmap paths so bitmaps used
-    /// solely inside vector shapes (e.g. `Graphics.beginBitmapFill`) are never freed
-    /// while the shape is still alive.
-    pub retained_bitmaps: Vec<BitmapHandle>,
+    /// Retained `Arc<ProxyBitmapHandle>`s referenced by FillStyle::Bitmap paths so bitmaps
+    /// used solely inside vector shapes (e.g. `Graphics.beginBitmapFill`) are never freed
+    /// while the shape is still alive, while keeping `ProxyRenderState: Send`.
+    retained_bitmaps: Vec<Arc<ProxyBitmapHandle>>,
     pub content_hash: u64,
     pub encoded_paths: Vec<u8>,
 }
@@ -1187,6 +1188,7 @@ pub struct ProxyRenderState {
     shapes: BTreeMap<u32, StoredShape>,
     shape_intern: BTreeMap<u64, Vec<Weak<ProxyShapeHandle>>>,
     bitmaps: BTreeMap<u32, StoredBitmap>,
+    live_bitmap_handles: BTreeMap<u32, Weak<ProxyBitmapHandle>>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
     deferred_cache_sources: BTreeMap<u32, DeferredCacheSource>,
     uploaded_bitmaps: BTreeSet<u32>,
@@ -1216,6 +1218,7 @@ impl ProxyRenderState {
             shapes: BTreeMap::new(),
             shape_intern: BTreeMap::new(),
             bitmaps: BTreeMap::new(),
+            live_bitmap_handles: BTreeMap::new(),
             vector_caches: BTreeMap::new(),
             deferred_cache_sources: BTreeMap::new(),
             uploaded_bitmaps: BTreeSet::new(),
@@ -3759,6 +3762,7 @@ fn displacement_channel(px: [u8; 4], component: u32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_displacement_map_filter_cpu(
     width: usize,
     height: usize,
@@ -4054,12 +4058,17 @@ impl RenderBackend for ProxyRenderBackend {
             } else {
                 let id = st.next_shape_id;
                 st.next_shape_id = st.next_shape_id.wrapping_add(1);
+                let retained_arcs: Vec<Arc<ProxyBitmapHandle>> = retained_bitmaps
+                    .iter()
+                    .filter_map(extract_bitmap_id)
+                    .filter_map(|bid| st.live_bitmap_handles.get(&bid).and_then(Weak::upgrade))
+                    .collect();
                 st.shapes.insert(
                     id,
                     StoredShape {
                         id,
                         paths,
-                        retained_bitmaps: std::mem::take(&mut retained_bitmaps),
+                        retained_bitmaps: retained_arcs,
                         content_hash,
                         encoded_paths,
                     },
@@ -4370,10 +4379,12 @@ impl RenderBackend for ProxyRenderBackend {
             },
         );
         st.dirty_bitmaps.insert(id);
-        Ok(BitmapHandle(Arc::new(ProxyBitmapHandle {
+        let arc = Arc::new(ProxyBitmapHandle {
             id,
             state: weak_state,
-        })))
+        });
+        st.live_bitmap_handles.insert(id, Arc::downgrade(&arc));
+        Ok(BitmapHandle(arc))
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
@@ -4396,10 +4407,12 @@ impl RenderBackend for ProxyRenderBackend {
             },
         );
         st.dirty_bitmaps.insert(id);
-        Ok(BitmapHandle(Arc::new(ProxyBitmapHandle {
+        let arc = Arc::new(ProxyBitmapHandle {
             id,
             state: weak_state,
-        })))
+        });
+        st.live_bitmap_handles.insert(id, Arc::downgrade(&arc));
+        Ok(BitmapHandle(arc))
     }
 
     fn update_texture(
@@ -7002,7 +7015,7 @@ mod tests {
             }
         }
 
-        let (mut backend, handle) = ProxyRenderBackend::new(64, 64);
+        let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions { width: 64, height: 64, scale_factor: 1.0 });
         let bmp = backend
             .register_bitmap(Bitmap::new(4, 4, BitmapFormat::Rgba, vec![255; 4 * 4 * 4]))
             .unwrap();
@@ -7072,7 +7085,7 @@ mod tests {
         use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
         use swf::{Color, FillStyle, Point, Rectangle, Twips};
 
-        let (mut backend, handle) = ProxyRenderBackend::new(64, 64);
+        let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions { width: 64, height: 64, scale_factor: 1.0 });
         let fill_style = FillStyle::Color(Color::RED);
         let bounds = Rectangle {
             x_min: Twips::ZERO,
@@ -7123,7 +7136,7 @@ mod tests {
         use ruffle_render::backend::RenderBackend;
         use ruffle_render::quality::StageQuality;
 
-        let (mut backend, handle) = ProxyRenderBackend::new(120, 80);
+        let (mut backend, handle) = ProxyRenderBackend::new(ViewportDimensions { width: 120, height: 80, scale_factor: 1.0 });
         backend.set_quality(StageQuality::Low);
 
         // Silent PCM -> omitted from wire (`pcm_count == 0`), trailer preserves quality & UI cursor.
@@ -7165,7 +7178,7 @@ mod tests {
         };
         use swf::{BevelFilter, BevelFilterFlags, Color, Fixed8, Fixed16};
 
-        let (mut backend, _handle) = ProxyRenderBackend::new(64, 64);
+        let (mut backend, _handle) = ProxyRenderBackend::new(ViewportDimensions { width: 64, height: 64, scale_factor: 1.0 });
         // Create 16x16 bitmap with an opaque 8x8 square in the center
         let mut src_rgba = vec![0u8; 16 * 16 * 4];
         for y in 4..12 {
