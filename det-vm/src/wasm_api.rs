@@ -308,10 +308,34 @@ impl WasmDeterministicVm {
         self.inner.step_frame_empty(render)
     }
 
+    /// Zero-JSON fast-path frame step with no inputs and independent video/audio flags.
+    pub fn step_frame_empty_with_flags(
+        &mut self,
+        render_video: bool,
+        render_audio: bool,
+    ) -> Vec<u8> {
+        self.inner
+            .step_frame_with_flags(&[], render_video, render_audio)
+    }
+
     /// Zero-JSON fast-path frame step with a binary-encoded input batch.
     pub fn step_frame_bin(&mut self, batch_bytes: &[u8], render: bool) -> Result<Vec<u8>, JsValue> {
         self.inner
             .step_frame_bin(batch_bytes, render)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Zero-JSON fast-path frame step with a binary-encoded input batch and independent
+    /// video/audio output flags (lets high-FPS catch-up ticks skip video rendering while
+    /// preserving continuous 44.1 kHz stereo audio).
+    pub fn step_frame_bin_with_flags(
+        &mut self,
+        batch_bytes: &[u8],
+        render_video: bool,
+        render_audio: bool,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .step_frame_bin_with_flags(batch_bytes, render_video, render_audio)
             .map_err(|e| JsValue::from_str(&e))
     }
 

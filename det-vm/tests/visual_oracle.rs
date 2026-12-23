@@ -336,8 +336,30 @@ fn step_frame_video_disabled_audio_enabled_preserves_pcm_and_dirty_resources() {
     assert_eq!(dirty_shapes, 0, "audio-only step must not drain dirty shapes");
     assert_eq!(dirty_bitmaps, 0, "audio-only step must not drain dirty bitmaps");
     assert_eq!(cmd_len, 0, "audio-only step must not emit draw commands");
-    assert!(pcm_count > 0, "audio-only step must emit 44.1 kHz stereo PCM samples");
-    assert_eq!(pkt.len(), 60 + (pcm_count as usize) * 4);
+    // Silent audio-only frames omit zero PCM float bytes (`pcm_count == 0`) while
+    // appending the 20-byte `RFT1`...`1TFR` trailer with flags bit 0 (`is_audio_only`) set.
+    assert_eq!(
+        pkt.len(),
+        60 + (pcm_count as usize) * 4 + 20,
+        "audio-only RFD2 packet must include 20-byte RFT1 trailer"
+    );
+    let trailer = &pkt[pkt.len() - 20..];
+    assert_eq!(&trailer[0..4], b"RFT1");
+    assert_eq!(&trailer[16..20], b"1TFR");
+    assert_eq!(
+        u32::from_le_bytes(trailer[4..8].try_into().unwrap()),
+        60,
+        "RFT1 trailer pcm_offset must point to byte 60 on audio-only packets"
+    );
+    assert_eq!(
+        u32::from_le_bytes(trailer[8..12].try_into().unwrap()),
+        pcm_count
+    );
+    assert_eq!(
+        trailer[15] & 1,
+        1,
+        "RFT1 flags bit 0 must be set on audio-only packets"
+    );
 
     // Next step with render_video=true MUST still deliver the pending dirty shapes & bitmaps!
     let full_pkt = vm.step_frame_with_flags(&[], true, true);

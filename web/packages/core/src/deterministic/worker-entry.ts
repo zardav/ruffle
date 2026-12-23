@@ -97,6 +97,8 @@ export function attachDeterministicWorkerHost(
         opts: {
             includeHeavyStats?: boolean | undefined;
             includeRecordedEvents?: boolean | undefined;
+            recordedEventsDelta?: StampedReplayEvent[] | undefined;
+            stateHashOverride?: string | undefined;
         } = {},
     ): WorkerControllerSnapshot => {
         const heapBytes = controller.getInternalWasmHeapBytes();
@@ -114,8 +116,11 @@ export function attachDeterministicWorkerHost(
         // CRITICAL: Always compute `getStateHash()` FIRST (pure JS xxHash64 over
         // WASM linear memory) before invoking any WASM getter so dead stack bytes
         // stay bit-for-bit identical to non-worker execution.
-        let stateHash = lastSnapshot.stateHash;
-        if (includeHeavyStats) {
+        let stateHash =
+            opts.stateHashOverride !== undefined
+                ? opts.stateHashOverride
+                : lastSnapshot.stateHash;
+        if (includeHeavyStats && opts.stateHashOverride === undefined) {
             try {
                 stateHash = controller.getStateHash();
             } catch {
@@ -160,7 +165,9 @@ export function attachDeterministicWorkerHost(
             memoryStats,
             ...(opts.includeRecordedEvents
                 ? { recordedEvents: controller.getRecordedEvents() }
-                : {}),
+                : opts.recordedEventsDelta && opts.recordedEventsDelta.length > 0
+                  ? { recordedEventsDelta: opts.recordedEventsDelta }
+                  : {}),
         };
         lastSnapshot = snapshot;
         return snapshot;
@@ -235,14 +242,27 @@ export function attachDeterministicWorkerHost(
             if (destroyed) {
                 return;
             }
-            const snapshot =
-                eventName === "replayEnd" || eventName === "checkpoint"
-                    ? buildSnapshot({
-                          includeHeavyStats:
-                              controller.getInternalWasmHeapBytes() <=
-                              LIVE_TICK_HEAVY_STATS_HEAP_LIMIT,
-                      })
+            const checkpointStateHash =
+                eventName === "checkpoint" &&
+                typeof payload === "object" &&
+                payload !== null &&
+                "stateHash" in payload &&
+                typeof (payload as { stateHash?: unknown }).stateHash === "string"
+                    ? (payload as { stateHash: string }).stateHash
                     : undefined;
+            const snapshot =
+                eventName === "checkpoint"
+                    ? buildSnapshot({
+                          includeHeavyStats: false,
+                          stateHashOverride: checkpointStateHash,
+                      })
+                    : eventName === "replayEnd"
+                      ? buildSnapshot({
+                            includeHeavyStats:
+                                controller.getInternalWasmHeapBytes() <=
+                                LIVE_TICK_HEAVY_STATS_HEAP_LIMIT,
+                        })
+                      : undefined;
             postToMain({
                 type: "event",
                 name: eventName,
@@ -407,6 +427,7 @@ export function attachDeterministicWorkerHost(
         }
         let includeHeavyStats = true;
         let includeRecordedEvents = false;
+        let recordedEventsDelta: StampedReplayEvent[] | undefined;
         try {
             let result: unknown;
             switch (method) {
@@ -423,28 +444,43 @@ export function attachDeterministicWorkerHost(
                     break;
                 }
                 case "stepFrameAsync": {
+                    const frameBefore = controller.getFrameIndex();
                     result = await controller.stepFrameAsync(
                         args[0] as ReplayInputEvent[] | undefined,
                         args[1] as StepFrameOptions | undefined,
                     );
-                    includeRecordedEvents = true;
+                    const frameAfter = controller.getFrameIndex();
+                    if (frameAfter > frameBefore) {
+                        recordedEventsDelta = controller.getRecordedEvents(
+                            frameBefore,
+                            frameAfter - 1,
+                        );
+                    }
                     break;
                 }
                 case "stepLiveTick": {
                     const liveInputs = (args[0] as ReplayInputEvent[]) ?? [];
                     const stepCount = (args[1] as number) ?? 1;
                     const playAudio = Boolean(args[2]);
+                    const frameBefore = controller.getFrameIndex();
                     result = controller.stepLiveTick(
                         liveInputs,
                         stepCount,
                         playAudio,
                     );
+                    const frameAfter = controller.getFrameIndex();
                     // Never run full linear-memory dirty-page scans / xxHash64 on live
                     // rAF playback ticks (saves 5-15 ms/frame on real games like Orbox 2).
-                    // Exact `stateHash` and `dirtyPageCount` remain fresh on pause (`syncSnapshot`),
-                    // `stepFrameAsync`, `saveStateDelta`, `loadStateDelta`, `rollback`, etc.
+                    // Send only O(1) incremental recorded events appended during this tick
+                    // instead of structured-cloning the entire session history.
                     includeHeavyStats = false;
-                    includeRecordedEvents = liveInputs.length > 0;
+                    includeRecordedEvents = false;
+                    if (liveInputs.length > 0 && frameAfter > frameBefore) {
+                        recordedEventsDelta = controller.getRecordedEvents(
+                            frameBefore,
+                            frameAfter - 1,
+                        );
+                    }
                     break;
                 }
                 case "stepUntilAsync": {
@@ -611,6 +647,7 @@ export function attachDeterministicWorkerHost(
             const snapshot = buildSnapshot({
                 includeHeavyStats,
                 includeRecordedEvents,
+                recordedEventsDelta,
             });
             postToMain(
                 {

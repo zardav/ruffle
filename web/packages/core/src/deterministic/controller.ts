@@ -211,7 +211,7 @@ export async function compileDetVmModule(
     return { module, wasmBuildId };
 }
 
-async function resolveCompiledWasmModule(
+export async function resolveCompiledWasmModule(
     baseModuleUrl: string,
     source?: DeterminismConfig["detVmWasmSource"],
 ): Promise<CompiledWasmEntry> {
@@ -453,6 +453,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     #recordedInputsByFrame: Map<number, ReplayInputEvent[]> = new Map();
     #recordedCheckpoints: RecordedCheckpoint[] = [];
     #checkpointIntervalFrames = 0;
+    #maxRecordedCheckpoints = 24;
     #suppressAutoCheckpointUntilFrame = -1;
     // Frame index from which `#recordedInputsByFrame` is complete (`0` normally;
     // `> 0` after loading a delta-only `RFSS` save state with `includeRecipe: false`).
@@ -588,6 +589,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
             0,
             Math.floor(config.checkpointIntervalFrames ?? 0),
         );
+        this.#maxRecordedCheckpoints =
+            config.maxRecordedCheckpoints !== undefined
+                ? Math.max(0, Math.floor(config.maxRecordedCheckpoints))
+                : 24;
         this.#rollbackSnapshotInterval = Math.max(
             1,
             Math.floor(config.rollbackSnapshotInterval ?? 1),
@@ -668,7 +673,6 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 isReplayMode &&
                 this.frameIndex + 1 >= this.#loadedReplay!.total_frames;
             const isLastStep = i + 1 === total || isFinalReplayFrame;
-            const vmRender = playAudio ? true : isLastStep;
             const inputs = isReplayMode
                 ? (this.#replayEventsMap.get(this.frameIndex) ?? [])
                 : i === 0
@@ -677,7 +681,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#assertNoInFlightOp("stepFrame");
             this.#stepFrameInternal(
                 inputs,
-                { render: vmRender, playAudio },
+                { render: isLastStep, renderAudio: playAudio, playAudio },
                 false,
                 isLastStep,
             );
@@ -1303,10 +1307,45 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#recordedCheckpoints.push(entry);
             this.#recordedCheckpoints.sort((a, b) => a.frameIndex - b.frameIndex);
         }
+        this.#pruneRecordedCheckpoints();
         this.#emit("checkpoint", {
             frameIndex,
             stateHash: formatHex64(stateHash),
         });
+    }
+
+    #pruneRecordedCheckpoints(): void {
+        const maxCount = this.#maxRecordedCheckpoints;
+        if (maxCount === 0) {
+            return;
+        }
+        const MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024;
+        const arr = this.#recordedCheckpoints;
+        let totalBytes = 0;
+        for (const cp of arr) {
+            totalBytes += cp.deltaRaw.byteLength;
+        }
+        while (
+            arr.length > 2 &&
+            (arr.length > maxCount ||
+                (arr.length > 4 && totalBytes > MAX_CHECKPOINT_BYTES))
+        ) {
+            // Evict the interior checkpoint whose removal creates the smallest gap
+            // (preserving earliest frame and newest frame for fast seeks).
+            let bestIdx = 1;
+            let bestGap = Number.POSITIVE_INFINITY;
+            for (let i = 1; i < arr.length - 1; i++) {
+                const gap = arr[i + 1]!.frameIndex - arr[i - 1]!.frameIndex;
+                if (gap < bestGap) {
+                    bestGap = gap;
+                    bestIdx = i;
+                }
+            }
+            const [removed] = arr.splice(bestIdx, 1);
+            if (removed) {
+                totalBytes -= removed.deltaRaw.byteLength;
+            }
+        }
     }
 
     /**
@@ -1876,6 +1915,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
     ): Uint8Array | null {
         const { vm, binding } = this.#requireReady();
         const render = options?.render ?? true;
+        const renderAudio = options?.renderAudio ?? render;
         const frameBefore = vm.frame_index();
 
         let effectiveInputs: ReplayInputEvent[];
@@ -1908,24 +1948,40 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
         const execStep = (): Uint8Array => {
             if (
+                render !== renderAudio &&
+                effectiveInputs.length === 0 &&
+                typeof vm.step_frame_empty_with_flags === "function"
+            ) {
+                return vm.step_frame_empty_with_flags(render, renderAudio);
+            } else if (
+                render !== renderAudio &&
+                effectiveInputs.length > 0 &&
+                typeof vm.step_frame_bin_with_flags === "function"
+            ) {
+                return vm.step_frame_bin_with_flags(
+                    encodeInputBatch(effectiveInputs),
+                    render,
+                    renderAudio,
+                );
+            } else if (
                 effectiveInputs.length === 0 &&
                 typeof vm.step_frame_empty === "function"
             ) {
-                return vm.step_frame_empty(render);
+                return vm.step_frame_empty(render || renderAudio);
             } else if (
                 effectiveInputs.length > 0 &&
                 typeof vm.step_frame_bin === "function"
             ) {
                 return vm.step_frame_bin(
                     encodeInputBatch(effectiveInputs),
-                    render,
+                    render || renderAudio,
                 );
             } else {
                 const inputsJson =
                     effectiveInputs.length > 0
                         ? JSON.stringify(effectiveInputs.map(stripPlayerId))
                         : "[]";
-                return vm.step_frame(inputsJson, render);
+                return vm.step_frame(inputsJson, render || renderAudio);
             }
         };
         this.#pendingRequestsSnapshot = null;
@@ -1997,16 +2053,18 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.captureReplayCheckpoint();
         }
 
-        const presented = render && packet.byteLength > 0;
+        const wantsAudio = renderAudio && (options?.playAudio ?? true);
+        const presented = (render || wantsAudio) && packet.byteLength > 0;
         if (presented) {
+            const shouldDraw = render && drawCanvas;
             this.#bridge.presentPacket(packet, {
-                drawCanvas,
-                playAudio: options?.playAudio ?? true,
+                drawCanvas: shouldDraw,
+                playAudio: wantsAudio,
             });
-            if (!internalResim && drawCanvas) {
+            if (!internalResim && shouldDraw) {
                 this.#syncVirtualKeyboard();
             }
-            if (drawCanvas) {
+            if (shouldDraw) {
                 this.#lastPresentedFrame = frameAfter;
             }
         }
@@ -4367,10 +4425,26 @@ export class DeterministicController implements DeterministicPlayerAPI {
         if (maxF < minF) {
             return [];
         }
+        const out: StampedReplayEvent[] = [];
+        if (maxF - minF <= 64) {
+            for (let frame = minF; frame <= maxF; frame++) {
+                const evs = this.#recordedInputsByFrame.get(frame);
+                if (!evs) {
+                    continue;
+                }
+                for (const event of evs) {
+                    out.push({
+                        frame,
+                        player_id: (event.playerId ?? 0) & 0xff,
+                        event: stripPlayerId(event),
+                    });
+                }
+            }
+            return out;
+        }
         const frames = Array.from(this.#recordedInputsByFrame.keys())
             .filter((f) => f >= minF && f <= maxF)
             .sort((a, b) => a - b);
-        const out: StampedReplayEvent[] = [];
         for (const frame of frames) {
             const evs = this.#recordedInputsByFrame.get(frame);
             if (!evs) {
@@ -4597,11 +4671,9 @@ export class DeterministicController implements DeterministicPlayerAPI {
                                 frameMs ||
                             steps === maxSteps ||
                             isFinalReplayFrame;
-                        // At 1x real-time speed (`playAudio === true`), always run VM `render: true`
-                        // on catch-up steps (with `drawCanvas: isLastStep`) so rAF jitter never drops
-                        // 16.6 ms audio chunks and never shifts WASM allocator cadence vs steady peers.
-                        const vmRender = playAudio ? true : isLastStep;
-
+                        // On non-final catch-up sub-steps (`!isLastStep`), skip VM display-list
+                        // rendering while still mixing audio (`renderAudio: playAudio`) so 65-100 FPS
+                        // SWFs and VSync catch-up ticks never double GPU/RFD2 work or drop audio chunks.
                         if (this.#loadedReplay && !this.#replayTakenOver) {
                             if (!this.#replayPlaying) {
                                 this.#accumulatorMs = 0;
@@ -4627,7 +4699,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             this.#stepFrameInternal(
                                 replayInputs,
                                 {
-                                    render: vmRender,
+                                    render: isLastStep,
+                                    renderAudio: playAudio,
                                     playAudio,
                                 },
                                 false,
@@ -4652,7 +4725,8 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             this.#stepFrameInternal(
                                 liveInputs,
                                 {
-                                    render: vmRender,
+                                    render: isLastStep,
+                                    renderAudio: playAudio,
                                     playAudio,
                                 },
                                 false,

@@ -91,10 +91,15 @@ export type ProxyDrawPath =
           kind: "stroke";
           width: number;
           cap: string;
+          end_cap?: string | undefined;
           join: string;
           miter_limit: number;
           style: ProxyFillStyle;
           is_closed: boolean;
+          allow_scale_x?: boolean | undefined;
+          allow_scale_y?: boolean | undefined;
+          is_pixel_hinted?: boolean | undefined;
+          allow_close?: boolean | undefined;
           ops: ProxyDrawOp[];
       };
 
@@ -116,6 +121,7 @@ export type ProxyCommand =
           matrix: ProxyMatrix;
           color_transform: ProxyColorTransform;
           smoothing: boolean;
+          pixel_snapping?: number | undefined;
           region: [number, number, number, number];
       }
     | { cmd: "draw_rect"; color: ProxyColor; matrix: ProxyMatrix }
@@ -159,6 +165,10 @@ export interface DecodedFramePacket {
     commands: ProxyCommand[];
     pcmInterleaved: Float32Array;
     dirtyVectorCaches: StoredVectorCache[];
+    stageQuality?: number | undefined;
+    mouseVisible?: boolean | undefined;
+    mouseCursor?: number | undefined;
+    isAudioOnly?: boolean | undefined;
 }
 
 export type ProxyFilter =
@@ -222,6 +232,7 @@ export interface WgpuPresenterLike {
         out_height: number,
         draw_canvas: boolean,
     ): void;
+    re_present_last_frame?(out_width: number, out_height: number): boolean;
     free?(): void;
 }
 
@@ -256,6 +267,85 @@ export interface DecodedFramePacketMeta {
     renderDigest: bigint;
     audioDigest: bigint;
     pcmInterleaved: Float32Array;
+    stageQuality?: number | undefined;
+    mouseVisible?: boolean | undefined;
+    mouseCursor?: number | undefined;
+    isAudioOnly?: boolean | undefined;
+}
+
+interface ParsedRft1Trailer {
+    pcmOffset: number;
+    pcmCount: number;
+    stageQuality: number;
+    mouseVisible: boolean;
+    mouseCursor: number;
+    isAudioOnly: boolean;
+    payloadEnd: number;
+}
+
+function parseRft1Trailer(
+    packet: Uint8Array,
+    view: DataView,
+): ParsedRft1Trailer | null {
+    const len = packet.byteLength;
+    if (len < 56) {
+        return null;
+    }
+    const base = len - 20;
+    if (
+        packet[base] !== 0x52 || // 'R'
+        packet[base + 1] !== 0x46 || // 'F'
+        packet[base + 2] !== 0x54 || // 'T'
+        packet[base + 3] !== 0x31 || // '1'
+        packet[len - 4] !== 0x31 || // '1'
+        packet[len - 3] !== 0x54 || // 'T'
+        packet[len - 2] !== 0x46 || // 'F'
+        packet[len - 1] !== 0x52 // 'R'
+    ) {
+        return null;
+    }
+    const pcmOffset = view.getUint32(base + 4, true);
+    const pcmCount = view.getUint32(base + 8, true);
+    const pcmByteLen = pcmCount * 4;
+    if (pcmOffset < 36 || pcmOffset + pcmByteLen > base) {
+        return null;
+    }
+    const stageQuality = packet[base + 12]!;
+    const mouseVisible = packet[base + 13]! !== 0;
+    const mouseCursor = packet[base + 14]!;
+    const flags = packet[base + 15]!;
+    return {
+        pcmOffset,
+        pcmCount,
+        stageQuality,
+        mouseVisible,
+        mouseCursor,
+        isAudioOnly: (flags & 1) !== 0,
+        payloadEnd: base,
+    };
+}
+
+function extractPcmSlice(
+    packet: Uint8Array,
+    view: DataView,
+    offset: number,
+    pcmCount: number,
+): Float32Array {
+    if (pcmCount === 0) {
+        return EMPTY_PCM;
+    }
+    if (((packet.byteOffset + offset) & 3) === 0) {
+        return new Float32Array(
+            packet.buffer,
+            packet.byteOffset + offset,
+            pcmCount,
+        ).slice();
+    }
+    const copy = new Float32Array(pcmCount);
+    for (let i = 0; i < pcmCount; i++) {
+        copy[i] = view.getFloat32(offset + (i << 2), true);
+    }
+    return copy;
 }
 
 /**
@@ -291,6 +381,27 @@ export function decodeFramePacketMetaAndPcm(
     const frameIndex = view.getUint32(16, true);
     const renderDigest = view.getBigUint64(20, true);
     const audioDigest = view.getBigUint64(28, true);
+
+    const trailer = parseRft1Trailer(packet, view);
+    if (trailer !== null) {
+        const pcmInterleaved =
+            wantPcm && trailer.pcmCount > 0
+                ? extractPcmSlice(packet, view, trailer.pcmOffset, trailer.pcmCount)
+                : EMPTY_PCM;
+        return {
+            width,
+            height,
+            clear,
+            frameIndex,
+            renderDigest,
+            audioDigest,
+            pcmInterleaved,
+            stageQuality: trailer.stageQuality,
+            mouseVisible: trailer.mouseVisible,
+            mouseCursor: trailer.mouseCursor,
+            isAudioOnly: trailer.isAudioOnly,
+        };
+    }
 
     if (!wantPcm) {
         return {
@@ -679,16 +790,22 @@ export function decodeFramePacket(
                         color_transform: readColorTransform(),
                     };
                     break;
-                case 1:
+                case 1: {
+                    const bitmap_id = readU32();
+                    const matrix = readMatrix();
+                    const color_transform = readColorTransform();
+                    const bmpFlags = readU8();
                     cmds[i] = {
                         cmd: "render_bitmap",
-                        bitmap_id: readU32(),
-                        matrix: readMatrix(),
-                        color_transform: readColorTransform(),
-                        smoothing: readU8() !== 0,
+                        bitmap_id,
+                        matrix,
+                        color_transform,
+                        smoothing: (bmpFlags & 1) !== 0,
+                        pixel_snapping: (bmpFlags >> 1) & 0x03,
                         region: [readU32(), readU32(), readU32(), readU32()],
                     };
                     break;
+                }
                 case 2:
                     cmds[i] = {
                         cmd: "draw_rect",
@@ -788,20 +905,36 @@ export function decodeFramePacket(
                 paths[p] = { kind: "fill", style, even_odd, ops };
             } else {
                 const sw = readF32();
-                const cap = CAP_NAMES[readU8()] ?? "round";
+                const capWire = readU8();
+                const cap = CAP_NAMES[capWire & 0x03] ?? "round";
+                const end_cap =
+                    (capWire & 0x10) !== 0
+                        ? (CAP_NAMES[(capWire >> 2) & 0x03] ?? cap)
+                        : cap;
                 const join = JOIN_NAMES[readU8()] ?? "round";
                 const miter_limit = readF32();
-                const is_closed = readU8() !== 0;
+                const closedWire = readU8();
+                const is_closed = (closedWire & 0x01) !== 0;
+                const hasExtFlags = (closedWire & 0x02) !== 0;
+                const allow_scale_x = hasExtFlags ? (closedWire & 0x04) !== 0 : true;
+                const allow_scale_y = hasExtFlags ? (closedWire & 0x08) !== 0 : true;
+                const is_pixel_hinted = hasExtFlags ? (closedWire & 0x10) !== 0 : false;
+                const allow_close = hasExtFlags ? (closedWire & 0x20) !== 0 : true;
                 const style = readFillStyle();
                 const ops = readOps();
                 paths[p] = {
                     kind: "stroke",
                     width: sw,
                     cap,
+                    end_cap,
                     join,
                     miter_limit,
                     style,
                     is_closed,
+                    allow_scale_x,
+                    allow_scale_y,
+                    is_pixel_hinted,
+                    allow_close,
                     ops,
                 };
             }
@@ -948,10 +1081,12 @@ export function decodeFramePacket(
         return out;
     };
 
+    const trailer = parseRft1Trailer(packet, view);
+    const payloadEnd = trailer ? trailer.payloadEnd : len;
     const dirtyVectorCaches: StoredVectorCache[] = [];
     const dirtyBitmapRects: DecodedFramePacket["dirtyBitmapRects"] = [];
     if (!options?.skipCch1) {
-        while (pos + 8 <= len) {
+        while (pos + 8 <= payloadEnd) {
             const b0 = packet[pos];
             const b1 = packet[pos + 1];
             const b2 = packet[pos + 2];
@@ -1034,6 +1169,14 @@ export function decodeFramePacket(
         commands,
         pcmInterleaved,
         dirtyVectorCaches,
+        ...(trailer
+            ? {
+                  stageQuality: trailer.stageQuality,
+                  mouseVisible: trailer.mouseVisible,
+                  mouseCursor: trailer.mouseCursor,
+                  isAudioOnly: trailer.isAudioOnly,
+              }
+            : {}),
     };
 }
 
@@ -1850,8 +1993,21 @@ export class CanvasAudioBridge {
     #tintCache: Map<string, HTMLCanvasElement> = new Map();
     #tintCacheIds: Map<string, number> = new Map();
     #lastPacket: Uint8Array | null = null;
+    #lastDecodedCanvasFrame: {
+        width: number;
+        height: number;
+        clear: ProxyColor;
+        commands: ProxyCommand[];
+    } | null = null;
+    #lastAppliedCursor: string | null = null;
     #lastFrameDigests: FrameDigests | null = null;
     #audioCtx: AudioContext | null = null;
+    #audioGain: GainNode | null = null;
+    #audioWorkletNode: AudioWorkletNode | null = null;
+    #audioWorkletReady = false;
+    #audioWorkletLoading = false;
+    #audioWorkletFailed = false;
+    #audioWorkletUrl: string | null = null;
     #nextAudioTime = 0;
     #volume = 1.0;
     #stageWidth = 550;
@@ -2556,6 +2712,7 @@ export class CanvasAudioBridge {
         this.#cleanupListeners = [];
         this.#onInput = null;
         this.#canvas = null;
+        this.#lastAppliedCursor = null;
         this.#ctx = null;
         this.#gpuPresenter = null;
         this.#virtualKeyboard = null;
@@ -2577,6 +2734,45 @@ export class CanvasAudioBridge {
 
     setVolume(volume: number): void {
         this.#volume = Math.max(0, Math.min(1, volume));
+        if (this.#audioGain) {
+            this.#audioGain.gain.value = this.#volume;
+        }
+    }
+
+    #applyCursorFromMeta(
+        mouseVisible?: boolean | undefined,
+        mouseCursor?: number | undefined,
+    ): void {
+        const canvas = this.#canvas;
+        if (!canvas || !canvas.style) {
+            return;
+        }
+        if (mouseVisible === undefined && mouseCursor === undefined) {
+            return;
+        }
+        let nextCursor = "default";
+        if (mouseVisible === false) {
+            nextCursor = "none";
+        } else {
+            switch (mouseCursor ?? 0) {
+                case 1:
+                    nextCursor = "pointer";
+                    break;
+                case 2:
+                    nextCursor = "text";
+                    break;
+                case 3:
+                    nextCursor = "grab";
+                    break;
+                default:
+                    nextCursor = "default";
+                    break;
+            }
+        }
+        if (nextCursor !== this.#lastAppliedCursor) {
+            canvas.style.cursor = nextCursor;
+            this.#lastAppliedCursor = nextCursor;
+        }
     }
 
     #invalidateTintCacheForBitmap(bitmapId: number): void {
@@ -2608,8 +2804,17 @@ export class CanvasAudioBridge {
         this.#tintCache.clear();
         this.#tintCacheIds.clear();
         this.#lastPacket = null;
+        this.#lastDecodedCanvasFrame = null;
+        this.#lastAppliedCursor = null;
         this.#lastFrameDigests = null;
         this.#nextAudioTime = 0;
+        if (this.#audioWorkletNode && this.#audioWorkletReady) {
+            try {
+                this.#audioWorkletNode.port.postMessage({ type: "reset" });
+            } catch {
+                // Ignore if port closed
+            }
+        }
     }
 
     getLastFrameDigests(): FrameDigests | null {
@@ -2711,9 +2916,68 @@ export class CanvasAudioBridge {
         }
     }
 
+    #drawCanvas2dFrame(frame: {
+        width: number;
+        height: number;
+        clear: ProxyColor;
+        commands: ProxyCommand[];
+    }): void {
+        if (!this.#canvas || !this.#ctx) {
+            return;
+        }
+        const backing = this.#computeBackingSize(frame.width, frame.height);
+        this.#backingWidth = backing.width;
+        this.#backingHeight = backing.height;
+        this.#renderScale = backing.scale;
+        if (
+            this.#canvas.width !== backing.width ||
+            this.#canvas.height !== backing.height
+        ) {
+            this.#canvas.width = backing.width;
+            this.#canvas.height = backing.height;
+        }
+        const ctx = this.#ctx;
+        const sx = frame.width > 0 ? backing.width / frame.width : 1;
+        const sy = frame.height > 0 ? backing.height / frame.height : 1;
+        ctx.save();
+        ctx.setTransform(sx, 0, 0, sy, 0, 0);
+        if ("imageSmoothingQuality" in ctx) {
+            ctx.imageSmoothingQuality = "high";
+        }
+        ctx.fillStyle = rgbaCss(frame.clear);
+        ctx.fillRect(0, 0, frame.width, frame.height);
+        this.#execCommands(ctx, frame.commands);
+        ctx.restore();
+    }
+
     rePresentLastPacket(): void {
         if (this.#remoteObserver) {
             this.#remoteObserver({ op: "rePresentLast" });
+            return;
+        }
+        const gpuPresenter = this.#gpuPresenter;
+        if (
+            gpuPresenter !== null &&
+            this.#canvas !== null &&
+            this.#stageWidth > 0 &&
+            this.#stageHeight > 0 &&
+            typeof gpuPresenter.re_present_last_frame === "function"
+        ) {
+            const backing = this.#computeBackingSize(
+                this.#stageWidth,
+                this.#stageHeight,
+            );
+            this.#backingWidth = backing.width;
+            this.#backingHeight = backing.height;
+            this.#renderScale = backing.scale;
+            if (
+                gpuPresenter.re_present_last_frame(backing.width, backing.height)
+            ) {
+                return;
+            }
+        }
+        if (gpuPresenter === null && this.#lastDecodedCanvasFrame) {
+            this.#drawCanvas2dFrame(this.#lastDecodedCanvasFrame);
             return;
         }
         if (this.#lastPacket && this.#lastPacket.byteLength > 0) {
@@ -2816,14 +3080,17 @@ export class CanvasAudioBridge {
                 : 1;
         const dpr = Math.min(rawDpr, MAX_DEVICE_PIXEL_RATIO);
         let scale = cssScale * dpr;
-        if (!Number.isFinite(scale) || scale <= 1) {
+        if (!Number.isFinite(scale) || scale <= 0) {
             return { width: stageWidth, height: stageHeight, scale: 1 };
         }
         const maxDim = Math.max(stageWidth, stageHeight);
         const dimCap = MAX_BACKING_DIMENSION / maxDim;
-        scale = Math.min(scale, MAX_RENDER_SCALE, Math.max(1, dimCap));
-        const width = Math.max(stageWidth, Math.round(stageWidth * scale));
-        const height = Math.max(stageHeight, Math.round(stageHeight * scale));
+        scale = Math.max(
+            0.25,
+            Math.min(scale, MAX_RENDER_SCALE, Math.max(0.25, dimCap)),
+        );
+        const width = Math.max(1, Math.round(stageWidth * scale));
+        const height = Math.max(1, Math.round(stageHeight * scale));
         return { width, height, scale: width / stageWidth };
     }
 
@@ -2873,9 +3140,6 @@ export class CanvasAudioBridge {
                 dirtyVectorCaches: [],
             };
         }
-        if (drawCanvas) {
-            this.#lastPacket = packetBytes;
-        }
         const gpuPresenter = this.#gpuPresenter;
         if (gpuPresenter !== null) {
             const wantPcm =
@@ -2884,6 +3148,34 @@ export class CanvasAudioBridge {
                 this.#audioCtx !== null &&
                 this.#audioCtx.state === "running";
             const meta = decodeFramePacketMetaAndPcm(packetBytes, wantPcm);
+            if (meta.isAudioOnly) {
+                if (wantPcm && meta.pcmInterleaved.length > 0) {
+                    this.#playPcm(meta.pcmInterleaved);
+                }
+                return {
+                    width: meta.width,
+                    height: meta.height,
+                    clear: meta.clear,
+                    frameIndex: meta.frameIndex,
+                    renderDigest: meta.renderDigest,
+                    audioDigest: meta.audioDigest,
+                    freedShapeIds: [],
+                    freedBitmapIds: [],
+                    dirtyShapes: [],
+                    dirtyBitmaps: [],
+                    dirtyBitmapRects: [],
+                    commands: [],
+                    pcmInterleaved: meta.pcmInterleaved,
+                    dirtyVectorCaches: [],
+                    stageQuality: meta.stageQuality,
+                    mouseVisible: meta.mouseVisible,
+                    mouseCursor: meta.mouseCursor,
+                    isAudioOnly: true,
+                };
+            }
+            if (drawCanvas) {
+                this.#lastPacket = packetBytes;
+            }
             this.#stageWidth = meta.width;
             this.#stageHeight = meta.height;
             this.#lastFrameDigests = {
@@ -2903,6 +3195,7 @@ export class CanvasAudioBridge {
                 this.#backingWidth = backing.width;
                 this.#backingHeight = backing.height;
                 this.#renderScale = backing.scale;
+                this.#applyCursorFromMeta(meta.mouseVisible, meta.mouseCursor);
             }
             gpuPresenter.present_packet(
                 packetBytes,
@@ -2928,9 +3221,52 @@ export class CanvasAudioBridge {
                 commands: [],
                 pcmInterleaved: meta.pcmInterleaved,
                 dirtyVectorCaches: [],
+                stageQuality: meta.stageQuality,
+                mouseVisible: meta.mouseVisible,
+                mouseCursor: meta.mouseCursor,
+                isAudioOnly: false,
             };
         }
 
+        const quickMeta = decodeFramePacketMetaAndPcm(
+            packetBytes,
+            playAudio &&
+                this.#volume > 0 &&
+                this.#audioCtx !== null &&
+                this.#audioCtx.state === "running",
+        );
+        if (quickMeta.isAudioOnly) {
+            if (
+                playAudio &&
+                quickMeta.pcmInterleaved.length > 0 &&
+                this.#volume > 0
+            ) {
+                this.#playPcm(quickMeta.pcmInterleaved);
+            }
+            return {
+                width: quickMeta.width,
+                height: quickMeta.height,
+                clear: quickMeta.clear,
+                frameIndex: quickMeta.frameIndex,
+                renderDigest: quickMeta.renderDigest,
+                audioDigest: quickMeta.audioDigest,
+                freedShapeIds: [],
+                freedBitmapIds: [],
+                dirtyShapes: [],
+                dirtyBitmaps: [],
+                dirtyBitmapRects: [],
+                commands: [],
+                pcmInterleaved: quickMeta.pcmInterleaved,
+                dirtyVectorCaches: [],
+                stageQuality: quickMeta.stageQuality,
+                mouseVisible: quickMeta.mouseVisible,
+                mouseCursor: quickMeta.mouseCursor,
+                isAudioOnly: true,
+            };
+        }
+        if (drawCanvas) {
+            this.#lastPacket = packetBytes;
+        }
         const shouldRenderCanvas2d =
             drawCanvas && this.#canvas !== null && this.#ctx !== null;
         const packet = decodeFramePacket(packetBytes, {
@@ -3054,29 +3390,18 @@ export class CanvasAudioBridge {
             }
 
             if (drawCanvas && this.#canvas && this.#ctx) {
-                const backing = this.#computeBackingSize(packet.width, packet.height);
-                this.#backingWidth = backing.width;
-                this.#backingHeight = backing.height;
-                this.#renderScale = backing.scale;
-                if (
-                    this.#canvas.width !== backing.width ||
-                    this.#canvas.height !== backing.height
-                ) {
-                    this.#canvas.width = backing.width;
-                    this.#canvas.height = backing.height;
-                }
-                const ctx = this.#ctx;
-                const sx = packet.width > 0 ? backing.width / packet.width : 1;
-                const sy = packet.height > 0 ? backing.height / packet.height : 1;
-                ctx.save();
-                ctx.setTransform(sx, 0, 0, sy, 0, 0);
-                if ("imageSmoothingQuality" in ctx) {
-                    ctx.imageSmoothingQuality = "high";
-                }
-                ctx.fillStyle = rgbaCss(packet.clear);
-                ctx.fillRect(0, 0, packet.width, packet.height);
-                this.#execCommands(ctx, packet.commands);
-                ctx.restore();
+                this.#applyCursorFromMeta(
+                    packet.mouseVisible,
+                    packet.mouseCursor,
+                );
+                const frameCache = {
+                    width: packet.width,
+                    height: packet.height,
+                    clear: packet.clear,
+                    commands: packet.commands,
+                };
+                this.#lastDecodedCanvasFrame = frameCache;
+                this.#drawCanvas2dFrame(frameCache);
             }
         }
 
@@ -3374,7 +3699,21 @@ export class CanvasAudioBridge {
                     const rh = yMax > yMin ? yMax - yMin : preLogicalH;
                     ctx.save();
                     const m = cmd.matrix;
-                    ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
+                    let tx = m.tx;
+                    let ty = m.ty;
+                    const snap = cmd.pixel_snapping ?? 0;
+                    if (
+                        snap === 2 ||
+                        (snap === 1 &&
+                            Math.abs(m.b) < 1e-4 &&
+                            Math.abs(m.c) < 1e-4 &&
+                            Math.abs(m.a - 1) < 1e-4 &&
+                            Math.abs(m.d - 1) < 1e-4)
+                    ) {
+                        tx = Math.round(tx);
+                        ty = Math.round(ty);
+                    }
+                    ctx.transform(m.a, m.b, m.c, m.d, tx, ty);
                     // Cull bitmaps/vector caches that project completely outside the active
                     // backing buffer so off-screen filtered UI panels never burn CPU rasterizing.
                     if (
@@ -3949,6 +4288,150 @@ export class CanvasAudioBridge {
         }
     }
 
+    #initAudioWorklet(ctx: AudioContext): void {
+        if (
+            this.#audioWorkletReady ||
+            this.#audioWorkletLoading ||
+            this.#audioWorkletFailed ||
+            !ctx.audioWorklet ||
+            typeof ctx.audioWorklet.addModule !== "function" ||
+            typeof AudioWorkletNode === "undefined" ||
+            typeof Blob === "undefined" ||
+            typeof URL === "undefined" ||
+            typeof URL.createObjectURL !== "function"
+        ) {
+            return;
+        }
+        this.#audioWorkletLoading = true;
+        const processorSrc = `
+class DetVmRingProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 16384;
+    this.mask = this.cap - 1;
+    this.ringL = new Float32Array(this.cap);
+    this.ringR = new Float32Array(this.cap);
+    this.readIdx = 0;
+    this.writeIdx = 0;
+    this.buffered = 0;
+    this.started = false;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.port.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg) return;
+      if (msg.type === "reset") {
+        this.readIdx = 0;
+        this.writeIdx = 0;
+        this.buffered = 0;
+        this.started = false;
+        this.lastL = 0;
+        this.lastR = 0;
+        return;
+      }
+      if (msg.type === "pcm" && msg.pcm instanceof Float32Array) {
+        const pcm = msg.pcm;
+        const frames = pcm.length >>> 1;
+        if (frames === 0) return;
+        const maxKeep = 6144;
+        if (this.buffered + frames > this.cap) {
+          const drop = Math.min(this.buffered, this.buffered + frames - maxKeep);
+          this.readIdx = (this.readIdx + drop) & this.mask;
+          this.buffered -= drop;
+        }
+        let w = this.writeIdx;
+        for (let i = 0; i < frames; i++) {
+          this.ringL[w] = pcm[i << 1];
+          this.ringR[w] = pcm[(i << 1) + 1];
+          w = (w + 1) & this.mask;
+        }
+        this.writeIdx = w;
+        this.buffered = Math.min(this.cap, this.buffered + frames);
+        if (!this.started && this.buffered >= 882) {
+          this.started = true;
+        }
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out.length > 1 ? out[1] : out[0];
+    const n = outL.length;
+    if (!this.started) {
+      outL.fill(0);
+      if (outR !== outL) outR.fill(0);
+      return true;
+    }
+    let r = this.readIdx;
+    let avail = this.buffered;
+    let i = 0;
+    for (; i < n && avail > 0; i++) {
+      const l = this.ringL[r];
+      const rr = this.ringR[r];
+      outL[i] = l;
+      if (outR !== outL) outR[i] = rr;
+      this.lastL = l;
+      this.lastR = rr;
+      r = (r + 1) & this.mask;
+      avail--;
+    }
+    this.readIdx = r;
+    this.buffered = avail;
+    if (i < n) {
+      const rem = n - i;
+      for (let k = 0; k < rem; k++) {
+        const t = Math.max(0, 1 - (k + 1) / Math.min(rem, 64));
+        outL[i + k] = this.lastL * t;
+        if (outR !== outL) outR[i + k] = this.lastR * t;
+      }
+      this.lastL = 0;
+      this.lastR = 0;
+      this.started = false;
+    }
+    return true;
+  }
+}
+registerProcessor("det-vm-ring-processor", DetVmRingProcessor);
+`;
+        let blobUrl: string | null = null;
+        try {
+            blobUrl = URL.createObjectURL(
+                new Blob([processorSrc], { type: "application/javascript" }),
+            );
+            this.#audioWorkletUrl = blobUrl;
+        } catch {
+            this.#audioWorkletLoading = false;
+            this.#audioWorkletFailed = true;
+            return;
+        }
+        void ctx.audioWorklet
+            .addModule(blobUrl)
+            .then(() => {
+                this.#audioWorkletLoading = false;
+                if (this.#audioCtx !== ctx || ctx.state === "closed") {
+                    return;
+                }
+                const node = new AudioWorkletNode(
+                    ctx,
+                    "det-vm-ring-processor",
+                    {
+                        numberOfInputs: 0,
+                        numberOfOutputs: 1,
+                        outputChannelCount: [2],
+                    },
+                );
+                node.connect(this.#audioGain ?? ctx.destination);
+                this.#audioWorkletNode = node;
+                this.#audioWorkletReady = true;
+            })
+            .catch(() => {
+                this.#audioWorkletLoading = false;
+                this.#audioWorkletFailed = true;
+            });
+    }
+
     #unlockAudio(): void {
         if (typeof AudioContext === "undefined") {
             return;
@@ -3959,7 +4442,13 @@ export class CanvasAudioBridge {
             } catch {
                 this.#audioCtx = new AudioContext();
             }
+            if (typeof this.#audioCtx.createGain === "function") {
+                this.#audioGain = this.#audioCtx.createGain();
+                this.#audioGain.gain.value = this.#volume;
+                this.#audioGain.connect(this.#audioCtx.destination);
+            }
             this.#nextAudioTime = 0;
+            this.#initAudioWorklet(this.#audioCtx);
         }
         if (this.#audioCtx.state === "suspended") {
             // Firefox rejects pending resume() promises if destroy() calls close() before
@@ -3996,17 +4485,27 @@ export class CanvasAudioBridge {
             }
             return;
         }
+        if (this.#audioWorkletReady && this.#audioWorkletNode) {
+            const copy = new Float32Array(interleaved.length);
+            copy.set(interleaved);
+            this.#audioWorkletNode.port.postMessage(
+                { type: "pcm", pcm: copy },
+                [copy.buffer],
+            );
+            return;
+        }
         const buffer = ctx.createBuffer(2, frames, 44100);
         const left = buffer.getChannelData(0);
         const right = buffer.getChannelData(1);
-        const gain = this.#volume;
+        const useGainNode = this.#audioGain !== null;
+        const gain = useGainNode ? 1 : this.#volume;
         for (let i = 0; i < frames; i++) {
             left[i] = (interleaved[i * 2] ?? 0) * gain;
             right[i] = (interleaved[i * 2 + 1] ?? 0) * gain;
         }
         const src = ctx.createBufferSource();
         src.buffer = buffer;
-        src.connect(ctx.destination);
+        src.connect(this.#audioGain ?? ctx.destination);
         const now = ctx.currentTime;
         if (this.#nextAudioTime > now + 0.25) {
             this.#nextAudioTime = now + 0.005;
@@ -4021,6 +4520,33 @@ export class CanvasAudioBridge {
         this.clearResources();
         this.#alphaMaskScratchPairs = [];
         this.#layerScratchStack = [];
+        if (this.#audioWorkletNode) {
+            try {
+                this.#audioWorkletNode.disconnect();
+            } catch {
+                // Ignore disconnect errors during teardown
+            }
+            this.#audioWorkletNode = null;
+        }
+        this.#audioWorkletReady = false;
+        this.#audioWorkletLoading = false;
+        this.#audioWorkletFailed = false;
+        if (
+            this.#audioWorkletUrl &&
+            typeof URL !== "undefined" &&
+            typeof URL.revokeObjectURL === "function"
+        ) {
+            URL.revokeObjectURL(this.#audioWorkletUrl);
+            this.#audioWorkletUrl = null;
+        }
+        if (this.#audioGain) {
+            try {
+                this.#audioGain.disconnect();
+            } catch {
+                // Ignore disconnect errors during teardown
+            }
+            this.#audioGain = null;
+        }
         if (this.#audioCtx) {
             const ctx = this.#audioCtx;
             this.#audioCtx = null;

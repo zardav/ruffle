@@ -17,8 +17,9 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ruffle_core = { path = "../core", features = ["audio", "mp3", "aac", "nellymoser", "default_compatibility_rules", "default_font", "lzma", "deterministic_strict"] }
+ruffle_core = { path = "../core", features = ["audio", "mp3", "aac", "nellymoser", "default_compatibility_rules", "default_font", "lzma", "jpegxr", "deterministic_strict"] }
 ruffle_render = { path = "../render" }
+ruffle_video_software = { path = "../video/software" }
 swf = { path = "../swf" }
 flate2 = { workspace = true }
 sha2 = { workspace = true }

@@ -1550,4 +1550,417 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
             else delete g.cancelAnimationFrame;
         }
     });
+
+    it("worker stepLiveTick sends O(1) recordedEventsDelta (not full history) and checkpoint avoids duplicate RAM scan", async function () {
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/array_sort_random/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const mainListeners = new Set<(ev: MessageEvent | ErrorEvent) => void>();
+        const workerListeners = new Set<(ev: MessageEvent | ErrorEvent) => void>();
+        const workerToMainMsgs: Array<{ type?: string; name?: string; snapshot?: Record<string, unknown> }> = [];
+        const mainPort: WorkerPortLike = {
+            postMessage(msg: unknown) {
+                queueMicrotask(() => {
+                    for (const fn of workerListeners) {
+                        fn({ data: msg } as MessageEvent);
+                    }
+                });
+            },
+            addEventListener(type, fn) {
+                if (type === "message") mainListeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "message") mainListeners.delete(fn);
+            },
+            terminate() {
+                mainListeners.clear();
+                workerListeners.clear();
+            },
+        };
+        const workerPort: WorkerPortLike = {
+            postMessage(msg: unknown) {
+                workerToMainMsgs.push(msg as { type?: string; name?: string; snapshot?: Record<string, unknown> });
+                queueMicrotask(() => {
+                    for (const fn of mainListeners) {
+                        fn({ data: msg } as MessageEvent);
+                    }
+                });
+            },
+            addEventListener(type, fn) {
+                if (type === "message") workerListeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "message") workerListeners.delete(fn);
+            },
+        };
+
+        const detachHost = attachDeterministicWorkerHost(workerPort, {
+            wasmLoader: makeWasmLoader(),
+        });
+        const client = new DeterministicWorkerClient({
+            workerFactory: () => mainPort,
+        });
+        const g = globalThis as unknown as {
+            requestAnimationFrame?: (cb: (t: number) => void) => number;
+            cancelAnimationFrame?: (id: number) => void;
+        };
+        const origRaf = g.requestAnimationFrame;
+        const origCancel = g.cancelAnimationFrame;
+        let nextRafId = 1;
+        const pending = new Map<number, (t: number) => void>();
+        g.requestAnimationFrame = (cb) => {
+            const id = nextRafId++;
+            pending.set(id, cb);
+            return id;
+        };
+        g.cancelAnimationFrame = (id) => {
+            pending.delete(id);
+        };
+        try {
+            client.configureDeterminism({
+                seed: 0xD317n,
+                startEpochMs: 1700000000000,
+                fixedFps: 30,
+                checkpointIntervalFrames: 10,
+                maxRecordedCheckpoints: 4,
+            });
+            await client.loadSwf(swfBytes);
+            workerToMainMsgs.length = 0;
+
+            let checkpointEvents = 0;
+            let lastCheckpointHash = "";
+            client.on("checkpoint", (p) => {
+                checkpointEvents++;
+                lastCheckpointHash = p.stateHash;
+            });
+
+            client.startLiveLoop();
+            let now = 1000;
+            for (let i = 0; i < 60; i++) {
+                client.queueInput({ type: "mouse_move", x: 10 + i, y: 20 + i });
+                now += 34;
+                const entries = Array.from(pending.entries());
+                pending.clear();
+                for (const [, cb] of entries) {
+                    cb(now);
+                }
+                await new Promise((r) => setTimeout(r, 2));
+            }
+            client.stopLiveLoop();
+            await new Promise((r) => setTimeout(r, 15));
+
+            // Verify every live-tick reply used O(1) recordedEventsDelta rather than cloning the full array
+            const replyWithDelta = workerToMainMsgs.filter(
+                (m) =>
+                    m.type === "reply" &&
+                    m.snapshot &&
+                    Array.isArray(m.snapshot["recordedEventsDelta"]),
+            );
+            const replyWithFullArrayDuringLive = workerToMainMsgs.filter(
+                (m) =>
+                    m.type === "reply" &&
+                    m.snapshot &&
+                    Array.isArray(m.snapshot["recordedEvents"]) &&
+                    (m.snapshot["recordedEvents"] as unknown[]).length > 10 &&
+                    (m.snapshot["frameIndex"] as number) < client.frameIndex,
+            );
+            assert.ok(
+                replyWithDelta.length >= 20,
+                `Expected >=20 live replies with O(1) recordedEventsDelta, got ${replyWithDelta.length}`,
+            );
+            assert.strictEqual(
+                replyWithFullArrayDuringLive.length,
+                0,
+                "Live stepLiveTick replies must NOT structured-clone the full recordedEvents array",
+            );
+            for (const m of replyWithDelta) {
+                const delta = m.snapshot!["recordedEventsDelta"] as unknown[];
+                assert.ok(
+                    delta.length <= 4,
+                    `recordedEventsDelta should stay O(1) per tick, got ${delta.length}`,
+                );
+            }
+            assert.ok(
+                client.getRecordedEvents().length >= 20,
+                `Main-thread mirrored recordedEvents must accumulate all deltas, got ${client.getRecordedEvents().length}`,
+            );
+            assert.ok(
+                checkpointEvents >= 2,
+                `Expected >=2 auto-checkpoints, got ${checkpointEvents}`,
+            );
+            assert.ok(lastCheckpointHash.length === 16);
+            assert.ok(
+                client.getMemoryStats().checkpointCount <= 4,
+                `maxRecordedCheckpoints=4 must bound retained checkpoints, got ${client.getMemoryStats().checkpointCount}`,
+            );
+        } finally {
+            client.destroy();
+            detachHost();
+            if (origRaf) g.requestAnimationFrame = origRaf;
+            else delete g.requestAnimationFrame;
+            if (origCancel) g.cancelAnimationFrame = origCancel;
+            else delete g.cancelAnimationFrame;
+        }
+    });
+
+    it("bounded checkpoint thinning preserves earliest & newest frames and audio-only catch-up uses step_frame_empty_with_flags", async function () {
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/array_sort_random/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+        const ctrl = new DeterministicController();
+        try {
+            ctrl.configureDeterminism({
+                seed: 0xC43Cn,
+                startEpochMs: 1700000000000,
+                fixedFps: 30,
+                checkpointIntervalFrames: 2,
+                maxRecordedCheckpoints: 5,
+                wasmLoader: makeWasmLoader(),
+            });
+            await ctrl.loadSwf(swfBytes);
+            for (let i = 0; i < 20; i++) {
+                ctrl.stepFrame([], { render: false, playAudio: false });
+            }
+            const stats = ctrl.getMemoryStats();
+            assert.ok(
+                stats.checkpointCount <= 5 && stats.checkpointCount >= 2,
+                `Expected 2..5 thinned checkpoints, got ${stats.checkpointCount}`,
+            );
+            const replay = await ctrl.exportReplay({ compression: "none" });
+            const info = inspectReplay(replay);
+            assert.ok(
+                info.checkpoints.length <= 5 && info.checkpoints.length >= 2,
+                `Exported replay must contain thinned checkpoints, got ${info.checkpoints.length}`,
+            );
+            assert.strictEqual(
+                info.checkpoints[info.checkpoints.length - 1]!.frame,
+                20,
+                "Newest checkpoint must be preserved during thinning",
+            );
+
+            // Audio-only catch-up step (`render: false, renderAudio: true`) emits an RFT1 isAudioOnly packet
+            const audioOnlyPkt = ctrl.stepFrame([], {
+                render: false,
+                renderAudio: true,
+                playAudio: true,
+            });
+            assert.ok(audioOnlyPkt && audioOnlyPkt.byteLength >= 80);
+            const meta = decodeFramePacketMetaAndPcm(audioOnlyPkt, true);
+            assert.strictEqual(meta.isAudioOnly, true);
+            assert.strictEqual(typeof meta.stageQuality, "number");
+            assert.strictEqual(typeof meta.mouseVisible, "boolean");
+            assert.strictEqual(typeof meta.mouseCursor, "number");
+        } finally {
+            ctrl.destroy();
+        }
+    });
+
+    it("CanvasAudioBridge supports RFT1 O(1) meta, cursor reflection, downscaling, GainNode mute, and re_present_last_frame", function () {
+        // Build a synthetic RFD2 packet with an RFT1 trailer (stageQuality=0, mouseVisible=false, mouseCursor=2, audible PCM)
+        const buildRft1Packet = (opts: {
+            width: number;
+            height: number;
+            mouseVisible: boolean;
+            mouseCursor: number;
+            isAudioOnly: boolean;
+            pcm: number[];
+        }): Uint8Array => {
+            const pcmByteLen = opts.pcm.length * 4;
+            const total = 60 + pcmByteLen + 20;
+            const buf = new Uint8Array(total);
+            const dv = new DataView(buf.buffer);
+            buf.set([0x52, 0x46, 0x44, 0x32], 0); // RFD2
+            dv.setUint32(4, opts.width, true);
+            dv.setUint32(8, opts.height, true);
+            buf.set([0, 0, 0, 255], 12);
+            dv.setUint32(16, 1, true);
+            dv.setUint32(56, opts.pcm.length, true);
+            for (let i = 0; i < opts.pcm.length; i++) {
+                dv.setFloat32(60 + i * 4, opts.pcm[i]!, true);
+            }
+            const t = 60 + pcmByteLen;
+            buf.set([0x52, 0x46, 0x54, 0x31], t); // RFT1
+            dv.setUint32(t + 4, 60, true); // pcm_offset
+            dv.setUint32(t + 8, opts.pcm.length, true);
+            buf[t + 12] = 2; // High
+            buf[t + 13] = opts.mouseVisible ? 1 : 0;
+            buf[t + 14] = opts.mouseCursor;
+            buf[t + 15] = opts.isAudioOnly ? 1 : 0;
+            buf.set([0x31, 0x54, 0x46, 0x52], t + 16); // 1TFR
+            return buf;
+        };
+
+        const pkt = buildRft1Packet({
+            width: 800,
+            height: 600,
+            mouseVisible: false,
+            mouseCursor: 2,
+            isAudioOnly: false,
+            pcm: [0.5, -0.5, 0.25, -0.25],
+        });
+        const meta = decodeFramePacketMetaAndPcm(pkt, true);
+        assert.strictEqual(meta.stageQuality, 2);
+        assert.strictEqual(meta.mouseVisible, false);
+        assert.strictEqual(meta.mouseCursor, 2);
+        assert.strictEqual(meta.isAudioOnly, false);
+        assert.strictEqual(meta.pcmInterleaved.length, 4);
+        assert.ok(Math.abs(meta.pcmInterleaved[0]! - 0.5) < 1e-6);
+
+        let presentCalls = 0;
+        let lastOutW = 0;
+        let lastOutH = 0;
+        let rePresentCalls = 0;
+        const fakeGpu: WgpuPresenterLike = {
+            renderer_name: () => "fake-wgpu",
+            clear_resources: () => {},
+            snapshot_resources: () => 1,
+            restore_resources: () => true,
+            present_packet: (_bytes, outW, outH) => {
+                presentCalls++;
+                lastOutW = outW;
+                lastOutH = outH;
+            },
+            re_present_last_frame: (outW, outH) => {
+                rePresentCalls++;
+                lastOutW = outW;
+                lastOutH = outH;
+                return true;
+            },
+        };
+
+        const styleObj: Record<string, string> = { objectFit: "contain", cursor: "" };
+        const fakeCanvas = {
+            width: 800,
+            height: 600,
+            style: styleObj,
+            getBoundingClientRect: () => ({ width: 400, height: 300, left: 0, top: 0 }),
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            getContext: () => null,
+        } as unknown as HTMLCanvasElement;
+
+        // Mock GainNode + AudioContext to verify instant GainNode volume updates
+        let gainValue = 1;
+        let createdSourceNodes = 0;
+        const g = globalThis as unknown as { AudioContext?: unknown };
+        const origAudioCtx = g.AudioContext;
+        class FakeAudioContext {
+            state = "running";
+            currentTime = 0;
+            destination = {};
+            createGain() {
+                return {
+                    gain: {
+                        get value() {
+                            return gainValue;
+                        },
+                        set value(v: number) {
+                            gainValue = v;
+                        },
+                    },
+                    connect() {},
+                    disconnect() {},
+                };
+            }
+            createBuffer(_ch: number, frames: number) {
+                const c0 = new Float32Array(frames);
+                const c1 = new Float32Array(frames);
+                return { getChannelData: (idx: number) => (idx === 0 ? c0 : c1) };
+            }
+            createBufferSource() {
+                createdSourceNodes++;
+                return { buffer: null, connect() {}, start() {} };
+            }
+            resume() {
+                return Promise.resolve();
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        g.AudioContext = FakeAudioContext;
+
+        const bridge = new CanvasAudioBridge();
+        try {
+            bridge.attachCanvas(fakeCanvas, () => {}, null, fakeGpu);
+            // Present frame -> downscales 800x600 stage into 400x300 CSS box (no scale<=1 clamp!)
+            // and applies cursor="none" from mouseVisible=false
+            bridge.presentPacket(pkt, { drawCanvas: true, playAudio: true });
+            assert.strictEqual(presentCalls, 1);
+            assert.strictEqual(lastOutW, 400);
+            assert.strictEqual(lastOutH, 300);
+            assert.strictEqual(styleObj["cursor"], "none");
+
+            // Show cursor as Hand (1) -> "pointer"
+            const pktHand = buildRft1Packet({
+                width: 800,
+                height: 600,
+                mouseVisible: true,
+                mouseCursor: 1,
+                isAudioOnly: false,
+                pcm: [],
+            });
+            bridge.presentPacket(pktHand, { drawCanvas: true, playAudio: false });
+            assert.strictEqual(styleObj["cursor"], "pointer");
+
+            // Audio-only packet must NOT call GPU present_packet!
+            const pktAudioOnly = buildRft1Packet({
+                width: 800,
+                height: 600,
+                mouseVisible: true,
+                mouseCursor: 0,
+                isAudioOnly: true,
+                pcm: [0.3, -0.3, 0.3, -0.3],
+            });
+            bridge.presentPacket(pktAudioOnly, { drawCanvas: false, playAudio: true });
+            assert.strictEqual(
+                presentCalls,
+                2,
+                "Audio-only RFD2 packet must skip gpuPresenter.present_packet",
+            );
+
+            // rePresentLastPacket() must call re_present_last_frame without re-calling present_packet
+            bridge.rePresentLastPacket();
+            assert.strictEqual(rePresentCalls, 1);
+            assert.strictEqual(presentCalls, 2);
+
+            // Unlock audio via pointerdown or explicit volume change after unlock
+            // Trigger unlock via private-free path: attach a minimal listener-capable canvas
+            const listeners = new Map<string, () => void>();
+            const unlockCanvas = {
+                ...fakeCanvas,
+                addEventListener: (ev: string, fn: () => void) => {
+                    listeners.set(ev, fn);
+                },
+            } as unknown as HTMLCanvasElement;
+            bridge.attachCanvas(unlockCanvas, () => {}, null, fakeGpu);
+            listeners.get("pointerdown")?.();
+            bridge.presentPacket(pktAudioOnly, { drawCanvas: false, playAudio: true });
+            assert.ok(createdSourceNodes >= 1);
+            bridge.setVolume(0);
+            assert.strictEqual(
+                gainValue,
+                0,
+                "setVolume(0) must update persistent GainNode immediately",
+            );
+            bridge.setVolume(0.5);
+            assert.strictEqual(gainValue, 0.5);
+        } finally {
+            bridge.destroy();
+            if (origAudioCtx !== undefined) g.AudioContext = origAudioCtx;
+            else delete g.AudioContext;
+        }
+    });
 });

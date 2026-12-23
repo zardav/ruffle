@@ -75,6 +75,23 @@ fn f32_to_fixed16(v: f32) -> Fixed16 {
 
 const CCH1_MAGIC: [u8; 4] = *b"CCH1";
 const DRT1_MAGIC: [u8; 4] = *b"DRT1";
+const RFT1_MAGIC: [u8; 4] = *b"RFT1";
+const RFT1_END_MAGIC: [u8; 4] = *b"1TFR";
+
+#[inline]
+fn stage_quality_from_u8(v: u8) -> StageQuality {
+    match v {
+        0 => StageQuality::Low,
+        1 => StageQuality::Medium,
+        2 => StageQuality::High,
+        3 => StageQuality::Best,
+        4 => StageQuality::High8x8,
+        5 => StageQuality::High8x8Linear,
+        6 => StageQuality::High16x16,
+        7 => StageQuality::High16x16Linear,
+        _ => StageQuality::High,
+    }
+}
 const MAX_SNAPSHOTS: usize = 64;
 const MAX_GPU_DIM: u32 = 4096;
 const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
@@ -136,9 +153,14 @@ enum Rfd2DrawPath {
     Stroke {
         width: f32,
         cap: u8,
+        end_cap: u8,
         join: u8,
         miter_limit: f32,
         is_closed: bool,
+        allow_scale_x: bool,
+        allow_scale_y: bool,
+        is_pixel_hinted: bool,
+        allow_close: bool,
         style: Rfd2FillStyle,
         ops: Vec<Rfd2DrawOp>,
     },
@@ -166,6 +188,7 @@ enum Rfd2Command {
         bitmap_id: u32,
         transform: Transform,
         smoothing: bool,
+        pixel_snapping: PixelSnapping,
         region: [u32; 4],
     },
     DrawRect {
@@ -269,6 +292,7 @@ struct DecodedPacket {
     commands: Vec<Rfd2Command>,
     dirty_vector_caches: Vec<StoredVectorCache>,
     dirty_bitmap_rects: Vec<Rfd2BitmapRect>,
+    stage_quality: Option<StageQuality>,
 }
 
 struct Reader<'a> {
@@ -499,7 +523,13 @@ impl<'a> Reader<'a> {
                     let bitmap_id = self.read_u32()?;
                     let matrix = self.read_matrix()?;
                     let color_transform = self.read_color_transform()?;
-                    let smoothing = self.read_u8()? != 0;
+                    let bmp_flags = self.read_u8()?;
+                    let smoothing = (bmp_flags & 1) != 0;
+                    let pixel_snapping = match (bmp_flags >> 1) & 0x03 {
+                        1 => PixelSnapping::Auto,
+                        2 => PixelSnapping::Always,
+                        _ => PixelSnapping::Never,
+                    };
                     let region = [
                         self.read_u32()?,
                         self.read_u32()?,
@@ -514,6 +544,7 @@ impl<'a> Reader<'a> {
                             ..Default::default()
                         },
                         smoothing,
+                        pixel_snapping,
                         region,
                     }
                 }
@@ -698,18 +729,41 @@ fn decode_rfd2_packet(
                 }
                 1 => {
                     let stroke_width = r.read_f32()?;
-                    let cap = r.read_u8()?;
+                    let cap_raw = r.read_u8()?;
+                    let start_cap = cap_raw & 0x03;
+                    let end_cap = if (cap_raw & 0x10) != 0 {
+                        (cap_raw >> 2) & 0x03
+                    } else {
+                        start_cap
+                    };
                     let join = r.read_u8()?;
                     let miter_limit = r.read_f32()?;
-                    let is_closed = r.read_u8()? != 0;
+                    let closed_raw = r.read_u8()?;
+                    let is_closed = (closed_raw & 0x01) != 0;
+                    let (allow_scale_x, allow_scale_y, is_pixel_hinted, allow_close) =
+                        if (closed_raw & 0x02) != 0 {
+                            (
+                                (closed_raw & 0x04) != 0,
+                                (closed_raw & 0x08) != 0,
+                                (closed_raw & 0x10) != 0,
+                                (closed_raw & 0x20) != 0,
+                            )
+                        } else {
+                            (true, true, false, true)
+                        };
                     let style = r.read_fill_style()?;
                     let ops = r.read_ops()?;
                     paths.push(Rfd2DrawPath::Stroke {
                         width: stroke_width,
-                        cap,
+                        cap: start_cap,
+                        end_cap,
                         join,
                         miter_limit,
                         is_closed,
+                        allow_scale_x,
+                        allow_scale_y,
+                        is_pixel_hinted,
+                        allow_close,
                         style,
                         ops,
                     });
@@ -753,6 +807,7 @@ fn decode_rfd2_packet(
 
     let mut dirty_vector_caches = Vec::new();
     let mut dirty_bitmap_rects = Vec::new();
+    let mut stage_quality = None;
     while r.remaining() >= 8 {
         let magic = r.read_bytes(4)?;
         if magic == CCH1_MAGIC {
@@ -811,6 +866,17 @@ fn decode_rfd2_packet(
                     rgba,
                 });
             }
+        } else if magic == RFT1_MAGIC && r.remaining() >= 16 {
+            let _pcm_offset = r.read_u32()?;
+            let _pcm_count = r.read_u32()?;
+            let quality_u8 = r.read_u8()?;
+            let _mouse_visible = r.read_u8()?;
+            let _mouse_cursor = r.read_u8()?;
+            let _flags = r.read_u8()?;
+            let end_magic = r.read_bytes(4)?;
+            if end_magic == RFT1_END_MAGIC {
+                stage_quality = Some(stage_quality_from_u8(quality_u8));
+            }
         } else {
             break;
         }
@@ -827,6 +893,7 @@ fn decode_rfd2_packet(
         commands,
         dirty_vector_caches,
         dirty_bitmap_rects,
+        stage_quality,
     })
 }
 
@@ -1074,14 +1141,24 @@ fn register_rfd2_shape(
             Rfd2DrawPath::Stroke {
                 width,
                 cap,
+                end_cap,
                 join,
                 miter_limit,
                 is_closed,
+                allow_scale_x,
+                allow_scale_y,
+                is_pixel_hinted,
+                allow_close,
                 style,
                 ops,
             } => {
                 let swf_fill = convert_fill_style(style, &mut local_bitmaps);
-                let cap_style = match *cap {
+                let start_cap_style = match *cap {
+                    1 => LineCapStyle::Round,
+                    2 => LineCapStyle::Square,
+                    _ => LineCapStyle::None,
+                };
+                let end_cap_style = match *end_cap {
                     1 => LineCapStyle::Round,
                     2 => LineCapStyle::Square,
                     _ => LineCapStyle::None,
@@ -1093,9 +1170,13 @@ fn register_rfd2_shape(
                 };
                 let line = LineStyle::new()
                     .with_width(f32_px_to_twips(width.max(0.0)))
-                    .with_start_cap(cap_style)
-                    .with_end_cap(cap_style)
+                    .with_start_cap(start_cap_style)
+                    .with_end_cap(end_cap_style)
                     .with_join_style(join_style)
+                    .with_allow_scale_x(*allow_scale_x)
+                    .with_allow_scale_y(*allow_scale_y)
+                    .with_is_pixel_hinted(*is_pixel_hinted)
+                    .with_allow_close(*allow_close)
                     .with_fill_style(swf_fill);
                 let style_idx = owned_lines.len();
                 owned_lines.push(line);
@@ -1430,6 +1511,7 @@ fn build_command_list(
                 bitmap_id,
                 transform,
                 smoothing,
+                pixel_snapping,
                 region,
             } => {
                 if let Some(hc) = ctx.hi_dpi_caches.get(bitmap_id) {
@@ -1474,7 +1556,7 @@ fn build_command_list(
                         bitmap: handle.clone(),
                         transform: t,
                         smoothing: *smoothing,
-                        pixel_snapping: PixelSnapping::Never,
+                        pixel_snapping: *pixel_snapping,
                         region: pixel_region,
                     });
                 }
@@ -1519,9 +1601,27 @@ fn build_command_list(
     out
 }
 
+fn shape_referenced_bitmaps(shape: &Rfd2Shape) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for path in &shape.paths {
+        let style = match path {
+            Rfd2DrawPath::Fill { style, .. } => style,
+            Rfd2DrawPath::Stroke { style, .. } => style,
+        };
+        if let Rfd2FillStyle::Bitmap { bitmap_id, .. } = style
+            && *bitmap_id != 0
+            && !ids.contains(bitmap_id)
+        {
+            ids.push(*bitmap_id);
+        }
+    }
+    ids
+}
+
 #[derive(Clone)]
 struct PresenterSnapshot {
     shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
+    bitmap_to_shapes: BTreeMap<u32, BTreeSet<u32>>,
     bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
     hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
@@ -1535,6 +1635,7 @@ pub struct Rfd2WgpuPresenter {
     canvas: HtmlCanvasElement,
     backend: WgpuRenderBackend<SwapChainTarget>,
     shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
+    bitmap_to_shapes: BTreeMap<u32, BTreeSet<u32>>,
     shape_caches: BTreeMap<u32, ShapeTessCache>,
     bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
@@ -1544,6 +1645,11 @@ pub struct Rfd2WgpuPresenter {
     output_size: (u32, u32),
     scale_x: f32,
     scale_y: f32,
+    current_quality: StageQuality,
+    last_stage_size: (u32, u32),
+    last_clear_color: Color,
+    last_commands: Vec<Rfd2Command>,
+    has_last_frame: bool,
     resource_gen: u64,
     last_snapshot: Option<(u64, Arc<PresenterSnapshot>)>,
     snapshots: BTreeMap<u32, Arc<PresenterSnapshot>>,
@@ -1556,257 +1662,48 @@ impl Rfd2WgpuPresenter {
         self.resource_gen = self.resource_gen.wrapping_add(1);
         self.last_snapshot = None;
     }
-}
 
-#[wasm_bindgen]
-impl Rfd2WgpuPresenter {
-    /// Initializes a `WgpuRenderBackend<SwapChainTarget>` (`wgpu-webgl`) on the
-    /// supplied canvas without logging console errors on fallback.
-    pub async fn create(canvas: HtmlCanvasElement) -> Result<Rfd2WgpuPresenter, JsValue> {
-        let mut backend = WgpuRenderBackend::for_canvas(canvas.clone(), false)
-            .await
-            .map_err(|e| JsValue::from_str(&format!("wgpu-webgl init unavailable: {e}")))?;
-        backend.set_quality(StageQuality::High);
-        Ok(Self {
-            canvas,
-            backend,
-            shape_defs: BTreeMap::new(),
-            shape_caches: BTreeMap::new(),
-            bitmaps: BTreeMap::new(),
-            vector_caches: BTreeMap::new(),
-            hi_dpi_caches: BTreeMap::new(),
-            dirty_vector_cache_ids: BTreeSet::new(),
-            next_vc_seq: 1,
-            output_size: (0, 0),
-            scale_x: 1.0,
-            scale_y: 1.0,
-            resource_gen: 1,
-            last_snapshot: None,
-            snapshots: BTreeMap::new(),
-            next_snapshot_id: 1,
-        })
-    }
-
-    pub fn renderer_name(&self) -> String {
-        "wgpu-webgl".to_string()
-    }
-
-    pub fn clear_resources(&mut self) {
-        self.shape_defs.clear();
-        self.shape_caches.clear();
-        self.bitmaps.clear();
-        self.vector_caches.clear();
-        self.hi_dpi_caches.clear();
-        self.dirty_vector_cache_ids.clear();
-        self.snapshots.clear();
-        self.mark_resources_dirty();
-    }
-
-    pub fn snapshot_resources(&mut self) -> u32 {
-        let id = self.next_snapshot_id;
-        self.next_snapshot_id = self.next_snapshot_id.wrapping_add(1).max(1);
-        if self.snapshots.len() >= MAX_SNAPSHOTS
-            && let Some(oldest) = self.snapshots.keys().next().copied()
-        {
-            self.snapshots.remove(&oldest);
+    fn register_shape_bitmap_refs(&mut self, shape_id: u32, shape: &Rfd2Shape) {
+        for bmp_id in shape_referenced_bitmaps(shape) {
+            self.bitmap_to_shapes
+                .entry(bmp_id)
+                .or_default()
+                .insert(shape_id);
         }
-        // Copy-on-write O(1) reuse when no GPU shapes/bitmaps/caches mutated since the
-        // previous rollback snapshot (99%+ of steady gameplay frames).
-        let snap = if let Some((snap_gen, ref cached)) = self.last_snapshot
-            && snap_gen == self.resource_gen
-        {
-            Arc::clone(cached)
-        } else {
-            let fresh = Arc::new(PresenterSnapshot {
-                shape_defs: self.shape_defs.clone(),
-                bitmaps: self.bitmaps.clone(),
-                vector_caches: self.vector_caches.clone(),
-                hi_dpi_caches: self.hi_dpi_caches.clone(),
-                dirty_vector_cache_ids: self.dirty_vector_cache_ids.clone(),
-            });
-            self.last_snapshot = Some((self.resource_gen, Arc::clone(&fresh)));
-            fresh
-        };
-        self.snapshots.insert(id, snap);
-        id
     }
 
-    pub fn restore_resources(&mut self, snap_id: u32) -> bool {
-        let Some(snap) = self.snapshots.get(&snap_id).cloned() else {
-            return false;
-        };
-        let prev_shape_defs = std::mem::replace(&mut self.shape_defs, snap.shape_defs.clone());
-        // Preserve already-tessellated GPU shapes whose definitions did not change.
-        self.shape_caches.retain(|id, _| {
-            matches!(
-                (prev_shape_defs.get(id), self.shape_defs.get(id)),
-                (Some(old_def), Some(new_def)) if Arc::ptr_eq(old_def, new_def)
-            )
-        });
-        self.bitmaps = snap.bitmaps.clone();
-        self.vector_caches = snap.vector_caches.clone();
-        self.hi_dpi_caches = snap.hi_dpi_caches.clone();
-        self.dirty_vector_cache_ids = snap.dirty_vector_cache_ids.clone();
-        self.resource_gen = self.resource_gen.wrapping_add(1);
-        self.last_snapshot = Some((self.resource_gen, snap));
-        true
+    fn unregister_shape_bitmap_refs(&mut self, shape_id: u32, old_shape: &Rfd2Shape) {
+        for bmp_id in shape_referenced_bitmaps(old_shape) {
+            if let Some(set) = self.bitmap_to_shapes.get_mut(&bmp_id) {
+                set.remove(&shape_id);
+                if set.is_empty() {
+                    self.bitmap_to_shapes.remove(&bmp_id);
+                }
+            }
+        }
     }
 
-    pub fn release_snapshot(&mut self, snap_id: u32) {
-        self.snapshots.remove(&snap_id);
+    fn invalidate_shapes_for_bitmap(&mut self, bitmap_id: u32) {
+        if let Some(shape_ids) = self.bitmap_to_shapes.get(&bitmap_id) {
+            for shape_id in shape_ids {
+                self.shape_caches.remove(shape_id);
+            }
+        }
     }
 
-    pub fn present_packet(
+    fn draw_commands_to_surface(
         &mut self,
-        packet_bytes: &[u8],
+        stage_w_u32: u32,
+        stage_h_u32: u32,
+        clear_color: Color,
+        commands: &[Rfd2Command],
         out_width: u32,
         out_height: u32,
-        draw_canvas: bool,
-    ) -> Result<(), JsValue> {
-        let frame = decode_rfd2_packet(packet_bytes, !draw_canvas, &mut self.next_vc_seq)
-            .map_err(|e| JsValue::from_str(&e))?;
-
-        let has_resource_mutation = !frame.freed_shapes.is_empty()
-            || !frame.freed_bitmaps.is_empty()
-            || !frame.dirty_bitmaps.is_empty()
-            || !frame.dirty_bitmap_rects.is_empty()
-            || !frame.dirty_shapes.is_empty()
-            || !frame.dirty_vector_caches.is_empty();
-        if has_resource_mutation {
-            self.mark_resources_dirty();
-        }
-
-        for id in &frame.freed_shapes {
-            self.shape_defs.remove(id);
-            self.shape_caches.remove(id);
-        }
-        for id in &frame.freed_bitmaps {
-            self.bitmaps.remove(id);
-            self.vector_caches.remove(id);
-            self.hi_dpi_caches.remove(id);
-            self.dirty_vector_cache_ids.remove(id);
-        }
-
-        let incoming_vc_ids: BTreeSet<u32> =
-            frame.dirty_vector_caches.iter().map(|vc| vc.id).collect();
-
-        for bmp in &frame.dirty_bitmaps {
-            if bmp.width == 0 || bmp.height == 0 {
-                continue;
-            }
-            if incoming_vc_ids.contains(&bmp.id) {
-                // This bitmap is backed by a lossless CCH1 vector cache that will be
-                // rasterized natively on the GPU; skip uploading the 1x SoftCanvas fallback.
-                continue;
-            }
-            // Non-CCH1 bitmap update supersedes any prior vector cache with the same ID.
-            self.vector_caches.remove(&bmp.id);
-            self.hi_dpi_caches.remove(&bmp.id);
-            self.dirty_vector_cache_ids.remove(&bmp.id);
-
-            if bmp.rgba.is_empty() {
-                // 0-byte empty transparent texture placeholder emitted by create_empty_texture.
-                if let (Some(nw), Some(nh)) = (
-                    NonZeroU32::new(bmp.width.min(MAX_GPU_DIM)),
-                    NonZeroU32::new(bmp.height.min(MAX_GPU_DIM)),
-                ) && let Ok(handle) = self.backend.create_empty_texture(nw, nh)
-                {
-                    self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
-                }
-                continue;
-            }
-            let expected_len = (bmp.width as usize)
-                .checked_mul(bmp.height as usize)
-                .and_then(|px| px.checked_mul(4));
-            if expected_len != Some(bmp.rgba.len()) {
-                continue;
-            }
-
-            if let Some((existing, ew, eh)) = self.bitmaps.get(&bmp.id)
-                && *ew == bmp.width
-                && *eh == bmp.height
-                && Arc::strong_count(&existing.0) == 1
-            {
-                let handle = existing.clone();
-                let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
-                if self
-                    .backend
-                    .update_texture(
-                        &handle,
-                        r_bmp,
-                        PixelRegion::for_whole_size(bmp.width, bmp.height),
-                    )
-                    .is_ok()
-                {
-                    continue;
-                }
-            }
-            let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
-            if let Ok(handle) = self.backend.register_bitmap(r_bmp) {
-                self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
-            }
-        }
-
-        for rect in &frame.dirty_bitmap_rects {
-            if rect.width == 0 || rect.height == 0 {
-                continue;
-            }
-            let expected_len = (rect.width as usize)
-                .checked_mul(rect.height as usize)
-                .and_then(|px| px.checked_mul(4));
-            if expected_len != Some(rect.rgba.len()) {
-                continue;
-            }
-            let (is_shared, existing, ew, eh) = match self.bitmaps.get(&rect.id) {
-                Some((h, ew, eh)) => (Arc::strong_count(&h.0) > 1, h.clone(), *ew, *eh),
-                None => continue,
-            };
-            self.vector_caches.remove(&rect.id);
-            self.hi_dpi_caches.remove(&rect.id);
-            self.dirty_vector_cache_ids.remove(&rect.id);
-
-            let target_handle = if is_shared {
-                match self.backend.clone_texture(&existing) {
-                    Ok(cloned) => {
-                        self.bitmaps.insert(rect.id, (cloned.clone(), ew, eh));
-                        cloned
-                    }
-                    Err(_) => existing,
-                }
-            } else {
-                existing
-            };
-            let _ = self.backend.update_texture_subrect(
-                &target_handle,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                &rect.rgba,
-            );
-        }
-
-        for shape in frame.dirty_shapes {
-            let id = shape.id;
-            self.shape_defs.insert(id, Arc::new(shape));
-            self.shape_caches.remove(&id);
-        }
-
-        for vc in frame.dirty_vector_caches {
-            let id = vc.id;
-            self.bitmaps.remove(&id);
-            self.vector_caches.insert(id, vc);
-            self.dirty_vector_cache_ids.insert(id);
-        }
-
-        if !draw_canvas {
-            return Ok(());
-        }
-
+    ) {
         let target_w = out_width.max(1).min(MAX_GPU_DIM);
         let target_h = out_height.max(1).min(MAX_GPU_DIM);
-        let stage_w = frame.width.max(1) as f32;
-        let stage_h = frame.height.max(1) as f32;
+        let stage_w = stage_w_u32.max(1) as f32;
+        let stage_h = stage_h_u32.max(1) as f32;
         let scale_x = target_w as f32 / stage_w;
         let scale_y = target_h as f32 / stage_h;
 
@@ -1928,9 +1825,344 @@ impl Rfd2WgpuPresenter {
             });
         }
 
-        let stage_cmds = build_command_list(&frame.commands, &mut cmd_ctx, scale_x, scale_y);
+        let stage_cmds = build_command_list(commands, &mut cmd_ctx, scale_x, scale_y);
         self.backend
-            .submit_frame(frame.clear_color, stage_cmds, cache_entries);
+            .submit_frame(clear_color, stage_cmds, cache_entries);
+    }
+}
+
+#[wasm_bindgen]
+impl Rfd2WgpuPresenter {
+    /// Initializes a `WgpuRenderBackend<SwapChainTarget>` (`wgpu-webgl`) on the
+    /// supplied canvas without logging console errors on fallback.
+    pub async fn create(canvas: HtmlCanvasElement) -> Result<Rfd2WgpuPresenter, JsValue> {
+        let mut backend = WgpuRenderBackend::for_canvas(canvas.clone(), false)
+            .await
+            .map_err(|e| JsValue::from_str(&format!("wgpu-webgl init unavailable: {e}")))?;
+        backend.set_quality(StageQuality::High);
+        Ok(Self {
+            canvas,
+            backend,
+            shape_defs: BTreeMap::new(),
+            bitmap_to_shapes: BTreeMap::new(),
+            shape_caches: BTreeMap::new(),
+            bitmaps: BTreeMap::new(),
+            vector_caches: BTreeMap::new(),
+            hi_dpi_caches: BTreeMap::new(),
+            dirty_vector_cache_ids: BTreeSet::new(),
+            next_vc_seq: 1,
+            output_size: (0, 0),
+            scale_x: 1.0,
+            scale_y: 1.0,
+            current_quality: StageQuality::High,
+            last_stage_size: (0, 0),
+            last_clear_color: Color::WHITE,
+            last_commands: Vec::new(),
+            has_last_frame: false,
+            resource_gen: 1,
+            last_snapshot: None,
+            snapshots: BTreeMap::new(),
+            next_snapshot_id: 1,
+        })
+    }
+
+    pub fn renderer_name(&self) -> String {
+        "wgpu-webgl".to_string()
+    }
+
+    pub fn clear_resources(&mut self) {
+        self.shape_defs.clear();
+        self.bitmap_to_shapes.clear();
+        self.shape_caches.clear();
+        self.bitmaps.clear();
+        self.vector_caches.clear();
+        self.hi_dpi_caches.clear();
+        self.dirty_vector_cache_ids.clear();
+        self.last_commands.clear();
+        self.has_last_frame = false;
+        self.snapshots.clear();
+        self.mark_resources_dirty();
+    }
+
+    pub fn snapshot_resources(&mut self) -> u32 {
+        let id = self.next_snapshot_id;
+        self.next_snapshot_id = self.next_snapshot_id.wrapping_add(1).max(1);
+        if self.snapshots.len() >= MAX_SNAPSHOTS
+            && let Some(oldest) = self.snapshots.keys().next().copied()
+        {
+            self.snapshots.remove(&oldest);
+        }
+        // Copy-on-write O(1) reuse when no GPU shapes/bitmaps/caches mutated since the
+        // previous rollback snapshot (99%+ of steady gameplay frames).
+        let snap = if let Some((snap_gen, ref cached)) = self.last_snapshot
+            && snap_gen == self.resource_gen
+        {
+            Arc::clone(cached)
+        } else {
+            let fresh = Arc::new(PresenterSnapshot {
+                shape_defs: self.shape_defs.clone(),
+                bitmap_to_shapes: self.bitmap_to_shapes.clone(),
+                bitmaps: self.bitmaps.clone(),
+                vector_caches: self.vector_caches.clone(),
+                hi_dpi_caches: self.hi_dpi_caches.clone(),
+                dirty_vector_cache_ids: self.dirty_vector_cache_ids.clone(),
+            });
+            self.last_snapshot = Some((self.resource_gen, Arc::clone(&fresh)));
+            fresh
+        };
+        self.snapshots.insert(id, snap);
+        id
+    }
+
+    pub fn restore_resources(&mut self, snap_id: u32) -> bool {
+        let Some(snap) = self.snapshots.get(&snap_id).cloned() else {
+            return false;
+        };
+        let prev_shape_defs = std::mem::replace(&mut self.shape_defs, snap.shape_defs.clone());
+        let prev_bitmaps = std::mem::replace(&mut self.bitmaps, snap.bitmaps.clone());
+        self.bitmap_to_shapes = snap.bitmap_to_shapes.clone();
+        // Preserve already-tessellated GPU shapes only when BOTH their vector definition
+        // AND every referenced bitmap handle's GPU texture identity are unchanged.
+        self.shape_caches.retain(|id, _| {
+            let Some(old_def) = prev_shape_defs.get(id) else {
+                return false;
+            };
+            let Some(new_def) = self.shape_defs.get(id) else {
+                return false;
+            };
+            if !Arc::ptr_eq(old_def, new_def) {
+                return false;
+            }
+            for bmp_id in shape_referenced_bitmaps(new_def) {
+                let same_bmp = matches!(
+                    (prev_bitmaps.get(&bmp_id), self.bitmaps.get(&bmp_id)),
+                    (Some((old_h, _, _)), Some((new_h, _, _))) if Arc::ptr_eq(&old_h.0, &new_h.0)
+                );
+                if !same_bmp {
+                    return false;
+                }
+            }
+            true
+        });
+        self.vector_caches = snap.vector_caches.clone();
+        self.hi_dpi_caches = snap.hi_dpi_caches.clone();
+        self.dirty_vector_cache_ids = snap.dirty_vector_cache_ids.clone();
+        self.resource_gen = self.resource_gen.wrapping_add(1);
+        self.last_snapshot = Some((self.resource_gen, snap));
+        true
+    }
+
+    /// Re-presents the most recently drawn frame's cached command list at a new canvas
+    /// backing size without re-applying `dirty_bitmaps` / `DRT1` subrects or triggering CoW.
+    pub fn re_present_last_frame(&mut self, out_width: u32, out_height: u32) -> Result<bool, JsValue> {
+        if !self.has_last_frame {
+            return Ok(false);
+        }
+        let (stage_w, stage_h) = self.last_stage_size;
+        let clear_color = self.last_clear_color;
+        let commands = std::mem::take(&mut self.last_commands);
+        self.draw_commands_to_surface(
+            stage_w,
+            stage_h,
+            clear_color,
+            &commands,
+            out_width,
+            out_height,
+        );
+        self.last_commands = commands;
+        Ok(true)
+    }
+
+    pub fn release_snapshot(&mut self, snap_id: u32) {
+        self.snapshots.remove(&snap_id);
+    }
+
+    pub fn present_packet(
+        &mut self,
+        packet_bytes: &[u8],
+        out_width: u32,
+        out_height: u32,
+        draw_canvas: bool,
+    ) -> Result<(), JsValue> {
+        let frame = decode_rfd2_packet(packet_bytes, !draw_canvas, &mut self.next_vc_seq)
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        let has_resource_mutation = !frame.freed_shapes.is_empty()
+            || !frame.freed_bitmaps.is_empty()
+            || !frame.dirty_bitmaps.is_empty()
+            || !frame.dirty_bitmap_rects.is_empty()
+            || !frame.dirty_shapes.is_empty()
+            || !frame.dirty_vector_caches.is_empty();
+        if has_resource_mutation {
+            self.mark_resources_dirty();
+        }
+
+        if let Some(q) = frame.stage_quality
+            && self.current_quality != q
+        {
+            self.current_quality = q;
+            self.backend.set_quality(q);
+        }
+
+        for id in &frame.freed_shapes {
+            if let Some(old_shape) = self.shape_defs.remove(id) {
+                self.unregister_shape_bitmap_refs(*id, &old_shape);
+            }
+            self.shape_caches.remove(id);
+        }
+        for id in &frame.freed_bitmaps {
+            self.bitmaps.remove(id);
+            self.invalidate_shapes_for_bitmap(*id);
+            self.vector_caches.remove(id);
+            self.hi_dpi_caches.remove(id);
+            self.dirty_vector_cache_ids.remove(id);
+        }
+
+        let incoming_vc_ids: BTreeSet<u32> =
+            frame.dirty_vector_caches.iter().map(|vc| vc.id).collect();
+
+        for bmp in &frame.dirty_bitmaps {
+            if bmp.width == 0 || bmp.height == 0 {
+                continue;
+            }
+            if incoming_vc_ids.contains(&bmp.id) {
+                // This bitmap is backed by a lossless CCH1 vector cache that will be
+                // rasterized natively on the GPU; skip uploading the 1x SoftCanvas fallback.
+                continue;
+            }
+            // Non-CCH1 bitmap update supersedes any prior vector cache with the same ID.
+            self.vector_caches.remove(&bmp.id);
+            self.hi_dpi_caches.remove(&bmp.id);
+            self.dirty_vector_cache_ids.remove(&bmp.id);
+
+            if bmp.rgba.is_empty() {
+                // 0-byte empty transparent texture placeholder emitted by create_empty_texture.
+                if let (Some(nw), Some(nh)) = (
+                    NonZeroU32::new(bmp.width.min(MAX_GPU_DIM)),
+                    NonZeroU32::new(bmp.height.min(MAX_GPU_DIM)),
+                ) && let Ok(handle) = self.backend.create_empty_texture(nw, nh)
+                {
+                    self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                    self.invalidate_shapes_for_bitmap(bmp.id);
+                }
+                continue;
+            }
+            let expected_len = (bmp.width as usize)
+                .checked_mul(bmp.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected_len != Some(bmp.rgba.len()) {
+                continue;
+            }
+
+            if let Some((existing, ew, eh)) = self.bitmaps.get(&bmp.id)
+                && *ew == bmp.width
+                && *eh == bmp.height
+                && Arc::strong_count(&existing.0) == 1
+            {
+                let handle = existing.clone();
+                let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
+                if self
+                    .backend
+                    .update_texture(
+                        &handle,
+                        r_bmp,
+                        PixelRegion::for_whole_size(bmp.width, bmp.height),
+                    )
+                    .is_ok()
+                {
+                    continue;
+                }
+            }
+            let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
+            if let Ok(handle) = self.backend.register_bitmap(r_bmp) {
+                self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                // Copy-on-write replacement allocated a new GPU texture view; invalidate
+                // any cached shapes bound to the previous texture (e.g. beginBitmapFill).
+                self.invalidate_shapes_for_bitmap(bmp.id);
+            }
+        }
+
+        let mut flushed_for_subrects = false;
+        for rect in &frame.dirty_bitmap_rects {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let expected_len = (rect.width as usize)
+                .checked_mul(rect.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected_len != Some(rect.rgba.len()) {
+                continue;
+            }
+            let (is_shared, existing, ew, eh) = match self.bitmaps.get(&rect.id) {
+                Some((h, ew, eh)) => (Arc::strong_count(&h.0) > 1, h.clone(), *ew, *eh),
+                None => continue,
+            };
+            self.vector_caches.remove(&rect.id);
+            self.hi_dpi_caches.remove(&rect.id);
+            self.dirty_vector_cache_ids.remove(&rect.id);
+
+            let (target_handle, need_flush) = if is_shared {
+                match self.backend.clone_texture(&existing) {
+                    Ok(cloned) => {
+                        self.bitmaps.insert(rect.id, (cloned.clone(), ew, eh));
+                        self.invalidate_shapes_for_bitmap(rect.id);
+                        // clone_texture already called submit_direct for copy_texture_to_texture.
+                        flushed_for_subrects = true;
+                        (cloned, false)
+                    }
+                    Err(_) => (existing, !flushed_for_subrects),
+                }
+            } else {
+                (existing, !flushed_for_subrects)
+            };
+            if need_flush {
+                flushed_for_subrects = true;
+            }
+            let _ = self.backend.update_texture_subrect_with_flush(
+                &target_handle,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                &rect.rgba,
+                need_flush,
+            );
+        }
+
+        for shape in frame.dirty_shapes {
+            let id = shape.id;
+            let arc_shape = Arc::new(shape);
+            if let Some(old_shape) = self.shape_defs.insert(id, Arc::clone(&arc_shape)) {
+                self.unregister_shape_bitmap_refs(id, &old_shape);
+            }
+            self.register_shape_bitmap_refs(id, &arc_shape);
+            self.shape_caches.remove(&id);
+        }
+
+        for vc in frame.dirty_vector_caches {
+            let id = vc.id;
+            self.bitmaps.remove(&id);
+            self.invalidate_shapes_for_bitmap(id);
+            self.vector_caches.insert(id, vc);
+            self.dirty_vector_cache_ids.insert(id);
+        }
+
+        if !draw_canvas {
+            return Ok(());
+        }
+
+        self.draw_commands_to_surface(
+            frame.width,
+            frame.height,
+            frame.clear_color,
+            &frame.commands,
+            out_width,
+            out_height,
+        );
+        self.last_stage_size = (frame.width, frame.height);
+        self.last_clear_color = frame.clear_color;
+        self.last_commands = frame.commands;
+        self.has_last_frame = true;
         Ok(())
     }
 }

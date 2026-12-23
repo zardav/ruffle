@@ -65,6 +65,7 @@ export interface WorkerControllerSnapshot {
     virtualTime: VirtualTimeSnapshot;
     memoryStats: DeterministicMemoryStats;
     recordedEvents?: StampedReplayEvent[] | undefined;
+    recordedEventsDelta?: StampedReplayEvent[] | undefined;
 }
 
 export interface SerializedWorkerError {

@@ -337,14 +337,24 @@ fn register_rfd2_shape<T: RenderTarget>(
             Rfd2DrawPath::Stroke {
                 width,
                 cap,
+                end_cap,
                 join,
                 miter_limit,
                 is_closed,
+                allow_scale_x,
+                allow_scale_y,
+                is_pixel_hinted,
+                allow_close,
                 style,
                 ops,
             } => {
                 let swf_fill = convert_fill_style(style, &mut local_bitmaps);
-                let cap_style = match *cap {
+                let start_cap_style = match *cap {
+                    1 => LineCapStyle::Round,
+                    2 => LineCapStyle::Square,
+                    _ => LineCapStyle::None,
+                };
+                let end_cap_style = match *end_cap {
                     1 => LineCapStyle::Round,
                     2 => LineCapStyle::Square,
                     _ => LineCapStyle::None,
@@ -356,9 +366,13 @@ fn register_rfd2_shape<T: RenderTarget>(
                 };
                 let line = LineStyle::new()
                     .with_width(Twips::from_pixels(f64::from(width.max(0.0))))
-                    .with_start_cap(cap_style)
-                    .with_end_cap(cap_style)
+                    .with_start_cap(start_cap_style)
+                    .with_end_cap(end_cap_style)
                     .with_join_style(join_style)
+                    .with_allow_scale_x(*allow_scale_x)
+                    .with_allow_scale_y(*allow_scale_y)
+                    .with_is_pixel_hinted(*is_pixel_hinted)
+                    .with_allow_close(*allow_close)
                     .with_fill_style(swf_fill);
                 let style_idx = owned_lines.len();
                 owned_lines.push(line);
@@ -693,6 +707,7 @@ fn build_command_list<T: RenderTarget>(
                 bitmap_id,
                 transform,
                 smoothing,
+                pixel_snapping,
                 region,
             } => {
                 if let Some(hc) = ctx.hi_dpi_caches.get(bitmap_id) {
@@ -737,7 +752,7 @@ fn build_command_list<T: RenderTarget>(
                         bitmap: handle.clone(),
                         transform: t,
                         smoothing: *smoothing,
-                        pixel_snapping: PixelSnapping::Never,
+                        pixel_snapping: *pixel_snapping,
                         region: pixel_region,
                     });
                 }
@@ -823,9 +838,27 @@ fn append_virtual_cursor_commands(list: &mut CommandList, cx: f32, cy: f32, scal
 /// Supports lossless `CCH1` GPU offscreen vector caches + all Flash 8 filters,
 /// `DRT1` partial dirty-rect texture uploads, 0-byte empty transparent texture
 /// placeholders, and scale-aware vector tessellation caching.
+fn shape_referenced_bitmaps(shape: &Rfd2Shape) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for path in &shape.paths {
+        let style = match path {
+            Rfd2DrawPath::Fill { style, .. } => style,
+            Rfd2DrawPath::Stroke { style, .. } => style,
+        };
+        if let Rfd2FillStyle::Bitmap { bitmap_id, .. } = style
+            && *bitmap_id != 0
+            && !ids.contains(bitmap_id)
+        {
+            ids.push(*bitmap_id);
+        }
+    }
+    ids
+}
+
 pub struct WgpuPacketRenderer<T: RenderTarget> {
     backend: WgpuRenderBackend<T>,
     shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
+    bitmap_to_shapes: BTreeMap<u32, BTreeSet<u32>>,
     shape_caches: BTreeMap<u32, ShapeTessCache>,
     bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
@@ -837,6 +870,7 @@ pub struct WgpuPacketRenderer<T: RenderTarget> {
     last_scale_x: f32,
     last_scale_y: f32,
     quality: StageQuality,
+    last_swf_quality: Option<StageQuality>,
 }
 
 impl<T: RenderTarget> WgpuPacketRenderer<T> {
@@ -854,6 +888,7 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         Ok(Self {
             backend,
             shape_defs: BTreeMap::new(),
+            bitmap_to_shapes: BTreeMap::new(),
             shape_caches: BTreeMap::new(),
             bitmaps: BTreeMap::new(),
             vector_caches: BTreeMap::new(),
@@ -865,7 +900,36 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
             last_scale_x: scale as f32,
             last_scale_y: scale as f32,
             quality,
+            last_swf_quality: None,
         })
+    }
+
+    fn register_shape_bitmap_refs(&mut self, shape_id: u32, shape: &Rfd2Shape) {
+        for bmp_id in shape_referenced_bitmaps(shape) {
+            self.bitmap_to_shapes
+                .entry(bmp_id)
+                .or_default()
+                .insert(shape_id);
+        }
+    }
+
+    fn unregister_shape_bitmap_refs(&mut self, shape_id: u32, old_shape: &Rfd2Shape) {
+        for bmp_id in shape_referenced_bitmaps(old_shape) {
+            if let Some(set) = self.bitmap_to_shapes.get_mut(&bmp_id) {
+                set.remove(&shape_id);
+                if set.is_empty() {
+                    self.bitmap_to_shapes.remove(&bmp_id);
+                }
+            }
+        }
+    }
+
+    fn invalidate_shapes_for_bitmap(&mut self, bitmap_id: u32) {
+        if let Some(shape_ids) = self.bitmap_to_shapes.get(&bitmap_id) {
+            for shape_id in shape_ids {
+                self.shape_caches.remove(shape_id);
+            }
+        }
     }
 
     pub fn set_quality_and_scale(&mut self, quality: StageQuality, scale: u32) {
@@ -895,11 +959,13 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
     /// are never leaked in VRAM).
     pub fn clear_resources(&mut self) {
         self.shape_defs.clear();
+        self.bitmap_to_shapes.clear();
         self.shape_caches.clear();
         self.bitmaps.clear();
         self.vector_caches.clear();
         self.hi_dpi_caches.clear();
         self.dirty_vector_cache_ids.clear();
+        self.last_swf_quality = None;
     }
 
     /// Evicts freed resources, uploads dirty bitmaps / `DRT1` subrects / shapes,
@@ -910,12 +976,24 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         frame: &Rfd2Frame,
         virtual_cursor: Option<(f32, f32)>,
     ) -> (u32, u32) {
+        if let Some(q) = frame.stage_quality
+            && self.last_swf_quality != Some(q)
+        {
+            self.last_swf_quality = Some(q);
+            if q != StageQuality::High || self.quality != q {
+                self.backend.set_quality(q);
+            }
+        }
+
         for id in &frame.freed_shapes {
-            self.shape_defs.remove(id);
+            if let Some(old_shape) = self.shape_defs.remove(id) {
+                self.unregister_shape_bitmap_refs(*id, &old_shape);
+            }
             self.shape_caches.remove(id);
         }
         for id in &frame.freed_bitmaps {
             self.bitmaps.remove(id);
+            self.invalidate_shapes_for_bitmap(*id);
             self.vector_caches.remove(id);
             self.hi_dpi_caches.remove(id);
             self.dirty_vector_cache_ids.remove(id);
@@ -944,6 +1022,7 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
                 ) && let Ok(handle) = self.backend.create_empty_texture(nw, nh)
                 {
                     self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                    self.invalidate_shapes_for_bitmap(bmp.id);
                 }
                 continue;
             }
@@ -979,10 +1058,12 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
             let r_bmp = Bitmap::new(bmp.width, bmp.height, BitmapFormat::Rgba, &bmp.rgba);
             if let Ok(handle) = self.backend.register_bitmap(r_bmp) {
                 self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                self.invalidate_shapes_for_bitmap(bmp.id);
             }
         }
 
         // Apply DRT1 partial dirty-rect sub-uploads into existing GPU textures.
+        let mut flushed_for_subrects = false;
         for rect in &frame.dirty_bitmap_rects {
             if rect.width == 0 || rect.height == 0 {
                 continue;
@@ -1004,30 +1085,40 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
             self.hi_dpi_caches.remove(&rect.id);
             self.dirty_vector_cache_ids.remove(&rect.id);
 
-            let target_handle = if Arc::strong_count(&existing.0) > 1 {
+            let (target_handle, need_flush) = if Arc::strong_count(&existing.0) > 1 {
                 match self.backend.clone_texture(&existing) {
                     Ok(cloned) => {
                         self.bitmaps.insert(rect.id, (cloned.clone(), ew, eh));
-                        cloned
+                        self.invalidate_shapes_for_bitmap(rect.id);
+                        flushed_for_subrects = true;
+                        (cloned, false)
                     }
-                    Err(_) => existing,
+                    Err(_) => (existing, !flushed_for_subrects),
                 }
             } else {
-                existing
+                (existing, !flushed_for_subrects)
             };
-            let _ = self.backend.update_texture_subrect(
+            if need_flush {
+                flushed_for_subrects = true;
+            }
+            let _ = self.backend.update_texture_subrect_with_flush(
                 &target_handle,
                 rect.x,
                 rect.y,
                 rect.width,
                 rect.height,
                 &rect.rgba,
+                need_flush,
             );
         }
 
         for shape in &frame.dirty_shapes {
             let id = shape.id;
-            self.shape_defs.insert(id, Arc::new(shape.clone()));
+            let arc_shape = Arc::new(shape.clone());
+            if let Some(old_shape) = self.shape_defs.insert(id, Arc::clone(&arc_shape)) {
+                self.unregister_shape_bitmap_refs(id, &old_shape);
+            }
+            self.register_shape_bitmap_refs(id, &arc_shape);
             self.shape_caches.remove(&id);
         }
 
@@ -1036,6 +1127,7 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
             let seq = self.next_vc_seq;
             self.next_vc_seq = self.next_vc_seq.wrapping_add(1);
             self.bitmaps.remove(&id);
+            self.invalidate_shapes_for_bitmap(id);
             self.vector_caches.insert(
                 id,
                 StoredVectorCache {

@@ -35,7 +35,8 @@ use ruffle_render::backend::{
     RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
 };
 use ruffle_render::bitmap::{
-    Bitmap, BitmapHandle, BitmapHandleImpl, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle,
+    Bitmap, BitmapHandle, BitmapHandleImpl, BitmapSource, PixelRegion, PixelSnapping, RgbaBufRead,
+    SyncHandle,
 };
 use ruffle_render::commands::{Command, CommandList, RenderBlendMode};
 use ruffle_render::error::Error;
@@ -53,7 +54,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;
@@ -74,13 +75,27 @@ impl ShapeHandleImpl for ProxyShapeHandle {}
 
 impl Drop for ProxyShapeHandle {
     fn drop(&mut self) {
-        if let Some(state) = self.state.upgrade()
+        let removed_shape = if let Some(state) = self.state.upgrade()
             && let Ok(mut st) = state.lock()
         {
-            st.shapes.remove(&self.id);
             st.dirty_shapes.remove(&self.id);
             st.freed_shapes.insert(self.id);
-        }
+            let removed = st.shapes.remove(&self.id);
+            if let Some(ref s) = removed
+                && let Some(entries) = st.shape_intern.get_mut(&s.content_hash)
+            {
+                entries.retain(|w| w.strong_count() > 0);
+                if entries.is_empty() {
+                    st.shape_intern.remove(&s.content_hash);
+                }
+            }
+            removed
+        } else {
+            None
+        };
+        // Drop any retained BitmapHandles AFTER unlocking ProxyRenderState so
+        // ProxyBitmapHandle::drop never re-entrantly deadlocks on the state mutex.
+        drop(removed_shape);
     }
 }
 
@@ -544,11 +559,16 @@ pub enum ProxyDrawPath {
     },
     Stroke {
         width: f32,
-        cap: u8,  // 0 = butt, 1 = round, 2 = square
-        join: u8, // 0 = miter, 1 = round, 2 = bevel
+        cap: u8,      // start cap: 0 = butt, 1 = round, 2 = square
+        end_cap: u8,  // end cap: 0 = butt, 1 = round, 2 = square
+        join: u8,     // 0 = miter, 1 = round, 2 = bevel
         miter_limit: f32,
         style: ProxyFillStyle,
         is_closed: bool,
+        allow_scale_x: bool,
+        allow_scale_y: bool,
+        is_pixel_hinted: bool,
+        allow_close: bool,
         ops: Vec<ProxyDrawOp>,
     },
 }
@@ -572,18 +592,33 @@ impl ProxyDrawPath {
             Self::Stroke {
                 width,
                 cap,
+                end_cap,
                 join,
                 miter_limit,
                 style,
                 is_closed,
+                allow_scale_x,
+                allow_scale_y,
+                is_pixel_hinted,
+                allow_close,
                 ops,
             } => {
                 out.push(1);
                 out.extend_from_slice(&width.to_le_bytes());
-                out.push(*cap);
+                // Pack start_cap (bits 0..2), end_cap (bits 2..4), explicit flag (bit 4 = 0x10).
+                let cap_wire = (*cap & 0x03) | ((*end_cap & 0x03) << 2) | 0x10;
+                out.push(cap_wire);
                 out.push(*join);
                 out.extend_from_slice(&miter_limit.to_le_bytes());
-                out.push(u8::from(*is_closed));
+                // Pack is_closed (bit 0), extended flags marker (bit 1), allow_scale_x (bit 2),
+                // allow_scale_y (bit 3), is_pixel_hinted (bit 4), allow_close (bit 5).
+                let closed_wire = u8::from(*is_closed)
+                    | 0x02
+                    | (u8::from(*allow_scale_x) << 2)
+                    | (u8::from(*allow_scale_y) << 3)
+                    | (u8::from(*is_pixel_hinted) << 4)
+                    | (u8::from(*allow_close) << 5);
+                out.push(closed_wire);
                 style.write_binary(out);
                 out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
                 for &op in ops {
@@ -594,18 +629,37 @@ impl ProxyDrawPath {
     }
 }
 
+fn encode_shape_paths(paths: &[ProxyDrawPath]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + paths.len() * 32);
+    buf.extend_from_slice(&(paths.len() as u32).to_le_bytes());
+    for path in paths {
+        path.write_binary(&mut buf);
+    }
+    buf
+}
+
 #[derive(Clone, Debug)]
 pub struct StoredShape {
     pub id: u32,
     pub paths: Vec<ProxyDrawPath>,
+    /// Retained BitmapHandles referenced by FillStyle::Bitmap paths so bitmaps used
+    /// solely inside vector shapes (e.g. `Graphics.beginBitmapFill`) are never freed
+    /// while the shape is still alive.
+    pub retained_bitmaps: Vec<BitmapHandle>,
+    pub content_hash: u64,
+    pub encoded_paths: Vec<u8>,
 }
 
 impl StoredShape {
     fn write_binary(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.id.to_le_bytes());
-        out.extend_from_slice(&(self.paths.len() as u32).to_le_bytes());
-        for path in &self.paths {
-            path.write_binary(out);
+        if !self.encoded_paths.is_empty() {
+            out.extend_from_slice(&self.encoded_paths);
+        } else {
+            out.extend_from_slice(&(self.paths.len() as u32).to_le_bytes());
+            for path in &self.paths {
+                path.write_binary(out);
+            }
         }
     }
 }
@@ -630,6 +684,7 @@ pub enum ProxyCommand {
         matrix: ProxyMatrix,
         color_transform: ProxyColorTransform,
         smoothing: bool,
+        pixel_snapping: u8, // 0 = Never, 1 = Auto, 2 = Always
         region: [u32; 4],
     },
     DrawRect {
@@ -679,7 +734,7 @@ fn encode_command_list_binary(list: &CommandList, out: &mut Vec<u8>) {
                 bitmap,
                 transform,
                 smoothing,
-                pixel_snapping: _,
+                pixel_snapping,
                 region,
             } => {
                 if let Some(bitmap_id) = extract_bitmap_id(bitmap) {
@@ -688,7 +743,12 @@ fn encode_command_list_binary(list: &CommandList, out: &mut Vec<u8>) {
                     out.extend_from_slice(&bitmap_id.to_le_bytes());
                     ProxyMatrix::from(transform.matrix).write_binary(out);
                     ProxyColorTransform::from(transform.color_transform).write_binary(out);
-                    out.push(u8::from(*smoothing));
+                    let snap_u8 = match pixel_snapping {
+                        PixelSnapping::Never => 0u8,
+                        PixelSnapping::Auto => 1u8,
+                        PixelSnapping::Always => 2u8,
+                    };
+                    out.push(u8::from(*smoothing) | (snap_u8 << 1));
                     out.extend_from_slice(&region.x_min.to_le_bytes());
                     out.extend_from_slice(&region.y_min.to_le_bytes());
                     out.extend_from_slice(&region.x_max.to_le_bytes());
@@ -775,6 +835,27 @@ pub const VECTOR_CACHE_CHUNK_MAGIC: [u8; 4] = *b"CCH1";
 /// textures (`[count: u32][id, x, y, w, h, rgba_len: u32, rgba_bytes]...`).
 pub const DIRTY_RECT_CHUNK_MAGIC: [u8; 4] = *b"DRT1";
 
+/// Optional fixed-size 20-byte trailing footer (`RFT1`...`1TFR`) appended at the very end
+/// of every `RFD2` packet carrying O(1) PCM slice coordinates, `StageQuality`, and UI
+/// cursor/visibility state (`[b"RFT1", pcm_offset: u32, pcm_count: u32, stage_quality: u8,
+/// mouse_visible: u8, mouse_cursor: u8, flags: u8, b"1TFR"]`).
+pub const FRAME_TRAILER_MAGIC: [u8; 4] = *b"RFT1";
+pub const FRAME_TRAILER_END_MAGIC: [u8; 4] = *b"1TFR";
+
+#[inline]
+fn stage_quality_to_u8(quality: StageQuality) -> u8 {
+    match quality {
+        StageQuality::Low => 0,
+        StageQuality::Medium => 1,
+        StageQuality::High => 2,
+        StageQuality::Best => 3,
+        StageQuality::High8x8 => 4,
+        StageQuality::High8x8Linear => 5,
+        StageQuality::High16x16 => 6,
+        StageQuality::High16x16Linear => 7,
+    }
+}
+
 struct StoredVectorCache {
     id: u32,
     seq: u64,
@@ -783,6 +864,20 @@ struct StoredVectorCache {
     clear: ProxyColor,
     commands_bin: Vec<u8>,
     filters_bin: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct DeferredDisplacementMap {
+    map_bitmap_id: u32,
+    map_point: (i32, i32),
+    component_x: u32,
+    component_y: u32,
+    scale_x: f32,
+    scale_y: f32,
+    viewscale_x: f32,
+    viewscale_y: f32,
+    mode: ruffle_render::filters::DisplacementMapFilterMode,
+    color: Color,
 }
 
 /// Lightweight handle-free cache recipe retained for lazy on-demand CPU rasterization
@@ -794,18 +889,7 @@ enum DeferredFilter {
     DropShadow(swf::DropShadowFilter),
     ColorMatrix(swf::ColorMatrixFilter),
     Bevel(swf::BevelFilter),
-}
-
-impl DeferredFilter {
-    fn to_filter(&self) -> Filter {
-        match self {
-            DeferredFilter::Blur(f) => Filter::BlurFilter(f.clone()),
-            DeferredFilter::Glow(f) => Filter::GlowFilter(f.clone()),
-            DeferredFilter::DropShadow(f) => Filter::DropShadowFilter(f.clone()),
-            DeferredFilter::ColorMatrix(f) => Filter::ColorMatrixFilter(f.clone()),
-            DeferredFilter::Bevel(f) => Filter::BevelFilter(f.clone()),
-        }
-    }
+    DisplacementMap(DeferredDisplacementMap),
 }
 
 struct DeferredCacheSource {
@@ -823,6 +907,25 @@ fn clone_filters_without_handles(filters: &[Filter]) -> Vec<DeferredFilter> {
             Filter::DropShadowFilter(d) => Some(DeferredFilter::DropShadow(d.clone())),
             Filter::ColorMatrixFilter(cm) => Some(DeferredFilter::ColorMatrix(cm.clone())),
             Filter::BevelFilter(bv) => Some(DeferredFilter::Bevel(bv.clone())),
+            Filter::DisplacementMapFilter(dm) => {
+                let map_bitmap_id = dm
+                    .map_bitmap
+                    .as_ref()
+                    .and_then(extract_bitmap_id)
+                    .unwrap_or(0);
+                Some(DeferredFilter::DisplacementMap(DeferredDisplacementMap {
+                    map_bitmap_id,
+                    map_point: dm.map_point,
+                    component_x: dm.component_x,
+                    component_y: dm.component_y,
+                    scale_x: dm.scale_x,
+                    scale_y: dm.scale_y,
+                    viewscale_x: dm.viewscale_x,
+                    viewscale_y: dm.viewscale_y,
+                    mode: dm.mode,
+                    color: dm.color,
+                }))
+            }
             _ => None,
         })
         .collect()
@@ -896,6 +999,13 @@ fn materialize_bitmap_rgba_locked(st: &mut ProxyRenderState, id: u32, depth: u8)
     if let Some(src) = st.deferred_cache_sources.remove(&id) {
         let mut deps = BTreeSet::new();
         collect_command_bitmap_ids(&src.commands, &st.shapes, &mut deps);
+        for df in &src.filters {
+            if let DeferredFilter::DisplacementMap(dm) = df
+                && dm.map_bitmap_id != 0
+            {
+                deps.insert(dm.map_bitmap_id);
+            }
+        }
         for dep_id in deps {
             if dep_id != id {
                 materialize_bitmap_rgba_locked(st, dep_id, depth + 1);
@@ -930,8 +1040,13 @@ fn materialize_bitmap_rgba_locked(st: &mut ProxyRenderState, id: u32, depth: u8)
             );
         }
         if !src.filters.is_empty() {
-            let filters: Vec<Filter> = src.filters.iter().map(DeferredFilter::to_filter).collect();
-            apply_filters_to_premul_rgba(width, height, &mut dst_rgba, &filters);
+            apply_deferred_filters_to_premul_rgba(
+                width,
+                height,
+                &mut dst_rgba,
+                &src.filters,
+                &st.bitmaps,
+            );
         }
         if let Some(bmp) = st.bitmaps.get_mut(&id) {
             bmp.rgba = dst_rgba;
@@ -1065,10 +1180,12 @@ fn encode_filters_binary(filters: &[Filter], out: &mut Vec<u8>) {
 
 pub struct ProxyRenderState {
     dimensions: ViewportDimensions,
+    stage_quality: StageQuality,
     next_shape_id: u32,
     next_bitmap_id: u32,
     next_vector_cache_seq: u64,
     shapes: BTreeMap<u32, StoredShape>,
+    shape_intern: BTreeMap<u64, Vec<Weak<ProxyShapeHandle>>>,
     bitmaps: BTreeMap<u32, StoredBitmap>,
     vector_caches: BTreeMap<u32, StoredVectorCache>,
     deferred_cache_sources: BTreeMap<u32, DeferredCacheSource>,
@@ -1092,10 +1209,12 @@ impl ProxyRenderState {
     fn new(dimensions: ViewportDimensions) -> Self {
         Self {
             dimensions,
+            stage_quality: StageQuality::High,
             next_shape_id: 1,
             next_bitmap_id: 1,
             next_vector_cache_seq: 1,
             shapes: BTreeMap::new(),
+            shape_intern: BTreeMap::new(),
             bitmaps: BTreeMap::new(),
             vector_caches: BTreeMap::new(),
             deferred_cache_sources: BTreeMap::new(),
@@ -1250,6 +1369,17 @@ impl ProxyRenderHandle {
         pcm_interleaved: &[f32],
         audio_digest: u64,
     ) -> Vec<u8> {
+        self.encode_frame_packet_with_ui(frame_index, pcm_interleaved, audio_digest, true, 0)
+    }
+
+    pub fn encode_frame_packet_with_ui(
+        &self,
+        frame_index: u32,
+        pcm_interleaved: &[f32],
+        audio_digest: u64,
+        mouse_visible: bool,
+        mouse_cursor: u8,
+    ) -> Vec<u8> {
         let mut st = self.state.lock().unwrap();
         let freed_shapes: Vec<u32> = st.freed_shapes.iter().copied().collect();
         st.freed_shapes.clear();
@@ -1353,15 +1483,19 @@ impl ProxyRenderHandle {
         out.extend_from_slice(&(cmd_slice.len() as u32).to_le_bytes());
         out.extend_from_slice(cmd_slice);
 
-        // PCM interleaved stereo f32 samples
-        out.extend_from_slice(&(pcm_interleaved.len() as u32).to_le_bytes());
+        // PCM interleaved stereo f32 samples (omit all-zero silent frames while keeping audio_digest)
+        let has_audible_pcm = pcm_interleaved.iter().any(|&s| s != 0.0);
+        let pcm_to_emit: &[f32] = if has_audible_pcm { pcm_interleaved } else { &[] };
+        out.extend_from_slice(&(pcm_to_emit.len() as u32).to_le_bytes());
         let pcm_start = out.len();
-        out.resize(pcm_start + pcm_interleaved.len() * 4, 0);
-        for (&sample, dst) in pcm_interleaved
-            .iter()
-            .zip(out[pcm_start..].as_chunks_mut::<4>().0)
-        {
-            *dst = sample.to_le_bytes();
+        if !pcm_to_emit.is_empty() {
+            out.resize(pcm_start + pcm_to_emit.len() * 4, 0);
+            for (&sample, dst) in pcm_to_emit
+                .iter()
+                .zip(out[pcm_start..].as_chunks_mut::<4>().0)
+            {
+                *dst = sample.to_le_bytes();
+            }
         }
 
         let mut dirty_vcs: Vec<&StoredVectorCache> = dirty_vc_ids
@@ -1412,6 +1546,16 @@ impl ProxyRenderHandle {
             }
         }
 
+        // Append fixed 20-byte RFT1...1TFR trailer for O(1) PCM slicing, StageQuality & UI cursor.
+        out.extend_from_slice(&FRAME_TRAILER_MAGIC);
+        out.extend_from_slice(&(pcm_start as u32).to_le_bytes());
+        out.extend_from_slice(&(pcm_to_emit.len() as u32).to_le_bytes());
+        out.push(stage_quality_to_u8(st.stage_quality));
+        out.push(u8::from(mouse_visible));
+        out.push(mouse_cursor);
+        out.push(0u8); // flags: 0 = full rendered frame
+        out.extend_from_slice(&FRAME_TRAILER_END_MAGIC);
+
         for id in uploaded_now {
             st.uploaded_bitmaps.insert(id);
         }
@@ -1427,8 +1571,21 @@ impl ProxyRenderHandle {
         pcm_interleaved: &[f32],
         audio_digest: u64,
     ) -> Vec<u8> {
+        self.encode_audio_only_packet_with_ui(frame_index, pcm_interleaved, audio_digest, true, 0)
+    }
+
+    pub fn encode_audio_only_packet_with_ui(
+        &self,
+        frame_index: u32,
+        pcm_interleaved: &[f32],
+        audio_digest: u64,
+        mouse_visible: bool,
+        mouse_cursor: u8,
+    ) -> Vec<u8> {
         let st = self.state.lock().unwrap();
-        let mut out = Vec::with_capacity(64 + pcm_interleaved.len() * 4);
+        let has_audible_pcm = pcm_interleaved.iter().any(|&s| s != 0.0);
+        let pcm_to_emit: &[f32] = if has_audible_pcm { pcm_interleaved } else { &[] };
+        let mut out = Vec::with_capacity(84 + pcm_to_emit.len() * 4);
         out.extend_from_slice(&FRAME_PACKET_MAGIC);
         out.extend_from_slice(&st.dimensions.width.to_le_bytes());
         out.extend_from_slice(&st.dimensions.height.to_le_bytes());
@@ -1442,15 +1599,25 @@ impl ProxyRenderHandle {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&(pcm_interleaved.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(pcm_to_emit.len() as u32).to_le_bytes());
         let pcm_start = out.len();
-        out.resize(pcm_start + pcm_interleaved.len() * 4, 0);
-        for (&sample, dst) in pcm_interleaved
-            .iter()
-            .zip(out[pcm_start..].as_chunks_mut::<4>().0)
-        {
-            *dst = sample.to_le_bytes();
+        if !pcm_to_emit.is_empty() {
+            out.resize(pcm_start + pcm_to_emit.len() * 4, 0);
+            for (&sample, dst) in pcm_to_emit
+                .iter()
+                .zip(out[pcm_start..].as_chunks_mut::<4>().0)
+            {
+                *dst = sample.to_le_bytes();
+            }
         }
+        out.extend_from_slice(&FRAME_TRAILER_MAGIC);
+        out.extend_from_slice(&(pcm_start as u32).to_le_bytes());
+        out.extend_from_slice(&(pcm_to_emit.len() as u32).to_le_bytes());
+        out.push(stage_quality_to_u8(st.stage_quality));
+        out.push(u8::from(mouse_visible));
+        out.push(mouse_cursor);
+        out.push(1u8); // flags: bit 0 = audio-only frame
+        out.extend_from_slice(&FRAME_TRAILER_END_MAGIC);
         out
     }
 }
@@ -1595,6 +1762,7 @@ impl ProxyRenderBackend {
         &mut self,
         style: &FillStyle,
         bitmap_source: &dyn BitmapSource,
+        retained_bitmaps: &mut Vec<BitmapHandle>,
     ) -> ProxyFillStyle {
         match style {
             FillStyle::Color(c) => ProxyFillStyle::Color {
@@ -1671,10 +1839,13 @@ impl ProxyRenderBackend {
                 is_smoothed,
                 is_repeating,
             } => {
-                let bmp_id = bitmap_source
-                    .bitmap_handle(*id, self)
-                    .and_then(|h| extract_bitmap_id(&h))
-                    .unwrap_or(0);
+                let bmp_id = if let Some(h) = bitmap_source.bitmap_handle(*id, self) {
+                    let extracted = extract_bitmap_id(&h).unwrap_or(0);
+                    retained_bitmaps.push(h);
+                    extracted
+                } else {
+                    0
+                };
                 ProxyFillStyle::Bitmap {
                     bitmap_id: bmp_id,
                     matrix: ProxyMatrix::from_swf_bitmap_matrix(*matrix),
@@ -1748,15 +1919,21 @@ fn convert_command_list(list: &CommandList) -> Vec<ProxyCommand> {
                 bitmap,
                 transform,
                 smoothing,
-                pixel_snapping: _,
+                pixel_snapping,
                 region,
             } => {
                 if let Some(bitmap_id) = extract_bitmap_id(bitmap) {
+                    let snap_u8 = match pixel_snapping {
+                        PixelSnapping::Never => 0u8,
+                        PixelSnapping::Auto => 1u8,
+                        PixelSnapping::Always => 2u8,
+                    };
                     out.push(ProxyCommand::RenderBitmap {
                         bitmap_id,
                         matrix: transform.matrix.into(),
                         color_transform: transform.color_transform.into(),
                         smoothing: *smoothing,
+                        pixel_snapping: snap_u8,
                         region: [region.x_min, region.y_min, region.x_max, region.y_max],
                     });
                 }
@@ -1768,6 +1945,7 @@ fn convert_command_list(list: &CommandList) -> Vec<ProxyCommand> {
                         matrix: transform.matrix.into(),
                         color_transform: transform.color_transform.into(),
                         smoothing: false,
+                        pixel_snapping: 0,
                         region: [0, 0, 0, 0],
                     });
                 }
@@ -2786,6 +2964,7 @@ fn rasterize_commands_inner(
                 matrix,
                 color_transform,
                 smoothing,
+                pixel_snapping: _,
                 region,
             } => {
                 let Some(src) = bitmaps.get(bitmap_id) else {
@@ -3471,7 +3650,221 @@ fn apply_color_matrix_filter_cpu(rgba: &mut [u8], cm: &swf::ColorMatrixFilter) {
     }
 }
 
-fn apply_filters_to_premul_rgba(width: u32, height: u32, rgba: &mut [u8], filters: &[Filter]) {
+fn apply_bevel_filter_cpu(width: usize, height: usize, rgba: &mut [u8], bevel: &swf::BevelFilter) {
+    let passes = bevel.num_passes().min(15) as usize;
+    let bx = bevel.blur_x.to_f32().clamp(0.0, 255.0);
+    let by = bevel.blur_y.to_f32().clamp(0.0, 255.0);
+    let px_count = width * height;
+    let mut alpha_a = vec![0.0f32; px_count];
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        alpha_a[i] = f32::from(px[3]) / 255.0;
+    }
+    if passes > 0 && (bx > 1.0 || by > 1.0) {
+        let mut alpha_b = vec![0.0f32; px_count];
+        for _ in 0..passes {
+            if bx > 1.0 {
+                box_blur_alpha_1d(&alpha_a, &mut alpha_b, width, height, bx, true);
+                std::mem::swap(&mut alpha_a, &mut alpha_b);
+            }
+            if by > 1.0 {
+                box_blur_alpha_1d(&alpha_a, &mut alpha_b, width, height, by, false);
+                std::mem::swap(&mut alpha_a, &mut alpha_b);
+            }
+        }
+    }
+
+    let distance = bevel.distance.to_f32();
+    let angle = bevel.angle.to_f32();
+    let ox = libm::cosf(angle) * distance;
+    let oy = libm::sinf(angle) * distance;
+    let strength = bevel.strength.to_f32().max(0.0);
+    let ha = f32::from(bevel.highlight_color.a) / 255.0;
+    let hr = (f32::from(bevel.highlight_color.r) / 255.0) * ha;
+    let hg = (f32::from(bevel.highlight_color.g) / 255.0) * ha;
+    let hb = (f32::from(bevel.highlight_color.b) / 255.0) * ha;
+    let sa = f32::from(bevel.shadow_color.a) / 255.0;
+    let sr = (f32::from(bevel.shadow_color.r) / 255.0) * sa;
+    let sg = (f32::from(bevel.shadow_color.g) / 255.0) * sa;
+    let sb = (f32::from(bevel.shadow_color.b) / 255.0) * sa;
+
+    let is_full = bevel.is_on_top();
+    let is_inner = bevel.is_inner();
+    let knockout = bevel.is_knockout();
+
+    for y in 0..height {
+        for x in 0..width {
+            let fx = x as f32;
+            let fy = y as f32;
+            let blur_left = sample_alpha_bilinear(&alpha_a, width, height, fx - ox, fy - oy);
+            let blur_right = sample_alpha_bilinear(&alpha_a, width, height, fx + ox, fy + oy);
+            let highlight_alpha = ((blur_left - blur_right) * strength).clamp(0.0, 1.0);
+            let shadow_alpha = ((blur_right - blur_left) * strength).clamp(0.0, 1.0);
+            let gr = hr * highlight_alpha + sr * shadow_alpha;
+            let gg = hg * highlight_alpha + sg * shadow_alpha;
+            let gb = hb * highlight_alpha + sb * shadow_alpha;
+            let ga = (ha * highlight_alpha + sa * shadow_alpha).clamp(0.0, 1.0);
+
+            let off = (y * width + x) * 4;
+            let dr = f32::from(rgba[off]) / 255.0;
+            let dg = f32::from(rgba[off + 1]) / 255.0;
+            let db = f32::from(rgba[off + 2]) / 255.0;
+            let da = f32::from(rgba[off + 3]) / 255.0;
+
+            let (or, og, ob, oa) = if is_full {
+                if knockout {
+                    (gr, gg, gb, ga)
+                } else {
+                    (
+                        dr - dr * ga + gr,
+                        dg - dg * ga + gg,
+                        db - db * ga + gb,
+                        da - da * ga + ga,
+                    )
+                }
+            } else if is_inner {
+                if knockout {
+                    (gr * da, gg * da, gb * da, ga * da)
+                } else {
+                    let inv = 1.0 - ga;
+                    (
+                        gr * da + dr * inv,
+                        gg * da + dg * inv,
+                        gb * da + db * inv,
+                        ga * da + da * inv,
+                    )
+                }
+            } else if knockout {
+                let inv = 1.0 - da;
+                (gr * inv, gg * inv, gb * inv, ga * inv)
+            } else {
+                let inv = 1.0 - da;
+                (dr + gr * inv, dg + gg * inv, db + gb * inv, da + ga * inv)
+            };
+
+            rgba[off] = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[off + 1] = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[off + 2] = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[off + 3] = (oa.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn displacement_channel(px: [u8; 4], component: u32) -> f32 {
+    match component {
+        1 => f32::from(px[0]),
+        2 => f32::from(px[1]),
+        4 => f32::from(px[2]),
+        8 => f32::from(px[3]),
+        _ => 128.0,
+    }
+}
+
+fn apply_displacement_map_filter_cpu(
+    width: usize,
+    height: usize,
+    rgba: &mut [u8],
+    map_bitmap_id: u32,
+    map_point: (i32, i32),
+    component_x: u32,
+    component_y: u32,
+    scale_x: f32,
+    scale_y: f32,
+    viewscale_x: f32,
+    viewscale_y: f32,
+    mode: ruffle_render::filters::DisplacementMapFilterMode,
+    color: Color,
+    bitmaps: &BTreeMap<u32, StoredBitmap>,
+) {
+    let Some(map_bmp) = bitmaps.get(&map_bitmap_id) else {
+        return;
+    };
+    if map_bmp.width == 0
+        || map_bmp.height == 0
+        || map_bmp.rgba.len() < (map_bmp.width as usize) * (map_bmp.height as usize) * 4
+    {
+        return;
+    }
+    let src_copy = rgba.to_vec();
+    let mw = map_bmp.width as i32;
+    let mh = map_bmp.height as i32;
+    let w_i = width as i32;
+    let h_i = height as i32;
+    let vsx = if viewscale_x.is_finite() && viewscale_x.abs() > 1e-6 {
+        viewscale_x
+    } else {
+        1.0
+    };
+    let vsy = if viewscale_y.is_finite() && viewscale_y.abs() > 1e-6 {
+        viewscale_y
+    } else {
+        1.0
+    };
+    let fill_a = u16::from(color.a);
+    let fill_px = [
+        ((u16::from(color.r) * fill_a + 127) / 255) as u8,
+        ((u16::from(color.g) * fill_a + 127) / 255) as u8,
+        ((u16::from(color.b) * fill_a + 127) / 255) as u8,
+        color.a,
+    ];
+
+    for y in 0..h_i {
+        for x in 0..w_i {
+            let mx = libm::floorf(((x - map_point.0) as f32) / vsx) as i32;
+            let my = libm::floorf(((y - map_point.1) as f32) / vsy) as i32;
+            let map_px = if mx >= 0 && mx < mw && my >= 0 && my < mh {
+                let moff = ((my as usize) * (mw as usize) + (mx as usize)) * 4;
+                [
+                    map_bmp.rgba[moff],
+                    map_bmp.rgba[moff + 1],
+                    map_bmp.rgba[moff + 2],
+                    map_bmp.rgba[moff + 3],
+                ]
+            } else {
+                [128, 128, 128, 128]
+            };
+            let dx = (displacement_channel(map_px, component_x) - 128.0) * (scale_x * vsx) / 256.0;
+            let dy = (displacement_channel(map_px, component_y) - 128.0) * (scale_y * vsy) / 256.0;
+            let sx = libm::floorf((x as f32) + dx) as i32;
+            let sy = libm::floorf((y as f32) + dy) as i32;
+            let oob = sx < 0 || sx >= w_i || sy < 0 || sy >= h_i;
+            let out_off = ((y as usize) * width + (x as usize)) * 4;
+            if oob {
+                match mode {
+                    ruffle_render::filters::DisplacementMapFilterMode::Color => {
+                        rgba[out_off..out_off + 4].copy_from_slice(&fill_px);
+                    }
+                    ruffle_render::filters::DisplacementMapFilterMode::Ignore => {
+                        rgba[out_off..out_off + 4]
+                            .copy_from_slice(&src_copy[out_off..out_off + 4]);
+                    }
+                    ruffle_render::filters::DisplacementMapFilterMode::Clamp => {
+                        let cx = sx.clamp(0, w_i - 1) as usize;
+                        let cy = sy.clamp(0, h_i - 1) as usize;
+                        let soff = (cy * width + cx) * 4;
+                        rgba[out_off..out_off + 4].copy_from_slice(&src_copy[soff..soff + 4]);
+                    }
+                    ruffle_render::filters::DisplacementMapFilterMode::Wrap => {
+                        let wx = sx.rem_euclid(w_i) as usize;
+                        let wy = sy.rem_euclid(h_i) as usize;
+                        let soff = (wy * width + wx) * 4;
+                        rgba[out_off..out_off + 4].copy_from_slice(&src_copy[soff..soff + 4]);
+                    }
+                }
+            } else {
+                let soff = ((sy as usize) * width + (sx as usize)) * 4;
+                rgba[out_off..out_off + 4].copy_from_slice(&src_copy[soff..soff + 4]);
+            }
+        }
+    }
+}
+
+fn apply_filters_to_premul_rgba(
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+    filters: &[Filter],
+    bitmaps: &BTreeMap<u32, StoredBitmap>,
+) {
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
@@ -3489,7 +3882,77 @@ fn apply_filters_to_premul_rgba(width: u32, height: u32, rgba: &mut [u8], filter
                 apply_glow_like_filter_cpu(w, h, rgba, &ds.inner_glow_filter(), ox, oy);
             }
             Filter::ColorMatrixFilter(cm) => apply_color_matrix_filter_cpu(rgba, cm),
+            Filter::BevelFilter(bevel) => apply_bevel_filter_cpu(w, h, rgba, bevel),
+            Filter::DisplacementMapFilter(dm) => {
+                if let Some(map_id) = dm.map_bitmap.as_ref().and_then(extract_bitmap_id) {
+                    apply_displacement_map_filter_cpu(
+                        w,
+                        h,
+                        rgba,
+                        map_id,
+                        dm.map_point,
+                        dm.component_x,
+                        dm.component_y,
+                        dm.scale_x,
+                        dm.scale_y,
+                        dm.viewscale_x,
+                        dm.viewscale_y,
+                        dm.mode,
+                        dm.color,
+                        bitmaps,
+                    );
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+fn apply_deferred_filters_to_premul_rgba(
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+    filters: &[DeferredFilter],
+    bitmaps: &BTreeMap<u32, StoredBitmap>,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return;
+    }
+    for filter in filters {
+        match filter {
+            DeferredFilter::Blur(blur) => apply_blur_filter_cpu(w, h, rgba, blur),
+            DeferredFilter::Glow(glow) => apply_glow_like_filter_cpu(w, h, rgba, glow, 0.0, 0.0),
+            DeferredFilter::DropShadow(ds) => {
+                let distance = ds.distance.to_f32();
+                let angle = ds.angle.to_f32();
+                let ox = -libm::cosf(angle) * distance;
+                let oy = -libm::sinf(angle) * distance;
+                apply_glow_like_filter_cpu(w, h, rgba, &ds.inner_glow_filter(), ox, oy);
+            }
+            DeferredFilter::ColorMatrix(cm) => apply_color_matrix_filter_cpu(rgba, cm),
+            DeferredFilter::Bevel(bevel) => apply_bevel_filter_cpu(w, h, rgba, bevel),
+            DeferredFilter::DisplacementMap(dm) => {
+                if dm.map_bitmap_id != 0 {
+                    apply_displacement_map_filter_cpu(
+                        w,
+                        h,
+                        rgba,
+                        dm.map_bitmap_id,
+                        dm.map_point,
+                        dm.component_x,
+                        dm.component_y,
+                        dm.scale_x,
+                        dm.scale_y,
+                        dm.viewscale_x,
+                        dm.viewscale_y,
+                        dm.mode,
+                        dm.color,
+                        bitmaps,
+                    );
+                }
+            }
         }
     }
 }
@@ -3509,6 +3972,7 @@ impl RenderBackend for ProxyRenderBackend {
         bitmap_source: &dyn BitmapSource,
     ) -> ShapeHandle {
         let mut paths = Vec::with_capacity(shape.paths.len());
+        let mut retained_bitmaps = Vec::new();
         for path in &shape.paths {
             match path {
                 DrawPath::Fill {
@@ -3516,7 +3980,8 @@ impl RenderBackend for ProxyRenderBackend {
                     commands,
                     winding_rule,
                 } => {
-                    let proxy_style = self.convert_fill_style(style, bitmap_source);
+                    let proxy_style =
+                        self.convert_fill_style(style, bitmap_source, &mut retained_bitmaps);
                     paths.push(ProxyDrawPath::Fill {
                         style: proxy_style,
                         even_odd: matches!(winding_rule, FillRule::EvenOdd),
@@ -3528,8 +3993,17 @@ impl RenderBackend for ProxyRenderBackend {
                     is_closed,
                     commands,
                 } => {
-                    let proxy_style = self.convert_fill_style(style.fill_style(), bitmap_source);
+                    let proxy_style = self.convert_fill_style(
+                        style.fill_style(),
+                        bitmap_source,
+                        &mut retained_bitmaps,
+                    );
                     let cap = match style.start_cap() {
+                        LineCapStyle::None => 0,
+                        LineCapStyle::Round => 1,
+                        LineCapStyle::Square => 2,
+                    };
+                    let end_cap = match style.end_cap() {
                         LineCapStyle::None => 0,
                         LineCapStyle::Round => 1,
                         LineCapStyle::Square => 2,
@@ -3542,26 +4016,81 @@ impl RenderBackend for ProxyRenderBackend {
                     paths.push(ProxyDrawPath::Stroke {
                         width: style.width().to_pixels() as f32,
                         cap,
+                        end_cap,
                         join,
                         miter_limit,
                         style: proxy_style,
                         is_closed: *is_closed,
+                        allow_scale_x: style.allow_scale_x(),
+                        allow_scale_y: style.allow_scale_y(),
+                        is_pixel_hinted: style.is_pixel_hinted(),
+                        allow_close: style.allow_close(),
                         ops: convert_draw_commands(commands),
                     });
                 }
             }
         }
 
+        let encoded_paths = encode_shape_paths(&paths);
+        let content_hash = xxhash64(&encoded_paths, 0x5348_5045);
+
         let weak_state = Arc::downgrade(&self.state);
-        let mut st = self.state.lock().unwrap();
-        let id = st.next_shape_id;
-        st.next_shape_id = st.next_shape_id.wrapping_add(1);
-        st.shapes.insert(id, StoredShape { id, paths });
-        st.dirty_shapes.insert(id);
-        ShapeHandle(Arc::new(ProxyShapeHandle {
-            id,
-            state: weak_state,
-        }))
+        let shape_arc = {
+            let mut st = self.state.lock().unwrap();
+            let mut found = None;
+            if let Some(candidates) = st.shape_intern.get(&content_hash) {
+                for weak in candidates {
+                    if let Some(arc) = weak.upgrade()
+                        && let Some(stored) = st.shapes.get(&arc.id)
+                        && stored.encoded_paths == encoded_paths
+                    {
+                        found = Some(arc);
+                        break;
+                    }
+                }
+            }
+            if let Some(arc) = found {
+                arc
+            } else {
+                let id = st.next_shape_id;
+                st.next_shape_id = st.next_shape_id.wrapping_add(1);
+                st.shapes.insert(
+                    id,
+                    StoredShape {
+                        id,
+                        paths,
+                        retained_bitmaps: std::mem::take(&mut retained_bitmaps),
+                        content_hash,
+                        encoded_paths,
+                    },
+                );
+                st.dirty_shapes.insert(id);
+                let arc = Arc::new(ProxyShapeHandle {
+                    id,
+                    state: weak_state,
+                });
+                st.shape_intern
+                    .entry(content_hash)
+                    .or_default()
+                    .push(Arc::downgrade(&arc));
+                arc
+            }
+        };
+        // Drop any unused retained_bitmaps AFTER releasing self.state lock.
+        drop(retained_bitmaps);
+        ShapeHandle(shape_arc)
+    }
+
+    fn register_shape_with_scale(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        _scale: f32,
+    ) -> ShapeHandle {
+        // ProxyRenderBackend stores scale-independent vector paths and defers tessellation
+        // to the host GPU presenter; interning inside `register_shape` ensures zooming
+        // Graphics reuse their existing `shape_id` with zero RFD2 churn.
+        self.register_shape(shape, bitmap_source)
     }
 
     fn is_offscreen_supported(&self) -> bool {
@@ -3600,6 +4129,11 @@ impl RenderBackend for ProxyRenderBackend {
         let mut st = self.state.lock().unwrap();
         materialize_bitmap_rgba_locked(&mut st, src_id, 0);
         materialize_bitmap_rgba_locked(&mut st, dst_id, 0);
+        if let Filter::DisplacementMapFilter(ref dm) = filter
+            && let Some(map_id) = dm.map_bitmap.as_ref().and_then(extract_bitmap_id)
+        {
+            materialize_bitmap_rgba_locked(&mut st, map_id, 0);
+        }
         let mut filtered = vec![0u8; (sw as usize).saturating_mul(sh as usize).saturating_mul(4)];
         {
             let src_bmp = st.bitmaps.get(&src_id)?;
@@ -3614,7 +4148,13 @@ impl RenderBackend for ProxyRenderBackend {
             }
         }
 
-        apply_filters_to_premul_rgba(sw, sh, &mut filtered, std::slice::from_ref(&filter));
+        apply_filters_to_premul_rgba(
+            sw,
+            sh,
+            &mut filtered,
+            std::slice::from_ref(&filter),
+            &st.bitmaps,
+        );
 
         let (dest_x, dest_y) = dest_point;
         let src_offset_x = dest_x.min(0).unsigned_abs();
@@ -3954,7 +4494,9 @@ impl RenderBackend for ProxyRenderBackend {
         "det-proxy"
     }
 
-    fn set_quality(&mut self, _quality: StageQuality) {}
+    fn set_quality(&mut self, quality: StageQuality) {
+        self.state.lock().unwrap().stage_quality = quality;
+    }
 
     fn compile_pixelbender_shader(
         &mut self,
@@ -5031,14 +5573,26 @@ impl FsCommandProvider for CaptureFsCommandProvider {
 /// Deterministic UI backend backed by an in-VM clipboard string stored strictly
 /// inside Rust/WASM linear memory (never reading host OS clipboard), so `EditText`
 /// `Copy`/`Cut`/`Paste` works deterministically and snapshots cleanly with page deltas.
-#[derive(Default)]
 struct DeterministicUiState {
     virtual_keyboard_open: AtomicBool,
     virtual_keyboard_open_seq: AtomicU32,
+    mouse_visible: AtomicBool,
+    mouse_cursor: AtomicU8,
+}
+
+impl Default for DeterministicUiState {
+    fn default() -> Self {
+        Self {
+            virtual_keyboard_open: AtomicBool::new(false),
+            virtual_keyboard_open_seq: AtomicU32::new(0),
+            mouse_visible: AtomicBool::new(true),
+            mouse_cursor: AtomicU8::new(0),
+        }
+    }
 }
 
 /// Host handle for inspecting non-simulation UI state requested by Flash
-/// (such as mobile virtual keyboard visibility when an editable TextField is focused).
+/// (such as mobile virtual keyboard visibility and mouse cursor/visibility).
 #[derive(Clone, Default)]
 pub struct DeterministicUiHandle {
     state: Arc<DeterministicUiState>,
@@ -5051,6 +5605,14 @@ impl DeterministicUiHandle {
 
     pub fn virtual_keyboard_open_seq(&self) -> u32 {
         self.state.virtual_keyboard_open_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn mouse_visible(&self) -> bool {
+        self.state.mouse_visible.load(Ordering::Relaxed)
+    }
+
+    pub fn mouse_cursor_code(&self) -> u8 {
+        self.state.mouse_cursor.load(Ordering::Relaxed)
     }
 }
 
@@ -5089,14 +5651,22 @@ impl Default for DeterministicUiBackend {
 
 impl UiBackend for DeterministicUiBackend {
     fn mouse_visible(&self) -> bool {
-        self.inner.mouse_visible()
+        self.state.mouse_visible.load(Ordering::Relaxed)
     }
 
     fn set_mouse_visible(&mut self, visible: bool) {
+        self.state.mouse_visible.store(visible, Ordering::Relaxed);
         self.inner.set_mouse_visible(visible);
     }
 
     fn set_mouse_cursor(&mut self, cursor: MouseCursor) {
+        let code = match cursor {
+            MouseCursor::Arrow => 0,
+            MouseCursor::Hand => 1,
+            MouseCursor::IBeam => 2,
+            MouseCursor::Grab => 3,
+        };
+        self.state.mouse_cursor.store(code, Ordering::Relaxed);
         self.inner.set_mouse_cursor(cursor);
     }
 
@@ -5466,6 +6036,7 @@ mod tests {
                 paths: vec![ProxyDrawPath::Stroke {
                     width: 4.0,
                     cap: 0,
+                    end_cap: 0,
                     join: 0,
                     miter_limit: 3.0,
                     style: ProxyFillStyle::Bitmap {
@@ -5475,11 +6046,18 @@ mod tests {
                         is_smoothed: false,
                     },
                     is_closed: false,
+                    allow_scale_x: true,
+                    allow_scale_y: true,
+                    is_pixel_hinted: false,
+                    allow_close: true,
                     ops: vec![
                         ProxyDrawOp::M { x: 2.0, y: 8.0 },
                         ProxyDrawOp::L { x: 14.0, y: 8.0 },
                     ],
                 }],
+                retained_bitmaps: Vec::new(),
+                content_hash: 0,
+                encoded_paths: Vec::new(),
             },
         );
         let mut dst = vec![0u8; 16 * 16 * 4];
@@ -6401,5 +6979,281 @@ mod tests {
             "large >=50% update must promote to full dirty_bitmap without DRT1"
         );
         assert!(pkt4.len() >= 64 * 64 * 4);
+    }
+
+    #[test]
+    fn stored_shape_retains_bitmap_handle_and_drops_deadlock_free() {
+        use ruffle_render::backend::RenderBackend;
+        use ruffle_render::bitmap::{Bitmap, BitmapFormat, BitmapSize, BitmapSource};
+        use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
+        use swf::{FillStyle, Matrix, Point, Rectangle, Twips};
+
+        struct SingleBitmapSource(BitmapHandle);
+        impl BitmapSource for SingleBitmapSource {
+            fn bitmap_size(&self, _id: u16) -> Option<BitmapSize> {
+                Some(BitmapSize { width: 4, height: 4 })
+            }
+            fn bitmap_handle(
+                &self,
+                _id: u16,
+                _backend: &mut dyn RenderBackend,
+            ) -> Option<BitmapHandle> {
+                Some(self.0.clone())
+            }
+        }
+
+        let (mut backend, handle) = ProxyRenderBackend::new(64, 64);
+        let bmp = backend
+            .register_bitmap(Bitmap::new(4, 4, BitmapFormat::Rgba, vec![255; 4 * 4 * 4]))
+            .unwrap();
+        let bmp_id = extract_bitmap_id(&bmp).unwrap();
+        let src = SingleBitmapSource(bmp.clone());
+
+        let fill_style = FillStyle::Bitmap {
+            id: 1,
+            matrix: Matrix::IDENTITY,
+            is_smoothed: true,
+            is_repeating: true,
+        };
+        let bounds = Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(16.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(16.0),
+        };
+        let distilled = DistilledShape {
+            paths: vec![DrawPath::Fill {
+                style: &fill_style,
+                commands: vec![
+                    DrawCommand::MoveTo(Point::new(Twips::ZERO, Twips::ZERO)),
+                    DrawCommand::LineTo(Point::new(Twips::from_pixels(16.0), Twips::ZERO)),
+                    DrawCommand::LineTo(Point::new(
+                        Twips::from_pixels(16.0),
+                        Twips::from_pixels(16.0),
+                    )),
+                    DrawCommand::LineTo(Point::new(Twips::ZERO, Twips::from_pixels(16.0))),
+                    DrawCommand::LineTo(Point::new(Twips::ZERO, Twips::ZERO)),
+                ],
+                winding_rule: FillRule::NonZero,
+            }],
+            shape_bounds: bounds.clone(),
+            edge_bounds: bounds,
+            id: 1,
+        };
+
+        let shape = backend.register_shape(distilled, &src);
+        let _ = handle.encode_frame_packet(1, &[], 0);
+
+        // Drop all external references to the bitmap while the shape is still alive.
+        drop(src);
+        drop(bmp);
+        let pkt_alive = handle.encode_frame_packet(2, &[], 0);
+        let freed_bmps_while_alive = u32::from_le_bytes(pkt_alive[40..44].try_into().unwrap());
+        assert_eq!(
+            freed_bmps_while_alive, 0,
+            "bitmap referenced by live StoredShape must NOT be freed prematurely"
+        );
+        assert!(handle.state.lock().unwrap().bitmaps.contains_key(&bmp_id));
+
+        // Dropping the shape must release self.state lock before dropping retained bitmaps
+        // (no deadlock!) and queue both shape and bitmap for freeing.
+        drop(shape);
+        let pkt_freed = handle.encode_frame_packet(3, &[], 0);
+        let freed_shapes = u32::from_le_bytes(pkt_freed[36..40].try_into().unwrap());
+        let freed_bmps = u32::from_le_bytes(pkt_freed[40..44].try_into().unwrap());
+        assert_eq!(freed_shapes, 1);
+        assert_eq!(freed_bmps, 1);
+    }
+
+    #[test]
+    fn register_shape_with_scale_interns_identical_shapes_without_id_churn() {
+        use ruffle_render::backend::RenderBackend;
+        use ruffle_render::backend::null::NullBitmapSource;
+        use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
+        use swf::{Color, FillStyle, Point, Rectangle, Twips};
+
+        let (mut backend, handle) = ProxyRenderBackend::new(64, 64);
+        let fill_style = FillStyle::Color(Color::RED);
+        let bounds = Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(20.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(20.0),
+        };
+        let make_shape = || DistilledShape {
+            paths: vec![DrawPath::Fill {
+                style: &fill_style,
+                commands: vec![
+                    DrawCommand::MoveTo(Point::new(Twips::ZERO, Twips::ZERO)),
+                    DrawCommand::LineTo(Point::new(Twips::from_pixels(20.0), Twips::ZERO)),
+                    DrawCommand::LineTo(Point::new(
+                        Twips::from_pixels(20.0),
+                        Twips::from_pixels(20.0),
+                    )),
+                    DrawCommand::LineTo(Point::new(Twips::ZERO, Twips::from_pixels(20.0))),
+                    DrawCommand::LineTo(Point::new(Twips::ZERO, Twips::ZERO)),
+                ],
+                winding_rule: FillRule::NonZero,
+            }],
+            shape_bounds: bounds.clone(),
+            edge_bounds: bounds.clone(),
+            id: 42,
+        };
+
+        let first = backend.register_shape_with_scale(make_shape(), &NullBitmapSource, 1.0);
+        let first_id = extract_shape_id(&first).unwrap();
+        let mut handles = vec![first];
+        for i in 1..10 {
+            let h = backend.register_shape_with_scale(
+                make_shape(),
+                &NullBitmapSource,
+                1.0 + (i as f32) * 0.25,
+            );
+            let hid = extract_shape_id(&h).unwrap();
+            assert_eq!(hid, first_id, "identical shape geometry must be interned");
+            handles.push(h);
+        }
+        assert_eq!(handle.state.lock().unwrap().shapes.len(), 1);
+        drop(handles);
+        assert_eq!(handle.state.lock().unwrap().shapes.len(), 0);
+    }
+
+    #[test]
+    fn rfd2_trailer_and_silent_pcm_omission_and_audible_pcm_offset() {
+        use ruffle_render::backend::RenderBackend;
+        use ruffle_render::quality::StageQuality;
+
+        let (mut backend, handle) = ProxyRenderBackend::new(120, 80);
+        backend.set_quality(StageQuality::Low);
+
+        // Silent PCM -> omitted from wire (`pcm_count == 0`), trailer preserves quality & UI cursor.
+        let silent_pkt =
+            handle.encode_frame_packet_with_ui(1, &[0.0f32; 128], 0xABCD_1234, false, 2);
+        let trailer = &silent_pkt[silent_pkt.len() - 20..];
+        assert_eq!(&trailer[0..4], b"RFT1");
+        assert_eq!(&trailer[16..20], b"1TFR");
+        let pcm_count = u32::from_le_bytes(trailer[8..12].try_into().unwrap());
+        assert_eq!(pcm_count, 0, "all-zero PCM must be omitted on the wire");
+        assert_eq!(trailer[12], 0, "StageQuality::Low must encode as 0");
+        assert_eq!(trailer[13], 0, "mouse_visible=false must encode as 0");
+        assert_eq!(trailer[14], 2, "mouse_cursor=IBeam must encode as 2");
+        assert_eq!(trailer[15], 0, "full frame packet must clear audio-only flag");
+
+        // Audible PCM -> preserved on wire & RFT1 pcm_offset points directly to the float slice.
+        let samples = [0.25f32, -0.5, 0.75, -0.125];
+        let audible_pkt =
+            handle.encode_audio_only_packet_with_ui(2, &samples, 0x5678_9ABC, true, 1);
+        let t2 = &audible_pkt[audible_pkt.len() - 20..];
+        assert_eq!(&t2[0..4], b"RFT1");
+        assert_eq!(&t2[16..20], b"1TFR");
+        let off = u32::from_le_bytes(t2[4..8].try_into().unwrap()) as usize;
+        let cnt = u32::from_le_bytes(t2[8..12].try_into().unwrap()) as usize;
+        assert_eq!(cnt, 4);
+        assert_eq!(t2[13], 1);
+        assert_eq!(t2[14], 1);
+        assert_eq!(t2[15] & 1, 1, "audio-only packet must set flags bit 0");
+        let decoded_first = f32::from_le_bytes(audible_pkt[off..off + 4].try_into().unwrap());
+        assert!((decoded_first - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cpu_bevel_and_displacement_map_filters_transform_pixels_deterministically() {
+        use ruffle_render::backend::RenderBackend;
+        use ruffle_render::bitmap::{Bitmap, BitmapFormat};
+        use ruffle_render::filters::{
+            DisplacementMapFilter, DisplacementMapFilterMode, Filter,
+        };
+        use swf::{BevelFilter, BevelFilterFlags, Color, Fixed8, Fixed16};
+
+        let (mut backend, _handle) = ProxyRenderBackend::new(64, 64);
+        // Create 16x16 bitmap with an opaque 8x8 square in the center
+        let mut src_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let off = (y * 16 + x) * 4;
+                src_rgba[off..off + 4].copy_from_slice(&[200, 120, 60, 255]);
+            }
+        }
+        let src_bmp = backend
+            .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, src_rgba.clone()))
+            .unwrap();
+        let dst_bevel = backend
+            .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, vec![0; 16 * 16 * 4]))
+            .unwrap();
+        let bevel = Filter::BevelFilter(BevelFilter {
+            shadow_color: Color { r: 0, g: 0, b: 255, a: 255 },
+            highlight_color: Color { r: 255, g: 255, b: 255, a: 255 },
+            blur_x: Fixed16::from_f64(3.0),
+            blur_y: Fixed16::from_f64(3.0),
+            angle: Fixed16::from_f64(std::f64::consts::FRAC_PI_4),
+            distance: Fixed16::from_f64(2.0),
+            strength: Fixed8::from_f64(1.0),
+            flags: BevelFilterFlags::INNER_SHADOW | BevelFilterFlags::from_passes(1),
+        });
+        let sync1 = backend
+            .apply_filter(
+                src_bmp.clone(),
+                (0, 0),
+                (16, 16),
+                dst_bevel,
+                (0, 0),
+                bevel,
+            )
+            .expect("BevelFilter must return a SyncHandle");
+        let mut bevel_out = Vec::new();
+        backend
+            .resolve_sync_handle(
+                sync1,
+                Box::new(|rgba, _stride| {
+                    bevel_out = rgba.to_vec();
+                }),
+            )
+            .unwrap();
+        assert_ne!(
+            bevel_out.as_slice(),
+            src_rgba.as_slice(),
+            "BevelFilter must modify edge pixels rather than acting as a no-op"
+        );
+
+        // DisplacementMapFilter with non-neutral red channel (255 -> +shift)
+        let mut map_rgba = vec![0u8; 16 * 16 * 4];
+        for px in map_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 128, 128, 255]);
+        }
+        let map_bmp = backend
+            .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, map_rgba))
+            .unwrap();
+        let dst_disp = backend
+            .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, vec![0; 16 * 16 * 4]))
+            .unwrap();
+        let disp = Filter::DisplacementMapFilter(DisplacementMapFilter {
+            color: Color { r: 0, g: 0, b: 0, a: 0 },
+            component_x: 1,
+            component_y: 2,
+            map_bitmap: Some(map_bmp),
+            map_point: (0, 0),
+            mode: DisplacementMapFilterMode::Clamp,
+            scale_x: 8.0,
+            scale_y: 0.0,
+            viewscale_x: 1.0,
+            viewscale_y: 1.0,
+        });
+        let sync2 = backend
+            .apply_filter(src_bmp, (0, 0), (16, 16), dst_disp, (0, 0), disp)
+            .expect("DisplacementMapFilter must return a SyncHandle");
+        let mut disp_out = Vec::new();
+        backend
+            .resolve_sync_handle(
+                sync2,
+                Box::new(|rgba, _stride| {
+                    disp_out = rgba.to_vec();
+                }),
+            )
+            .unwrap();
+        assert_ne!(
+            disp_out.as_slice(),
+            src_rgba.as_slice(),
+            "DisplacementMapFilter must shift pixels along component_x"
+        );
     }
 }

@@ -5,13 +5,32 @@
 //! directly into host structures ready for `ruffle_render_wgpu::WgpuRenderBackend`
 //! and Libretro's `retro_audio_sample_batch_t`.
 
+use ruffle_render::bitmap::PixelSnapping;
 use ruffle_render::matrix::Matrix;
+use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use swf::{BlendMode, Color, ColorTransform, Fixed8, Twips};
 
 const RFD2_MAGIC: [u8; 4] = *b"RFD2";
 const CCH1_MAGIC: [u8; 4] = *b"CCH1";
 const DRT1_MAGIC: [u8; 4] = *b"DRT1";
+const RFT1_MAGIC: [u8; 4] = *b"RFT1";
+const RFT1_END_MAGIC: [u8; 4] = *b"1TFR";
+
+#[inline]
+fn stage_quality_from_u8(v: u8) -> StageQuality {
+    match v {
+        0 => StageQuality::Low,
+        1 => StageQuality::Medium,
+        2 => StageQuality::High,
+        3 => StageQuality::Best,
+        4 => StageQuality::High8x8,
+        5 => StageQuality::High8x8Linear,
+        6 => StageQuality::High16x16,
+        7 => StageQuality::High16x16Linear,
+        _ => StageQuality::High,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Rfd2GradientStop {
@@ -68,9 +87,14 @@ pub enum Rfd2DrawPath {
     Stroke {
         width: f32,
         cap: u8,
+        end_cap: u8,
         join: u8,
         miter_limit: f32,
         is_closed: bool,
+        allow_scale_x: bool,
+        allow_scale_y: bool,
+        is_pixel_hinted: bool,
+        allow_close: bool,
         style: Rfd2FillStyle,
         ops: Vec<Rfd2DrawOp>,
     },
@@ -100,6 +124,7 @@ pub enum Rfd2Command {
         bitmap_id: u32,
         transform: Transform,
         smoothing: bool,
+        pixel_snapping: PixelSnapping,
         region: [u32; 4],
     },
     DrawRect {
@@ -209,6 +234,11 @@ pub struct Rfd2Frame {
     pub commands: Vec<Rfd2Command>,
     /// Interleaved stereo `i16` PCM at 44,100 Hz ready for `retro_audio_sample_batch_t`.
     pub pcm_stereo_i16: Vec<i16>,
+    /// Optional `StageQuality` reported by the SWF via the `RFT1` trailer.
+    pub stage_quality: Option<StageQuality>,
+    /// Mouse visibility & cursor reported via the `RFT1` trailer.
+    pub mouse_visible: bool,
+    pub mouse_cursor: u8,
 }
 
 struct Reader<'a> {
@@ -446,7 +476,13 @@ impl<'a> Reader<'a> {
                     let bitmap_id = self.read_u32()?;
                     let matrix = self.read_matrix()?;
                     let color_transform = self.read_color_transform()?;
-                    let smoothing = self.read_u8()? != 0;
+                    let bmp_flags = self.read_u8()?;
+                    let smoothing = (bmp_flags & 1) != 0;
+                    let pixel_snapping = match (bmp_flags >> 1) & 0x03 {
+                        1 => PixelSnapping::Auto,
+                        2 => PixelSnapping::Always,
+                        _ => PixelSnapping::Never,
+                    };
                     let region = [
                         self.read_u32()?,
                         self.read_u32()?,
@@ -461,6 +497,7 @@ impl<'a> Reader<'a> {
                             ..Default::default()
                         },
                         smoothing,
+                        pixel_snapping,
                         region,
                     }
                 }
@@ -656,19 +693,42 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
                 }
                 1 => {
                     let width = r.read_f32()?;
-                    let cap = r.read_u8()?;
+                    let cap_raw = r.read_u8()?;
+                    let start_cap = cap_raw & 0x03;
+                    let end_cap = if (cap_raw & 0x10) != 0 {
+                        (cap_raw >> 2) & 0x03
+                    } else {
+                        start_cap
+                    };
                     let join = r.read_u8()?;
                     let miter_limit = r.read_f32()?;
-                    let is_closed = r.read_u8()? != 0;
+                    let closed_raw = r.read_u8()?;
+                    let is_closed = (closed_raw & 0x01) != 0;
+                    let (allow_scale_x, allow_scale_y, is_pixel_hinted, allow_close) =
+                        if (closed_raw & 0x02) != 0 {
+                            (
+                                (closed_raw & 0x04) != 0,
+                                (closed_raw & 0x08) != 0,
+                                (closed_raw & 0x10) != 0,
+                                (closed_raw & 0x20) != 0,
+                            )
+                        } else {
+                            (true, true, false, true)
+                        };
                     let style = r.read_fill_style()?;
                     let ops = r.read_ops()?;
                     if decode_video {
                         paths.push(Rfd2DrawPath::Stroke {
                             width,
-                            cap,
+                            cap: start_cap,
+                            end_cap,
                             join,
                             miter_limit,
                             is_closed,
+                            allow_scale_x,
+                            allow_scale_y,
+                            is_pixel_hinted,
+                            allow_close,
                             style,
                             ops,
                         });
@@ -725,6 +785,9 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
 
     let mut dirty_vector_caches = Vec::new();
     let mut dirty_bitmap_rects = Vec::new();
+    let mut stage_quality = None;
+    let mut mouse_visible = true;
+    let mut mouse_cursor = 0u8;
     if decode_video {
         while r.remaining() >= 8 {
             let chunk_magic = r.read_bytes(4)?;
@@ -781,6 +844,19 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
                         rgba,
                     });
                 }
+            } else if chunk_magic == RFT1_MAGIC && r.remaining() >= 16 {
+                let _pcm_offset = r.read_u32()?;
+                let _pcm_count = r.read_u32()?;
+                let quality_u8 = r.read_u8()?;
+                let mv = r.read_u8()?;
+                let mc = r.read_u8()?;
+                let _flags = r.read_u8()?;
+                let end_magic = r.read_bytes(4)?;
+                if end_magic == RFT1_END_MAGIC {
+                    stage_quality = Some(stage_quality_from_u8(quality_u8));
+                    mouse_visible = mv != 0;
+                    mouse_cursor = mc;
+                }
             } else {
                 break;
             }
@@ -802,5 +878,112 @@ pub fn decode_rfd2_packet(bytes: &[u8], decode_video: bool) -> Result<Rfd2Frame,
         dirty_bitmap_rects,
         commands,
         pcm_stereo_i16,
+        stage_quality,
+        mouse_visible,
+        mouse_cursor,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rfd2_preserves_rft1_trailer_pixel_snapping_and_extended_line_style() {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(b"RFD2");
+        pkt.extend_from_slice(&320u32.to_le_bytes()); // width
+        pkt.extend_from_slice(&240u32.to_le_bytes()); // height
+        pkt.extend_from_slice(&[10, 20, 30, 255]); // clear
+        pkt.extend_from_slice(&7u32.to_le_bytes()); // frame_index
+        pkt.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes()); // render_digest
+        pkt.extend_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes()); // audio_digest
+        pkt.extend_from_slice(&0u32.to_le_bytes()); // freed_shapes
+        pkt.extend_from_slice(&0u32.to_le_bytes()); // freed_bitmaps
+
+        // 1 dirty shape with 1 extended stroke path
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&99u32.to_le_bytes()); // shape_id
+        pkt.extend_from_slice(&1u32.to_le_bytes()); // path_count
+        pkt.push(1); // kind = stroke
+        pkt.extend_from_slice(&4.0f32.to_le_bytes()); // width
+        // cap_wire: start=Butt(0), end=Square(2), ext bit 0x10 => 0 | (2<<2) | 0x10 = 0x18
+        pkt.push(0x18);
+        pkt.push(0); // join = Miter
+        pkt.extend_from_slice(&3.0f32.to_le_bytes()); // miter_limit
+        // closed_wire: is_closed=1, ext=1, allow_scale_x=0, allow_scale_y=1, hinted=1, allow_close=0
+        // => 1 | 2 | 8 | 16 = 27
+        pkt.push(27);
+        pkt.push(0); // FillStyle::Color
+        pkt.extend_from_slice(&[255, 0, 0, 255]);
+        pkt.extend_from_slice(&2u32.to_le_bytes()); // 2 ops
+        pkt.push(0);
+        pkt.extend_from_slice(&0.0f32.to_le_bytes());
+        pkt.extend_from_slice(&0.0f32.to_le_bytes());
+        pkt.push(1);
+        pkt.extend_from_slice(&10.0f32.to_le_bytes());
+        pkt.extend_from_slice(&10.0f32.to_le_bytes());
+
+        pkt.extend_from_slice(&0u32.to_le_bytes()); // dirty_bitmaps
+
+        // Commands: 1 RenderBitmap with smoothing=true + PixelSnapping::Always(2) => flags = 1 | (2<<1) = 5
+        let mut cmds = Vec::new();
+        cmds.extend_from_slice(&1u32.to_le_bytes());
+        cmds.push(1); // RenderBitmap
+        cmds.extend_from_slice(&77u32.to_le_bytes()); // bitmap_id
+        for f in [1.0f32, 0.0, 0.0, 1.0, 5.0, 6.0] {
+            cmds.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in [1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
+            cmds.extend_from_slice(&f.to_le_bytes());
+        }
+        cmds.push(5); // smoothing=true | Always<<1
+        for u in [0u32, 0, 16, 16] {
+            cmds.extend_from_slice(&u.to_le_bytes());
+        }
+        pkt.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(&cmds);
+
+        // PCM: 0 samples (silent omission)
+        let pcm_offset = (pkt.len() + 4) as u32;
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+
+        // RFT1 trailer: High quality (2), mouse_visible=false (0), mouse_cursor=Grab (3)
+        pkt.extend_from_slice(b"RFT1");
+        pkt.extend_from_slice(&pcm_offset.to_le_bytes());
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+        pkt.push(2); // StageQuality::High
+        pkt.push(0); // mouse_visible = false
+        pkt.push(3); // mouse_cursor = Grab
+        pkt.push(0); // flags
+        pkt.extend_from_slice(b"1TFR");
+
+        let frame = decode_rfd2(&pkt).expect("decode_rfd2 must succeed");
+        assert_eq!(frame.stage_quality, Some(StageQuality::High));
+        assert!(!frame.mouse_visible);
+        assert_eq!(frame.mouse_cursor, 3);
+        assert_eq!(frame.dirty_shapes.len(), 1);
+        match &frame.dirty_shapes[0].paths[0] {
+            Rfd2Path::Stroke { style, .. } => {
+                assert_eq!(style.start_cap(), swf::LineCapStyle::None);
+                assert_eq!(style.end_cap(), swf::LineCapStyle::Square);
+                assert!(!style.allow_scale_x());
+                assert!(style.allow_scale_y());
+                assert!(style.is_pixel_hinted());
+                assert!(!style.allow_close());
+            }
+            _ => panic!("expected Stroke path"),
+        }
+        match &frame.commands[0] {
+            Rfd2Command::RenderBitmap {
+                smoothing,
+                pixel_snapping,
+                ..
+            } => {
+                assert!(*smoothing);
+                assert_eq!(*pixel_snapping, PixelSnapping::Always);
+            }
+            _ => panic!("expected RenderBitmap command"),
+        }
+    }
 }

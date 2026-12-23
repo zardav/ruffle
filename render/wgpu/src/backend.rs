@@ -435,6 +435,22 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         height: u32,
         sub_rgba: &[u8],
     ) -> Result<(), BitmapError> {
+        self.update_texture_subrect_with_flush(handle, x, y, width, height, sub_rgba, true)
+    }
+
+    /// Uploads a sub-rectangle of RGBA pixels to an existing GPU texture, optionally
+    /// skipping the preceding `active_frame.submit_direct` flush when the caller is
+    /// submitting a contiguous batch of independent `write_texture` calls.
+    pub fn update_texture_subrect_with_flush(
+        &mut self,
+        handle: &BitmapHandle,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        sub_rgba: &[u8],
+        flush_before: bool,
+    ) -> Result<(), BitmapError> {
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -458,7 +474,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             height,
             depth_or_array_layers: 1,
         };
-        self.active_frame.submit_direct(&self.descriptors);
+        if flush_before {
+            self.active_frame.submit_direct(&self.descriptors);
+        }
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,

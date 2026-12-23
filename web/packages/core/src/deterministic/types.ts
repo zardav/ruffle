@@ -71,6 +71,11 @@ export interface DeterminismConfig {
      */
     checkpointIntervalFrames?: number;
     /**
+     * Maximum number of replay keyframe checkpoints retained in JS heap before
+     * interior temporal thinning kicks in (default: `24`; set to `0` for unlimited).
+     */
+    maxRecordedCheckpoints?: number;
+    /**
      * Optional rollback ring-buffer snapshot interval in frames (default: `1`).
      * Higher values (e.g. `4` or `5`) save memory/CPU during live play by snapping every
      * N frames and fast-forwarding the tiny delta during `rollbackAndResimulate()`.
@@ -193,6 +198,12 @@ export type ReplayInputEvent = ReplayInputEventBase & {
 export interface StepFrameOptions {
     /** When false, skips GPU/Canvas2D draw calls and WebAudio output for fast-forward/rollback. */
     render?: boolean;
+    /**
+     * When true while `render` is false, mixes PCM audio in the VM without running
+     * display-list rendering (emits a tiny audio-only RFD2 packet for smooth catch-up).
+     * Defaults to `render`.
+     */
+    renderAudio?: boolean;
     /** When false, suppresses WebAudio PCM output even if `render` is true (e.g. non-1x speed). */
     playAudio?: boolean;
 }
@@ -455,6 +466,15 @@ export interface WasmDetVmInstance {
     wasm_build_id(): string;
     step_frame_empty?(render: boolean): Uint8Array;
     step_frame_bin?(batchBytes: Uint8Array, render: boolean): Uint8Array;
+    step_frame_empty_with_flags?(
+        renderVideo: boolean,
+        renderAudio: boolean,
+    ): Uint8Array;
+    step_frame_bin_with_flags?(
+        batchBytes: Uint8Array,
+        renderVideo: boolean,
+        renderAudio: boolean,
+    ): Uint8Array;
     step_frames_batch?(
         totalFrames: number,
         packedSchedule: Uint8Array,

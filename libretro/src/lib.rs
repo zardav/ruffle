@@ -813,18 +813,30 @@ pub extern "C" fn retro_run() {
             None
         };
 
-        // 1. Submit deterministic 44.1 kHz stereo PCM audio
-        if audio_enabled
-            && let Some(ref frame) = rfd2
-            && !frame.pcm_stereo_i16.is_empty()
-        {
-            let frames = frame.pcm_stereo_i16.len() / 2;
+        // 1. Submit deterministic 44.1 kHz stereo PCM audio (synthesizing a zero buffer
+        // when det-vm omitted all-zero PCM from the RFD2 packet so RetroArch audio pacing stays locked).
+        if audio_enabled && let Some(ref frame) = rfd2 {
+            let silent_buf: Vec<i16>;
+            let pcm_slice: &[i16] = if !frame.pcm_stereo_i16.is_empty() {
+                &frame.pcm_stereo_i16
+            } else {
+                let fps = state
+                    .vm
+                    .as_ref()
+                    .map(|v| v.effective_fps())
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .unwrap_or(60.0);
+                let silent_frames = ((44_100.0 / fps).round() as usize).clamp(1, 44_100);
+                silent_buf = vec![0i16; silent_frames * 2];
+                &silent_buf
+            };
+            let frames = pcm_slice.len() / 2;
             if let Some(batch_cb) = state.callbacks.audio_batch {
                 unsafe {
-                    batch_cb(frame.pcm_stereo_i16.as_ptr(), frames);
+                    batch_cb(pcm_slice.as_ptr(), frames);
                 }
             } else if let Some(sample_cb) = state.callbacks.audio_sample {
-                for pair in frame.pcm_stereo_i16.as_chunks::<2>().0 {
+                for pair in pcm_slice.as_chunks::<2>().0 {
                     unsafe { sample_cb(pair[0], pair[1]) };
                 }
             }

@@ -19,6 +19,7 @@ use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::determinism::{DeterministicScopeGuard, VirtualClock};
 use ruffle_core::{DeterministicConfig, Player, PlayerBuilder};
 use ruffle_render::backend::ViewportDimensions;
+use ruffle_video_software::backend::SoftwareVideoBackend;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -256,6 +257,7 @@ impl DeterministicVm {
             .with_log(log_backend)
             .with_fs_commands(Box::new(fscommand_provider))
             .with_ui(ui_backend)
+            .with_video(SoftwareVideoBackend::new())
             .with_autoplay(true)
             .build();
 
@@ -568,12 +570,24 @@ impl DeterministicVm {
         self.frame_index = self.frame_index.saturating_add(1);
         self.prepared_snapshot_frame = None;
 
+        let mouse_visible = self.ui_handle.mouse_visible();
+        let mouse_cursor = self.ui_handle.mouse_cursor_code();
         let packet = if render_video {
-            self.render_handle
-                .encode_frame_packet(self.frame_index, pcm, audio_digest)
+            self.render_handle.encode_frame_packet_with_ui(
+                self.frame_index,
+                pcm,
+                audio_digest,
+                mouse_visible,
+                mouse_cursor,
+            )
         } else if render_audio {
-            self.render_handle
-                .encode_audio_only_packet(self.frame_index, pcm, audio_digest)
+            self.render_handle.encode_audio_only_packet_with_ui(
+                self.frame_index,
+                pcm,
+                audio_digest,
+                mouse_visible,
+                mouse_cursor,
+            )
         } else {
             Vec::new()
         };
@@ -622,9 +636,13 @@ impl DeterministicVm {
             lock.render();
         }
         let audio_digest = self.audio_handle.last_audio_digest();
-        let pkt = self
-            .render_handle
-            .encode_frame_packet(self.frame_index, &[], audio_digest);
+        let pkt = self.render_handle.encode_frame_packet_with_ui(
+            self.frame_index,
+            &[],
+            audio_digest,
+            self.ui_handle.mouse_visible(),
+            self.ui_handle.mouse_cursor_code(),
+        );
         self.refresh_logical_state_hash();
         pkt
     }

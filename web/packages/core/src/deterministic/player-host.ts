@@ -436,6 +436,7 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                         canvas,
                     ).catch(() => null);
                 }
+                const attemptedGpuInit = this.#gpuPresenterPromise !== null;
                 const gpuPresenter = this.#gpuPresenterPromise
                     ? await this.#gpuPresenterPromise
                     : null;
@@ -446,6 +447,44 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                         // Ignore cleanup error if destroyed while initializing
                     }
                     return;
+                }
+                if (attemptedGpuInit && gpuPresenter === null) {
+                    // If wgpu acquired a WebGL2 context on `this.#canvas` before failing,
+                    // the HTML5 Canvas spec locks that element to WebGL2 so subsequent
+                    // `getContext("2d")` calls return `null` (permanent black screen).
+                    // Swap in a fresh untouched `<canvas>` for the Canvas2D fallback.
+                    const oldCanvas = this.#canvas;
+                    const doc =
+                        oldCanvas.ownerDocument ??
+                        (typeof document !== "undefined" ? document : null);
+                    if (doc && typeof doc.createElement === "function") {
+                        const freshCanvas = doc.createElement("canvas");
+                        if (oldCanvas.id) {
+                            freshCanvas.id = oldCanvas.id;
+                        }
+                        if (oldCanvas.className) {
+                            freshCanvas.className = oldCanvas.className;
+                        }
+                        if (oldCanvas.style?.cssText) {
+                            freshCanvas.style.cssText = oldCanvas.style.cssText;
+                        }
+                        freshCanvas.tabIndex = oldCanvas.tabIndex;
+                        freshCanvas.width = oldCanvas.width;
+                        freshCanvas.height = oldCanvas.height;
+                        const ariaLabel = oldCanvas.getAttribute?.("aria-label");
+                        if (ariaLabel !== null && ariaLabel !== undefined) {
+                            freshCanvas.setAttribute("aria-label", ariaLabel);
+                        }
+                        if (typeof oldCanvas.replaceWith === "function") {
+                            oldCanvas.replaceWith(freshCanvas);
+                        } else if (oldCanvas.parentNode) {
+                            oldCanvas.parentNode.replaceChild(
+                                freshCanvas,
+                                oldCanvas,
+                            );
+                        }
+                        this.#canvas = freshCanvas;
+                    }
                 }
                 this.#gpuPresenter = gpuPresenter;
                 if (isStale()) {

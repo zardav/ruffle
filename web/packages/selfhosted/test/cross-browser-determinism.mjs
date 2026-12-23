@@ -4141,8 +4141,81 @@ try {
                 drtStatsAfter.uniqueColors >= 3,
                 `GPU DRT1 BitmapData canvas after rollback COW must stay intact, got ${JSON.stringify(drtStatsAfter)}`,
             );
+            // Verify canvas downscaling + re_present_last_frame on resize keeps GPU visuals intact
+            const resizedBacking = await page.evaluate(async () => {
+                const p = window.__drtPlayer;
+                p.style.width = "160px";
+                p.style.height = "120px";
+                await new Promise((r) => setTimeout(r, 80));
+                const canvas = p.shadowRoot?.querySelector("canvas") ?? p.querySelector("canvas");
+                return canvas ? { w: canvas.width, h: canvas.height } : null;
+            });
+            assert.ok(
+                resizedBacking && resizedBacking.w > 0 && resizedBacking.h > 0,
+                `Resized GPU canvas must have valid backing dimensions, got ${JSON.stringify(resizedBacking)}`,
+            );
+            const drtShotResized = await page.locator("#gpu-drt1-player").screenshot();
+            const drtStatsResized = analyzePng(drtShotResized);
+            assert.ok(
+                drtStatsResized.uniqueColors >= 3,
+                `GPU DRT1 canvas after resize re_present_last_frame must stay intact, got ${JSON.stringify(drtStatsResized)}`,
+            );
+
+            // Verify WebGL2 mid-init failure swaps in a fresh <canvas> so Canvas2D fallback renders
+            // (instead of black-screening on a WebGL2-locked canvas where getContext("2d") returns null).
+            const fallbackResult = await page.evaluate(async (b64) => {
+                const origGetContext = HTMLCanvasElement.prototype.getContext;
+                let failedOnce = false;
+                HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+                    if (!failedOnce && (type === "webgl2" || type === "webgl")) {
+                        failedOnce = true;
+                        // Acquire real WebGL2 context first so the browser locks this <canvas>
+                        // to WebGL2 (making subsequent getContext("2d") on the same element return null),
+                        // then throw to simulate mid-init wgpu failure!
+                        origGetContext.call(this, type, ...rest);
+                        throw new Error("Simulated mid-init WebGL2 failure");
+                    }
+                    return origGetContext.call(this, type, ...rest);
+                };
+                try {
+                    const mount = document.getElementById("mount");
+                    mount.innerHTML = "";
+                    const p = window.RufflePlayer.newest().createPlayer();
+                    p.id = "canvas2d-fallback-player";
+                    p.style.width = "320px";
+                    p.style.height = "240px";
+                    p.style.display = "block";
+                    mount.appendChild(p);
+                    p.configureDeterminism({
+                        seed: 0xFA11n,
+                        startEpochMs: 1710000000000,
+                        fixedFps: 30,
+                    });
+                    await p.load({ data: window.__fromB64(b64) });
+                    await p.stepFrameAsync([], { render: true, playAudio: false });
+                    await p.stepFrameAsync([], { render: true, playAudio: false });
+                    const canvas = p.shadowRoot?.querySelector("canvas") ?? p.querySelector("canvas");
+                    const has2d = Boolean(canvas && origGetContext.call(canvas, "2d"));
+                    return { failedOnce, has2d };
+                } finally {
+                    HTMLCanvasElement.prototype.getContext = origGetContext;
+                }
+            }, glowSwfB64);
+            assert.strictEqual(fallbackResult.failedOnce, true);
+            assert.strictEqual(
+                fallbackResult.has2d,
+                true,
+                "Fresh fallback <canvas> must have a working 2D context after WebGL2 mid-init failure",
+            );
+            const fallbackShot = await page.locator("#canvas2d-fallback-player").screenshot();
+            const fallbackStats = analyzePng(fallbackShot);
+            assert.ok(
+                fallbackStats.uniqueColors >= 6,
+                `Canvas2D fallback after WebGL2 mid-init failure must render non-black pixels, got ${JSON.stringify(fallbackStats)}`,
+            );
+
             console.log(
-                `  [${BROWSERS[0]}] GPU CCH1 Glow + DRT1 rollback COW canvas PASS (glow=${stats1.uniqueColors}->${stats2.uniqueColors}, drt1=${drtStatsBefore.uniqueColors}->${drtStatsAfter.uniqueColors})`,
+                `  [${BROWSERS[0]}] GPU CCH1 Glow + DRT1 rollback COW + resize + WebGL2->Canvas2D fallback PASS (glow=${stats1.uniqueColors}->${stats2.uniqueColors}, drt1=${drtStatsBefore.uniqueColors}->${drtStatsAfter.uniqueColors}->${drtStatsResized.uniqueColors}, fallback=${fallbackStats.uniqueColors})`,
             );
         });
     }

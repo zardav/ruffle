@@ -16,6 +16,7 @@ import {
     type BridgeResourceSnapshot,
     type WgpuPresenterLike,
 } from "./canvas-bridge.js";
+import { resolveCompiledWasmModule } from "./controller.js";
 import type {
     DeterminismConfig,
     DeterministicEventListener,
@@ -117,6 +118,13 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         null;
 
     #config: DeterminismConfig | null = null;
+    #lastSerializableConfig: SerializableDeterminismConfig | null = null;
+    #lastHasResolver = false;
+    #precompiledWasmPromise: Promise<{
+        module: WebAssembly.Module;
+        wasmBuildId?: string | undefined;
+    } | null> | null = null;
+    #precompiledWasmGen = 0;
     #snapshot: WorkerControllerSnapshot = createDefaultWorkerSnapshot();
     #recordedEvents: StampedReplayEvent[] = [];
 
@@ -331,6 +339,21 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         this.#snapshot = snapshot;
         if (snapshot.recordedEvents !== undefined) {
             this.#recordedEvents = snapshot.recordedEvents;
+        } else if (
+            snapshot.recordedEventsDelta !== undefined &&
+            snapshot.recordedEventsDelta.length > 0
+        ) {
+            const firstDeltaFrame = snapshot.recordedEventsDelta[0]!.frame;
+            while (
+                this.#recordedEvents.length > 0 &&
+                this.#recordedEvents[this.#recordedEvents.length - 1]!.frame >=
+                    firstDeltaFrame
+            ) {
+                this.#recordedEvents.pop();
+            }
+            for (const ev of snapshot.recordedEventsDelta) {
+                this.#recordedEvents.push(ev);
+            }
         }
     }
 
@@ -746,6 +769,9 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
             ...(config.checkpointIntervalFrames !== undefined
                 ? { checkpointIntervalFrames: config.checkpointIntervalFrames }
                 : {}),
+            ...(config.maxRecordedCheckpoints !== undefined
+                ? { maxRecordedCheckpoints: config.maxRecordedCheckpoints }
+                : {}),
             ...(config.rollbackSnapshotInterval !== undefined
                 ? { rollbackSnapshotInterval: config.rollbackSnapshotInterval }
                 : {}),
@@ -781,6 +807,29 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                 ? { captureInputsWhilePaused: config.captureInputsWhilePaused }
                 : {}),
         };
+        this.#lastSerializableConfig = serializable;
+        this.#lastHasResolver = hasResolver;
+        this.#precompiledWasmGen++;
+        this.#precompiledWasmPromise = null;
+
+        const alreadyCompiledModule =
+            typeof WebAssembly !== "undefined" &&
+            config.detVmWasmSource instanceof WebAssembly.Module;
+        const canPrecompileOnMain =
+            !alreadyCompiledModule &&
+            !config.wasmLoader &&
+            typeof WebAssembly !== "undefined" &&
+            typeof WebAssembly.compile === "function" &&
+            (config.detVmWasmSource instanceof ArrayBuffer ||
+                config.detVmWasmSource instanceof Uint8Array ||
+                (typeof window !== "undefined" && typeof fetch === "function"));
+        if (canPrecompileOnMain) {
+            this.#precompiledWasmPromise = resolveCompiledWasmModule(
+                resolvedDetVmModuleUrl,
+                config.detVmWasmSource,
+            ).catch(() => null);
+        }
+
         this.#postNotify("configureDeterminism", [serializable, hasResolver]);
     }
 
@@ -796,6 +845,36 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         this.#pendingLiveInputs = [];
         this.#bridge.clearHeldInputs();
         this.#remoteSnapshots.clear();
+
+        if (this.#precompiledWasmPromise && this.#lastSerializableConfig) {
+            const gen = this.#precompiledWasmGen;
+            const compiled = await this.#precompiledWasmPromise;
+            if (
+                !this.#destroyed &&
+                compiled &&
+                gen === this.#precompiledWasmGen &&
+                this.#lastSerializableConfig
+            ) {
+                const updated: SerializableDeterminismConfig = {
+                    ...this.#lastSerializableConfig,
+                    detVmWasmSource: compiled.module,
+                    ...(compiled.wasmBuildId !== undefined &&
+                    this.#lastSerializableConfig.detVmWasmBuildId === undefined
+                        ? { detVmWasmBuildId: compiled.wasmBuildId }
+                        : {}),
+                };
+                try {
+                    this.#postNotify("configureDeterminism", [
+                        updated,
+                        this.#lastHasResolver,
+                    ]);
+                    this.#lastSerializableConfig = updated;
+                } catch {
+                    // Fallback: worker will fetch/compile detVmWasmSource directly
+                }
+            }
+            this.#precompiledWasmPromise = null;
+        }
 
         const seen = new Set<ArrayBuffer>();
         const transfer: Transferable[] = [];
