@@ -646,6 +646,7 @@ pub struct StoredShape {
     /// Retained `Arc<ProxyBitmapHandle>`s referenced by FillStyle::Bitmap paths so bitmaps
     /// used solely inside vector shapes (e.g. `Graphics.beginBitmapFill`) are never freed
     /// while the shape is still alive, while keeping `ProxyRenderState: Send`.
+    #[allow(dead_code)]
     retained_bitmaps: Vec<Arc<ProxyBitmapHandle>>,
     pub content_hash: u64,
     pub encoded_paths: Vec<u8>,
@@ -7049,7 +7050,7 @@ mod tests {
                 ],
                 winding_rule: FillRule::NonZero,
             }],
-            shape_bounds: bounds.clone(),
+            shape_bounds: bounds,
             edge_bounds: bounds,
             id: 1,
         };
@@ -7108,8 +7109,8 @@ mod tests {
                 ],
                 winding_rule: FillRule::NonZero,
             }],
-            shape_bounds: bounds.clone(),
-            edge_bounds: bounds.clone(),
+            shape_bounds: bounds,
+            edge_bounds: bounds,
             id: 42,
         };
 
@@ -7230,7 +7231,7 @@ mod tests {
 
         // DisplacementMapFilter with non-neutral red channel (255 -> +shift)
         let mut map_rgba = vec![0u8; 16 * 16 * 4];
-        for px in map_rgba.chunks_exact_mut(4) {
+        for px in map_rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[255, 128, 128, 255]);
         }
         let map_bmp = backend
