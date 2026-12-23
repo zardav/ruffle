@@ -18,6 +18,7 @@ import type {
     ReplayInputEvent,
     RollbackOptions,
     SaveStateOptions,
+    StampedReplayEvent,
     StepFrameOptions,
     StepUntilOptions,
     VirtualAssetRequest,
