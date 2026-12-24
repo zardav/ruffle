@@ -934,8 +934,11 @@ mod tests {
         for f in [1.0f32, 0.0, 0.0, 1.0, 5.0, 6.0] {
             cmds.extend_from_slice(&f.to_le_bytes());
         }
-        for f in [1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
+        for f in [1.0f32, 1.0, 1.0, 1.0] {
             cmds.extend_from_slice(&f.to_le_bytes());
+        }
+        for a in [0i16, 0, 0, 0] {
+            cmds.extend_from_slice(&a.to_le_bytes());
         }
         cmds.push(5); // smoothing=true | Always<<1
         for u in [0u32, 0, 16, 16] {
