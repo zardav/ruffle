@@ -1274,8 +1274,11 @@ try {
                 const mount = document.getElementById("mount");
                 mount.innerHTML = "";
                 const p = window.RufflePlayer.newest().createPlayer();
+                // bitmapdata_draw/test.swf has native stage dimensions 550x600; match native size so
+                // DPR=1 backing canvas isn't downscaled below soft renderFrameRgba dimensions.
                 p.style.width = "550px";
-                p.style.height = "400px";
+                p.style.height = "600px";
+                p.style.display = "block";
                 mount.appendChild(p);
                 p.configureDeterminism({
                     seed: 7070n,
@@ -4167,12 +4170,16 @@ try {
                 const origGetContext = HTMLCanvasElement.prototype.getContext;
                 let failedOnce = false;
                 HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
-                    if (!failedOnce && (type === "webgl2" || type === "webgl")) {
+                    if (type === "webgl2" || type === "webgl") {
                         failedOnce = true;
                         // Acquire real WebGL2 context first so the browser locks this <canvas>
                         // to WebGL2 (making subsequent getContext("2d") on the same element return null),
                         // then throw to simulate mid-init wgpu failure!
-                        origGetContext.call(this, type, ...rest);
+                        try {
+                            origGetContext.call(this, type, ...rest);
+                        } catch {
+                            // Ignore if already locked
+                        }
                         throw new Error("Simulated mid-init WebGL2 failure");
                     }
                     return origGetContext.call(this, type, ...rest);

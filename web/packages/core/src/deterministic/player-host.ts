@@ -485,6 +485,7 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                         }
                         this.#canvas = freshCanvas;
                     }
+                    this.#gpuPresenterPromise = null;
                 }
                 this.#gpuPresenter = gpuPresenter;
                 if (isStale()) {

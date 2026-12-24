@@ -1634,7 +1634,14 @@ fn test_11_cch1_drt1_gpu_filters_input_fixes_rewind_tail_and_base_url() {
                 paths: vec![Rfd2DrawPath::Fill {
                     style: Rfd2FillStyle::Bitmap {
                         bitmap_id: 55,
-                        matrix: [20.0, 0.0, 0.0, 20.0, 0.0, 0.0],
+                        matrix: ruffle_render::matrix::Matrix {
+                            a: 20.0,
+                            b: 0.0,
+                            c: 0.0,
+                            d: 20.0,
+                            tx: swf::Twips::ZERO,
+                            ty: swf::Twips::ZERO,
+                        },
                         is_smoothed: false,
                         is_repeating: true,
                     },
