@@ -224,8 +224,11 @@ export interface WgpuPresenterLike {
     renderer_name(): string;
     clear_resources(): void;
     snapshot_resources(): number;
+    pin_snapshot?(snap_id: number): boolean;
+    unpin_snapshot?(snap_id: number): void;
     restore_resources(snap_id: number): boolean;
     release_snapshot?(snap_id: number): void;
+    set_transparent?(transparent: boolean): void;
     present_packet(
         packet_bytes: Uint8Array,
         out_width: number,
@@ -1366,13 +1369,36 @@ function sampleAlphaBilinear(
  * `ImageData` in premultiplied space, scaling blur radii and shadow offsets by `(sx, sy)`
  * to match Ruffle's native HiDPI filter scaling (`Filter::scale`).
  */
-function applyFiltersToStraightRgba(
+interface ResolvedMapBitmap {
+    width: number;
+    height: number;
+    data: Uint8ClampedArray;
+    scaleX: number;
+    scaleY: number;
+}
+
+function getDisplacementChannel(
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    comp: number,
+): number {
+    if (comp === 1) return r;
+    if (comp === 2) return g;
+    if (comp === 4) return b;
+    if (comp === 8) return a;
+    return 128;
+}
+
+export function applyFiltersToStraightRgba(
     width: number,
     height: number,
     data: Uint8ClampedArray,
     filters: readonly ProxyFilter[],
     sx: number,
     sy: number,
+    resolveMapBitmap?: (id: number) => ResolvedMapBitmap | null,
 ): void {
     const pxCount = width * height;
     if (pxCount === 0 || filters.length === 0) {
@@ -1555,6 +1581,206 @@ function applyFiltersToStraightRgba(
                 premul[i + 1] = ng * na * 255;
                 premul[i + 2] = nb * na * 255;
                 premul[i + 3] = na * 255;
+            }
+        } else if (filter.kind === "bevel") {
+            const flags = filter.flags;
+            const passes = Math.min(15, Math.max(0, flags & 0x0f));
+            const bx =
+                filter.blur_x <= 1
+                    ? filter.blur_x
+                    : Math.max(0, Math.min(255, (filter.blur_x - 1) * sx + 1));
+            const by =
+                filter.blur_y <= 1
+                    ? filter.blur_y
+                    : Math.max(0, Math.min(255, (filter.blur_y - 1) * sy + 1));
+            let alphaA = new Float32Array(pxCount);
+            for (let i = 0; i < pxCount; i++) {
+                alphaA[i] = premul[i * 4 + 3]! / 255;
+            }
+            if (passes > 0 && (bx > 1 || by > 1)) {
+                let alphaB = new Float32Array(pxCount);
+                for (let p = 0; p < passes; p++) {
+                    if (bx > 1) {
+                        boxBlurAlpha1d(alphaA, alphaB, width, height, bx, true);
+                        const swap = alphaA;
+                        alphaA = alphaB;
+                        alphaB = swap;
+                    }
+                    if (by > 1) {
+                        boxBlurAlpha1d(alphaA, alphaB, width, height, by, false);
+                        const swap = alphaA;
+                        alphaA = alphaB;
+                        alphaB = swap;
+                    }
+                }
+            }
+            const ox = Math.cos(filter.angle) * filter.distance * sx;
+            const oy = Math.sin(filter.angle) * filter.distance * sy;
+            const strength = Math.max(0, filter.strength);
+            const ha = filter.highlight_color.a / 255;
+            const hr = (filter.highlight_color.r / 255) * ha;
+            const hg = (filter.highlight_color.g / 255) * ha;
+            const hb = (filter.highlight_color.b / 255) * ha;
+            const sa = filter.shadow_color.a / 255;
+            const sr = (filter.shadow_color.r / 255) * sa;
+            const sg = (filter.shadow_color.g / 255) * sa;
+            const sb = (filter.shadow_color.b / 255) * sa;
+            const isFull = (flags & 0x10) !== 0;
+            const isInner = (flags & 0x80) !== 0;
+            const knockout = (flags & 0x40) !== 0;
+            for (let y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++) {
+                    const blurLeft = sampleAlphaBilinear(alphaA, width, height, x - ox, y - oy);
+                    const blurRight = sampleAlphaBilinear(alphaA, width, height, x + ox, y + oy);
+                    const highlightAlpha = Math.max(0, Math.min(1, (blurLeft - blurRight) * strength));
+                    const shadowAlpha = Math.max(0, Math.min(1, (blurRight - blurLeft) * strength));
+                    const gr = hr * highlightAlpha + sr * shadowAlpha;
+                    const gg = hg * highlightAlpha + sg * shadowAlpha;
+                    const gb = hb * highlightAlpha + sb * shadowAlpha;
+                    const ga = Math.max(0, Math.min(1, ha * highlightAlpha + sa * shadowAlpha));
+                    const off = (y * width + x) * 4;
+                    const dr = premul[off]! / 255;
+                    const dg = premul[off + 1]! / 255;
+                    const db = premul[off + 2]! / 255;
+                    const da = premul[off + 3]! / 255;
+                    let or = 0;
+                    let og = 0;
+                    let ob = 0;
+                    let oa = 0;
+                    if (isFull) {
+                        if (knockout) {
+                            or = gr;
+                            og = gg;
+                            ob = gb;
+                            oa = ga;
+                        } else {
+                            or = dr - dr * ga + gr;
+                            og = dg - dg * ga + gg;
+                            ob = db - db * ga + gb;
+                            oa = da - da * ga + ga;
+                        }
+                    } else if (isInner) {
+                        if (knockout) {
+                            or = gr * da;
+                            og = gg * da;
+                            ob = gb * da;
+                            oa = ga * da;
+                        } else {
+                            const inv = 1 - ga;
+                            or = gr * da + dr * inv;
+                            og = gg * da + dg * inv;
+                            ob = gb * da + db * inv;
+                            oa = ga * da + da * inv;
+                        }
+                    } else if (knockout) {
+                        const inv = 1 - da;
+                        or = gr * inv;
+                        og = gg * inv;
+                        ob = gb * inv;
+                        oa = ga * inv;
+                    } else {
+                        const inv = 1 - da;
+                        or = dr + gr * inv;
+                        og = dg + gg * inv;
+                        ob = db + gb * inv;
+                        oa = da + ga * inv;
+                    }
+                    premul[off] = Math.max(0, Math.min(1, or)) * 255;
+                    premul[off + 1] = Math.max(0, Math.min(1, og)) * 255;
+                    premul[off + 2] = Math.max(0, Math.min(1, ob)) * 255;
+                    premul[off + 3] = Math.max(0, Math.min(1, oa)) * 255;
+                }
+            }
+        } else if (filter.kind === "displacement_map" && resolveMapBitmap) {
+            const mapBmp =
+                filter.map_bitmap_id > 0
+                    ? resolveMapBitmap(filter.map_bitmap_id)
+                    : null;
+            if (mapBmp && mapBmp.width > 0 && mapBmp.height > 0) {
+                const srcCopy = premul.slice();
+                const mw = mapBmp.width;
+                const mh = mapBmp.height;
+                const mdata = mapBmp.data;
+                const vsx =
+                    (Number.isFinite(filter.viewscale_x) && Math.abs(filter.viewscale_x) > 1e-6
+                        ? filter.viewscale_x
+                        : 1) * sx;
+                const vsy =
+                    (Number.isFinite(filter.viewscale_y) && Math.abs(filter.viewscale_y) > 1e-6
+                        ? filter.viewscale_y
+                        : 1) * sy;
+                const mapStepX = mapBmp.scaleX / vsx;
+                const mapStepY = mapBmp.scaleY / vsy;
+                const offX = filter.map_point[0] * sx;
+                const offY = filter.map_point[1] * sy;
+                const fillA = filter.color.a;
+                const fillR = (filter.color.r * fillA) / 255;
+                const fillG = (filter.color.g * fillA) / 255;
+                const fillB = (filter.color.b * fillA) / 255;
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x++) {
+                        const mx = Math.floor((x - offX) * mapStepX);
+                        const my = Math.floor((y - offY) * mapStepY);
+                        let mr = 128;
+                        let mg = 128;
+                        let mb = 128;
+                        let ma = 128;
+                        if (mx >= 0 && mx < mw && my >= 0 && my < mh) {
+                            const moff = (my * mw + mx) * 4;
+                            mr = mdata[moff]!;
+                            mg = mdata[moff + 1]!;
+                            mb = mdata[moff + 2]!;
+                            ma = mdata[moff + 3]!;
+                        }
+                        const dx =
+                            ((getDisplacementChannel(mr, mg, mb, ma, filter.component_x) - 128) *
+                                (filter.scale_x * vsx)) /
+                            256;
+                        const dy =
+                            ((getDisplacementChannel(mr, mg, mb, ma, filter.component_y) - 128) *
+                                (filter.scale_y * vsy)) /
+                            256;
+                        const sxPx = Math.floor(x + dx);
+                        const syPx = Math.floor(y + dy);
+                        const oob = sxPx < 0 || sxPx >= width || syPx < 0 || syPx >= height;
+                        const outOff = (y * width + x) * 4;
+                        if (oob) {
+                            if (filter.mode === 1) {
+                                premul[outOff] = fillR;
+                                premul[outOff + 1] = fillG;
+                                premul[outOff + 2] = fillB;
+                                premul[outOff + 3] = fillA;
+                            } else if (filter.mode === 2) {
+                                premul[outOff] = srcCopy[outOff]!;
+                                premul[outOff + 1] = srcCopy[outOff + 1]!;
+                                premul[outOff + 2] = srcCopy[outOff + 2]!;
+                                premul[outOff + 3] = srcCopy[outOff + 3]!;
+                            } else if (filter.mode === 0) {
+                                const cx = Math.max(0, Math.min(width - 1, sxPx));
+                                const cy = Math.max(0, Math.min(height - 1, syPx));
+                                const soff = (cy * width + cx) * 4;
+                                premul[outOff] = srcCopy[soff]!;
+                                premul[outOff + 1] = srcCopy[soff + 1]!;
+                                premul[outOff + 2] = srcCopy[soff + 2]!;
+                                premul[outOff + 3] = srcCopy[soff + 3]!;
+                            } else {
+                                const wx = ((sxPx % width) + width) % width;
+                                const wy = ((syPx % height) + height) % height;
+                                const soff = (wy * width + wx) * 4;
+                                premul[outOff] = srcCopy[soff]!;
+                                premul[outOff + 1] = srcCopy[soff + 1]!;
+                                premul[outOff + 2] = srcCopy[soff + 2]!;
+                                premul[outOff + 3] = srcCopy[soff + 3]!;
+                            }
+                        } else {
+                            const soff = (syPx * width + sxPx) * 4;
+                            premul[outOff] = srcCopy[soff]!;
+                            premul[outOff + 1] = srcCopy[soff + 1]!;
+                            premul[outOff + 2] = srcCopy[soff + 2]!;
+                            premul[outOff + 3] = srcCopy[soff + 3]!;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1934,6 +2160,7 @@ function mapSwfBlendModeToCanvas(mode: number): GlobalCompositeOperation {
 export type BridgeRemoteOp =
     | { op: "clear" }
     | { op: "snapshot"; id: number }
+    | { op: "pinSnapshot"; id: number }
     | { op: "restore"; id: number }
     | { op: "releaseSnapshot"; id: number }
     | {
@@ -1943,6 +2170,7 @@ export type BridgeRemoteOp =
           playAudio: boolean;
       }
     | { op: "rePresentLast" }
+    | { op: "resetAudio" }
     | { op: "syncVirtualKeyboard"; open: boolean; seq: number };
 
 export type CanvasBridgeRemoteObserver = (op: BridgeRemoteOp) => void;
@@ -1966,6 +2194,7 @@ export interface BridgeResourceSnapshot {
 const MAX_DEVICE_PIXEL_RATIO = 3;
 const MAX_RENDER_SCALE = 4;
 const MAX_BACKING_DIMENSION = 2560;
+const MAX_GPU_BACKING_DIMENSION = 4096;
 
 export class CanvasAudioBridge {
     #canvas: HTMLCanvasElement | null = null;
@@ -2008,6 +2237,10 @@ export class CanvasAudioBridge {
     #audioWorkletLoading = false;
     #audioWorkletFailed = false;
     #audioWorkletUrl: string | null = null;
+    #workletHasAudio = false;
+    #silentAudioFps = 60;
+    #isTransparent = false;
+    #silentAudioSampleAccum = 0;
     #nextAudioTime = 0;
     #volume = 1.0;
     #stageWidth = 550;
@@ -2861,16 +3094,49 @@ export class CanvasAudioBridge {
         };
     }
 
-    restoreResources(snapshot: BridgeResourceSnapshot): void {
+    pinResourceSnapshot(
+        snapshot: BridgeResourceSnapshot | null | undefined,
+    ): void {
+        if (!snapshot) {
+            return;
+        }
+        if (this.#remoteObserver && snapshot.remoteSnapshotId !== undefined) {
+            this.#remoteObserver({
+                op: "pinSnapshot",
+                id: snapshot.remoteSnapshotId,
+            });
+            return;
+        }
+        if (
+            this.#gpuPresenter &&
+            snapshot.gpuSnapshotId !== undefined &&
+            typeof this.#gpuPresenter.pin_snapshot === "function"
+        ) {
+            this.#gpuPresenter.pin_snapshot(snapshot.gpuSnapshotId);
+        }
+    }
+
+    /**
+     * Restores host renderer resources from a snapshot.
+     * Returns `false` if the GPU presenter evicted `snapshot.gpuSnapshotId`, after clearing
+     * stale GPU resources so the caller can rehydrate via `vm.post_restore_sync()`.
+     */
+    restoreResources(snapshot: BridgeResourceSnapshot): boolean {
         if (this.#remoteObserver && snapshot.remoteSnapshotId !== undefined) {
             this.#remoteObserver({
                 op: "restore",
                 id: snapshot.remoteSnapshotId,
             });
-            return;
+            return true;
         }
+        let gpuRestored = true;
         if (this.#gpuPresenter && snapshot.gpuSnapshotId !== undefined) {
-            this.#gpuPresenter.restore_resources(snapshot.gpuSnapshotId);
+            gpuRestored = Boolean(
+                this.#gpuPresenter.restore_resources(snapshot.gpuSnapshotId),
+            );
+            if (!gpuRestored) {
+                this.#gpuPresenter.clear_resources();
+            }
         }
         this.#shapes = new Map(snapshot.shapes);
         this.#bitmaps = new Map(snapshot.bitmaps);
@@ -2892,6 +3158,36 @@ export class CanvasAudioBridge {
         this.#lastFrameDigests = snapshot.lastFrameDigests
             ? { ...snapshot.lastFrameDigests }
             : null;
+        return gpuRestored;
+    }
+
+    setTransparent(transparent: boolean): void {
+        this.#isTransparent = Boolean(transparent);
+        this.#gpuPresenter?.set_transparent?.(this.#isTransparent);
+    }
+
+    setAudioFps(fps: number): void {
+        if (Number.isFinite(fps) && fps > 0) {
+            this.#silentAudioFps = fps;
+        }
+    }
+
+    /** Flushes queued WebAudio / AudioWorklet samples on pause, seek, rewind, or rollback. */
+    resetAudio(): void {
+        if (this.#remoteObserver) {
+            this.#remoteObserver({ op: "resetAudio" });
+            return;
+        }
+        this.#nextAudioTime = 0;
+        this.#workletHasAudio = false;
+        this.#silentAudioSampleAccum = 0;
+        if (this.#audioWorkletNode) {
+            try {
+                this.#audioWorkletNode.port.postMessage({ type: "reset" });
+            } catch {
+                // Ignore if AudioWorklet port is already closed
+            }
+        }
     }
 
     releaseResourceSnapshot(
@@ -2944,8 +3240,12 @@ export class CanvasAudioBridge {
         if ("imageSmoothingQuality" in ctx) {
             ctx.imageSmoothingQuality = "high";
         }
-        ctx.fillStyle = rgbaCss(frame.clear);
-        ctx.fillRect(0, 0, frame.width, frame.height);
+        if (this.#isTransparent) {
+            ctx.clearRect(0, 0, frame.width, frame.height);
+        } else {
+            ctx.fillStyle = rgbaCss(frame.clear);
+            ctx.fillRect(0, 0, frame.width, frame.height);
+        }
         this.#execCommands(ctx, frame.commands);
         ctx.restore();
     }
@@ -3084,7 +3384,11 @@ export class CanvasAudioBridge {
             return { width: stageWidth, height: stageHeight, scale: 1 };
         }
         const maxDim = Math.max(stageWidth, stageHeight);
-        const dimCap = MAX_BACKING_DIMENSION / maxDim;
+        const maxBackingDim =
+            this.#gpuPresenter !== null
+                ? MAX_GPU_BACKING_DIMENSION
+                : MAX_BACKING_DIMENSION;
+        const dimCap = maxBackingDim / maxDim;
         scale = Math.max(
             0.25,
             Math.min(scale, MAX_RENDER_SCALE, Math.max(0.25, dimCap)),
@@ -3149,8 +3453,12 @@ export class CanvasAudioBridge {
                 this.#audioCtx.state === "running";
             const meta = decodeFramePacketMetaAndPcm(packetBytes, wantPcm);
             if (meta.isAudioOnly) {
-                if (wantPcm && meta.pcmInterleaved.length > 0) {
-                    this.#playPcm(meta.pcmInterleaved);
+                if (wantPcm) {
+                    if (meta.pcmInterleaved.length > 0) {
+                        this.#playPcm(meta.pcmInterleaved);
+                    } else {
+                        this.#postWorkletSilence(this.#expectedSilentFrameCount());
+                    }
                 }
                 return {
                     width: meta.width,
@@ -3203,8 +3511,12 @@ export class CanvasAudioBridge {
                 backing.height,
                 shouldDrawGpu,
             );
-            if (wantPcm && meta.pcmInterleaved.length > 0) {
-                this.#playPcm(meta.pcmInterleaved);
+            if (wantPcm) {
+                if (meta.pcmInterleaved.length > 0) {
+                    this.#playPcm(meta.pcmInterleaved);
+                } else {
+                    this.#postWorkletSilence(this.#expectedSilentFrameCount());
+                }
             }
             return {
                 width: meta.width,
@@ -3405,8 +3717,12 @@ export class CanvasAudioBridge {
             }
         }
 
-        if (playAudio && packet.pcmInterleaved.length > 0 && this.#volume > 0) {
-            this.#playPcm(packet.pcmInterleaved);
+        if (playAudio && this.#volume > 0) {
+            if (packet.pcmInterleaved.length > 0) {
+                this.#playPcm(packet.pcmInterleaved);
+            } else if (this.#audioCtx && this.#audioCtx.state === "running") {
+                this.#postWorkletSilence(this.#expectedSilentFrameCount());
+            }
         }
 
         return packet;
@@ -3545,7 +3861,49 @@ export class CanvasAudioBridge {
             typeof octx.putImageData === "function"
         ) {
             const img = octx.getImageData(0, 0, hiW, hiH);
-            applyFiltersToStraightRgba(hiW, hiH, img.data, vc.filters, sx, sy);
+            applyFiltersToStraightRgba(
+                hiW,
+                hiH,
+                img.data,
+                vc.filters,
+                sx,
+                sy,
+                (mapId) => {
+                    const resolved = this.#resolveBitmapCanvas(
+                        mapId,
+                        sx,
+                        alphaMaskDepth + 1,
+                    );
+                    if (!resolved) {
+                        return null;
+                    }
+                    const mctx = resolved.canvas.getContext("2d", {
+                        willReadFrequently: true,
+                    });
+                    if (!mctx || typeof mctx.getImageData !== "function") {
+                        return null;
+                    }
+                    const mw = resolved.canvas.width;
+                    const mh = resolved.canvas.height;
+                    if (mw <= 0 || mh <= 0) {
+                        return null;
+                    }
+                    const mImg = mctx.getImageData(0, 0, mw, mh);
+                    return {
+                        width: mw,
+                        height: mh,
+                        data: mImg.data,
+                        scaleX:
+                            resolved.logicalWidth > 0
+                                ? mw / resolved.logicalWidth
+                                : 1,
+                        scaleY:
+                            resolved.logicalHeight > 0
+                                ? mh / resolved.logicalHeight
+                                : 1,
+                    };
+                },
+            );
             octx.putImageData(img, 0, 0);
         }
 
@@ -3997,18 +4355,26 @@ export class CanvasAudioBridge {
                     if (isSuppressed) {
                         break;
                     }
+                    // Isolate ALL non-Normal/non-Alpha/non-Erase blend modes into an offscreen
+                    // scratch layer before compositing onto the parent canvas, matching Flash/wgpu
+                    // group-isolation semantics so overlapping children don't self-blend.
+                    const needsLayerIsolation =
+                        cmd.mode !== 0 && cmd.mode !== 11 && cmd.mode !== 12;
                     if (
-                        cmd.mode === 2 &&
+                        needsLayerIsolation &&
                         typeof document !== "undefined" &&
                         this.#stageWidth > 0 &&
                         this.#stageHeight > 0
                     ) {
-                        // BlendMode::Layer isolates inner Erase/Alpha blends into a transparent
-                        // offscreen layer before compositing onto the parent canvas.
                         let layerSlot = this.#layerScratchStack[alphaMaskDepth];
                         if (!layerSlot) {
                             const c = document.createElement("canvas");
-                            layerSlot = { canvas: c, ctx: c.getContext("2d") };
+                            layerSlot = {
+                                canvas: c,
+                                ctx: c.getContext("2d", {
+                                    willReadFrequently: true,
+                                }),
+                            };
                             this.#layerScratchStack[alphaMaskDepth] = layerSlot;
                         }
                         const bw =
@@ -4059,10 +4425,62 @@ export class CanvasAudioBridge {
                                 alphaMaskDepth + 1,
                             );
                             lctx.restore();
-                            ctx.save();
-                            ctx.setTransform(1, 0, 0, 1, 0, 0);
-                            ctx.drawImage(layerCanvas, 0, 0);
-                            ctx.restore();
+                            if (
+                                (cmd.mode === 9 || cmd.mode === 10) &&
+                                typeof ctx.getImageData === "function" &&
+                                typeof ctx.putImageData === "function" &&
+                                typeof lctx.getImageData === "function"
+                            ) {
+                                // Exact SWF Subtract (9) and Invert (10) compositing (not natively
+                                // exposed by HTML5 Canvas2D globalCompositeOperation).
+                                const srcImg = lctx.getImageData(0, 0, bw, bh).data;
+                                const dstImg = ctx.getImageData(0, 0, bw, bh);
+                                const dst = dstImg.data;
+                                const isSubtract = cmd.mode === 9;
+                                for (let p = 0; p < dst.length; p += 4) {
+                                    const saByte = srcImg[p + 3]!;
+                                    if (saByte === 0) {
+                                        continue;
+                                    }
+                                    const sa = saByte / 255;
+                                    const daByte = dst[p + 3]!;
+                                    const da = daByte / 255;
+                                    if (daByte === 0) {
+                                        continue;
+                                    }
+                                    const dpr = dst[p]! * da;
+                                    const dpg = dst[p + 1]! * da;
+                                    const dpb = dst[p + 2]! * da;
+                                    let opr: number;
+                                    let opg: number;
+                                    let opb: number;
+                                    if (isSubtract) {
+                                        const spr = srcImg[p]! * sa;
+                                        const spg = srcImg[p + 1]! * sa;
+                                        const spb = srcImg[p + 2]! * sa;
+                                        opr = Math.max(0, dpr - spr);
+                                        opg = Math.max(0, dpg - spg);
+                                        opb = Math.max(0, dpb - spb);
+                                    } else {
+                                        const invSa = 1 - sa;
+                                        opr = (255 * da - dpr) * sa + dpr * invSa;
+                                        opg = (255 * da - dpg) * sa + dpg * invSa;
+                                        opb = (255 * da - dpb) * sa + dpb * invSa;
+                                    }
+                                    const invDa = 1 / da;
+                                    dst[p] = clampByte(opr * invDa);
+                                    dst[p + 1] = clampByte(opg * invDa);
+                                    dst[p + 2] = clampByte(opb * invDa);
+                                }
+                                ctx.putImageData(dstImg, 0, 0);
+                            } else {
+                                ctx.save();
+                                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                                ctx.globalCompositeOperation =
+                                    mapSwfBlendModeToCanvas(cmd.mode);
+                                ctx.drawImage(layerCanvas, 0, 0);
+                                ctx.restore();
+                            }
                             break;
                         }
                     }
@@ -4317,6 +4735,10 @@ class DetVmRingProcessor extends AudioWorkletProcessor {
     this.started = false;
     this.lastL = 0;
     this.lastR = 0;
+    this.phase = 0;
+    const outRate = (typeof sampleRate === "number" && sampleRate > 0) ? sampleRate : 44100;
+    this.step = 44100 / outRate;
+    this.needsResample = Math.abs(this.step - 1) > 1e-4;
     this.port.onmessage = (ev) => {
       const msg = ev.data;
       if (!msg) return;
@@ -4327,6 +4749,26 @@ class DetVmRingProcessor extends AudioWorkletProcessor {
         this.started = false;
         this.lastL = 0;
         this.lastR = 0;
+        this.phase = 0;
+        return;
+      }
+      if (msg.type === "silence" && typeof msg.frames === "number") {
+        const frames = Math.min(4096, Math.max(0, msg.frames | 0));
+        if (frames === 0 || !this.started) return;
+        const maxKeep = 6144;
+        if (this.buffered + frames > this.cap) {
+          const drop = Math.min(this.buffered, this.buffered + frames - maxKeep);
+          this.readIdx = (this.readIdx + drop) & this.mask;
+          this.buffered -= drop;
+        }
+        let w = this.writeIdx;
+        for (let i = 0; i < frames; i++) {
+          this.ringL[w] = 0;
+          this.ringR[w] = 0;
+          w = (w + 1) & this.mask;
+        }
+        this.writeIdx = w;
+        this.buffered = Math.min(this.cap, this.buffered + frames);
         return;
       }
       if (msg.type === "pcm" && msg.pcm instanceof Float32Array) {
@@ -4367,15 +4809,38 @@ class DetVmRingProcessor extends AudioWorkletProcessor {
     let r = this.readIdx;
     let avail = this.buffered;
     let i = 0;
-    for (; i < n && avail > 0; i++) {
-      const l = this.ringL[r];
-      const rr = this.ringR[r];
-      outL[i] = l;
-      if (outR !== outL) outR[i] = rr;
-      this.lastL = l;
-      this.lastR = rr;
-      r = (r + 1) & this.mask;
-      avail--;
+    if (!this.needsResample) {
+      for (; i < n && avail > 0; i++) {
+        const l = this.ringL[r];
+        const rr = this.ringR[r];
+        outL[i] = l;
+        if (outR !== outL) outR[i] = rr;
+        this.lastL = l;
+        this.lastR = rr;
+        r = (r + 1) & this.mask;
+        avail--;
+      }
+    } else {
+      let phase = this.phase;
+      const step = this.step;
+      for (; i < n && avail > 1; i++) {
+        const nextR = (r + 1) & this.mask;
+        const l = this.ringL[r] + (this.ringL[nextR] - this.ringL[r]) * phase;
+        const rr = this.ringR[r] + (this.ringR[nextR] - this.ringR[r]) * phase;
+        outL[i] = l;
+        if (outR !== outL) outR[i] = rr;
+        this.lastL = l;
+        this.lastR = rr;
+        phase += step;
+        const adv = phase | 0;
+        if (adv > 0) {
+          const take = Math.min(adv, avail);
+          r = (r + take) & this.mask;
+          avail -= take;
+          phase -= take;
+        }
+      }
+      this.phase = phase;
     }
     this.readIdx = r;
     this.buffered = avail;
@@ -4388,6 +4853,7 @@ class DetVmRingProcessor extends AudioWorkletProcessor {
       }
       this.lastL = 0;
       this.lastR = 0;
+      this.phase = 0;
       this.started = false;
     }
     return true;
@@ -4457,6 +4923,27 @@ registerProcessor("det-vm-ring-processor", DetVmRingProcessor);
         }
     }
 
+    #expectedSilentFrameCount(): number {
+        const exact = 44100 / Math.max(1, this.#silentAudioFps) + this.#silentAudioSampleAccum;
+        const count = Math.max(1, Math.min(4096, Math.floor(exact)));
+        this.#silentAudioSampleAccum = exact - count;
+        return count;
+    }
+
+    #postWorkletSilence(frames: number): void {
+        if (
+            this.#audioWorkletReady &&
+            this.#audioWorkletNode &&
+            this.#workletHasAudio &&
+            frames > 0
+        ) {
+            this.#audioWorkletNode.port.postMessage({
+                type: "silence",
+                frames,
+            });
+        }
+    }
+
     #playPcm(interleaved: Float32Array): void {
         const ctx = this.#audioCtx;
         if (!ctx || ctx.state !== "running") {
@@ -4476,6 +4963,7 @@ registerProcessor("det-vm-ring-processor", DetVmRingProcessor);
             }
         }
         if (!nonZero) {
+            this.#postWorkletSilence(frames);
             const now = ctx.currentTime;
             if (this.#nextAudioTime > now) {
                 this.#nextAudioTime = Math.min(
@@ -4486,6 +4974,7 @@ registerProcessor("det-vm-ring-processor", DetVmRingProcessor);
             return;
         }
         if (this.#audioWorkletReady && this.#audioWorkletNode) {
+            this.#workletHasAudio = true;
             const copy = new Float32Array(interleaved.length);
             copy.set(interleaved);
             this.#audioWorkletNode.port.postMessage(

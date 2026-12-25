@@ -268,6 +268,121 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
             loadGen !== this.#loadGeneration || this.#controller !== controller;
 
         try {
+            const hostCfg = (
+                this.#hostElement as unknown as {
+                    config?: {
+                        base?: unknown;
+                        wmode?: unknown;
+                        backgroundColor?: unknown;
+                        letterbox?: unknown;
+                    };
+                }
+            ).config;
+            const globalCfg = (
+                globalThis as unknown as {
+                    RufflePlayer?: {
+                        config?: {
+                            base?: unknown;
+                            wmode?: unknown;
+                            backgroundColor?: unknown;
+                            letterbox?: unknown;
+                        };
+                    };
+                }
+            ).RufflePlayer?.config;
+            const optObj =
+                typeof options !== "string"
+                    ? (options as {
+                          wmode?: unknown;
+                          backgroundColor?: unknown;
+                          letterbox?: unknown;
+                      })
+                    : undefined;
+            const rawWmode =
+                typeof optObj?.wmode === "string"
+                    ? optObj.wmode
+                    : typeof hostCfg?.wmode === "string"
+                      ? hostCfg.wmode
+                      : typeof globalCfg?.wmode === "string"
+                        ? globalCfg.wmode
+                        : "";
+            const isTransparent = rawWmode.trim().toLowerCase() === "transparent";
+            const rawLetterbox =
+                typeof optObj?.letterbox === "string"
+                    ? optObj.letterbox
+                    : typeof hostCfg?.letterbox === "string"
+                      ? hostCfg.letterbox
+                      : typeof globalCfg?.letterbox === "string"
+                        ? globalCfg.letterbox
+                        : "";
+            const letterboxMode = rawLetterbox.trim().toLowerCase();
+            const rawBgColor =
+                typeof optObj?.backgroundColor === "string"
+                    ? optObj.backgroundColor
+                    : typeof hostCfg?.backgroundColor === "string"
+                      ? hostCfg.backgroundColor
+                      : typeof globalCfg?.backgroundColor === "string"
+                        ? globalCfg.backgroundColor
+                        : "";
+
+            // Start det-vm WASM prewarm and GPU presenter creation BEFORE awaiting
+            // SWF network fetches so SWF download, ruffle_web_bg.wasm, and
+            // ruffle_det_vm_bg.wasm overlap in parallel instead of serializing.
+            const prewarmPromise = controller.prewarm().catch(() => {});
+            let attemptedGpuInit = false;
+            if (typeof document !== "undefined") {
+                const shadowContainer =
+                    this.#hostElement.shadowRoot?.querySelector(
+                        "#container",
+                    ) ?? null;
+                if (!this.#canvas) {
+                    const canvas = document.createElement("canvas");
+                    canvas.tabIndex = 0;
+                    canvas.style.width = "100%";
+                    canvas.style.height = "100%";
+                    canvas.style.objectFit = "contain";
+                    canvas.style.display = "block";
+                    canvas.style.position = "relative";
+                    canvas.style.zIndex = "1";
+                    if (shadowContainer) {
+                        const playBtn =
+                            shadowContainer.querySelector("#play-button");
+                        if (playBtn instanceof HTMLElement) {
+                            playBtn.style.display = "none";
+                        }
+                        const unmute =
+                            shadowContainer.querySelector("#unmute-overlay");
+                        if (unmute instanceof HTMLElement) {
+                            unmute.style.display = "none";
+                        }
+                        shadowContainer.appendChild(canvas);
+                    } else {
+                        this.#hostElement.appendChild(canvas);
+                    }
+                    this.#canvas = canvas;
+                    this.#gpuPresenterPromise = createRfd2WgpuPresenter(
+                        canvas,
+                        isTransparent,
+                    ).catch(() => null);
+                }
+                if (this.#canvas) {
+                    this.#canvas.style.backgroundColor = isTransparent
+                        ? "transparent"
+                        : "";
+                }
+                if (shadowContainer instanceof HTMLElement) {
+                    if (isTransparent) {
+                        shadowContainer.style.backgroundColor = "transparent";
+                    } else if (letterboxMode === "on") {
+                        shadowContainer.style.backgroundColor = "#000000";
+                    } else if (rawBgColor.trim().length > 0) {
+                        shadowContainer.style.backgroundColor = rawBgColor.trim();
+                    }
+                }
+                attemptedGpuInit = this.#gpuPresenterPromise !== null;
+            }
+            controller.setTransparent(isTransparent);
+
             let swfBytes: Uint8Array;
             let swfFilename = "movie.swf";
             let explicitSwfUrl = "";
@@ -365,16 +480,8 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                 );
             }
 
-            const hostConfigBase = (
-                this.#hostElement as unknown as {
-                    config?: { base?: unknown };
-                }
-            ).config?.base;
-            const globalConfigBase = (
-                globalThis as unknown as {
-                    RufflePlayer?: { config?: { base?: unknown } };
-                }
-            ).RufflePlayer?.config?.base;
+            const hostConfigBase = hostCfg?.base;
+            const globalConfigBase = globalCfg?.base;
             const rawBase =
                 typeof options !== "string" &&
                 "base" in options &&
@@ -398,48 +505,16 @@ export class DeterministicPlayerHost implements DeterministicPlayerAPI {
                 effectiveBaseUrl = resolveLoadBaseUrl(".", fetchUrl);
             }
 
+            await prewarmPromise;
             if (isStale()) {
                 return;
             }
 
             if (typeof document !== "undefined") {
-                if (!this.#canvas) {
-                    const canvas = document.createElement("canvas");
-                    canvas.tabIndex = 0;
-                    canvas.style.width = "100%";
-                    canvas.style.height = "100%";
-                    canvas.style.objectFit = "contain";
-                    canvas.style.display = "block";
-                    canvas.style.position = "relative";
-                    canvas.style.zIndex = "1";
-                    const shadowContainer =
-                        this.#hostElement.shadowRoot?.querySelector(
-                            "#container",
-                        ) ?? null;
-                    if (shadowContainer) {
-                        const playBtn =
-                            shadowContainer.querySelector("#play-button");
-                        if (playBtn instanceof HTMLElement) {
-                            playBtn.style.display = "none";
-                        }
-                        const unmute =
-                            shadowContainer.querySelector("#unmute-overlay");
-                        if (unmute instanceof HTMLElement) {
-                            unmute.style.display = "none";
-                        }
-                        shadowContainer.appendChild(canvas);
-                    } else {
-                        this.#hostElement.appendChild(canvas);
-                    }
-                    this.#canvas = canvas;
-                    this.#gpuPresenterPromise = createRfd2WgpuPresenter(
-                        canvas,
-                    ).catch(() => null);
-                }
-                const attemptedGpuInit = this.#gpuPresenterPromise !== null;
                 const gpuPresenter = this.#gpuPresenterPromise
                     ? await this.#gpuPresenterPromise
                     : null;
+                gpuPresenter?.set_transparent?.(isTransparent);
                 if (!this.#canvas) {
                     try {
                         gpuPresenter?.free?.();

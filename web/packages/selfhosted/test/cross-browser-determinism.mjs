@@ -4043,6 +4043,7 @@ try {
             const prev = new Uint8Array(stride);
             const row = new Uint8Array(stride);
             const colors = new Set();
+            let cornerRgb = [0, 0, 0];
             let idx = 0;
             for (let y = 0; y < height; y++) {
                 const ftype = raw[idx++];
@@ -4064,12 +4065,16 @@ try {
                     }
                 }
                 prev.set(row);
+                if (y === Math.min(2, height - 1)) {
+                    const o = Math.min(2, width - 1) * bpp;
+                    cornerRgb = [row[o], row[o + 1], row[o + 2]];
+                }
                 for (let x = 0; x < width; x += 1) {
                     const o = x * bpp;
                     colors.add((row[o] << 16) | (row[o + 1] << 8) | row[o + 2]);
                 }
             }
-            return { width, height, uniqueColors: colors.size };
+            return { width, height, uniqueColors: colors.size, cornerRgb };
         };
 
         await runInBrowser(BROWSERS[0], "/", async (page) => {
@@ -4221,8 +4226,45 @@ try {
                 `Canvas2D fallback after WebGL2 mid-init failure must render non-black pixels, got ${JSON.stringify(fallbackStats)}`,
             );
 
+            // 5. wmode: "transparent" must preserve parent background color through the GPU canvas
+            const transparentResult = await page.evaluate(async (b64) => {
+                const mount = document.getElementById("mount");
+                const wrapper = document.createElement("div");
+                wrapper.id = "transparent-wmode-wrapper";
+                wrapper.style.width = "160px";
+                wrapper.style.height = "120px";
+                wrapper.style.backgroundColor = "rgb(255, 0, 255)";
+                mount.appendChild(wrapper);
+                const ruffle = window.RufflePlayer.newest();
+                const p = ruffle.createPlayer();
+                p.style.width = "160px";
+                p.style.height = "120px";
+                p.style.display = "block";
+                wrapper.appendChild(p);
+                p.configureDeterminism({
+                    seed: 0x7777n,
+                    startEpochMs: 1710000000000,
+                    fixedFps: 30,
+                });
+                await p.load({ data: window.__fromB64(b64), wmode: "transparent" });
+                await p.stepFrameAsync([], { render: true, playAudio: false });
+                const canvas = p.shadowRoot?.querySelector("canvas") ?? p.querySelector("canvas");
+                return {
+                    canvasBg: canvas?.style.backgroundColor ?? "",
+                };
+            }, glowSwfB64);
+            assert.strictEqual(transparentResult.canvasBg, "transparent");
+            const transparentShot = await page.locator("#transparent-wmode-wrapper").screenshot();
+            const transparentStats = analyzePng(transparentShot);
+            // Corner pixel (2, 2) outside centered shapes must show magenta parent background (R>200, G<50, B>200)
+            const [cr, cg, cb] = transparentStats.cornerRgb;
+            assert.ok(
+                cr > 200 && cg < 50 && cb > 200,
+                `wmode="transparent" must expose magenta parent background at corner (2,2), got rgb(${cr},${cg},${cb})`,
+            );
+
             console.log(
-                `  [${BROWSERS[0]}] GPU CCH1 Glow + DRT1 rollback COW + resize + WebGL2->Canvas2D fallback PASS (glow=${stats1.uniqueColors}->${stats2.uniqueColors}, drt1=${drtStatsBefore.uniqueColors}->${drtStatsAfter.uniqueColors}->${drtStatsResized.uniqueColors}, fallback=${fallbackStats.uniqueColors})`,
+                `  [${BROWSERS[0]}] GPU CCH1 Glow + DRT1 rollback COW + resize + WebGL2->Canvas2D fallback + wmode=transparent PASS (glow=${stats1.uniqueColors}->${stats2.uniqueColors}, drt1=${drtStatsBefore.uniqueColors}->${drtStatsAfter.uniqueColors}->${drtStatsResized.uniqueColors}, fallback=${fallbackStats.uniqueColors}, wmodeCorner=rgb(${cr},${cg},${cb}))`,
             );
         });
     }

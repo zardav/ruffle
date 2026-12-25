@@ -173,6 +173,7 @@ export async function createRuffleBuilder(
  */
 export async function createRfd2WgpuPresenter(
     canvas: HTMLCanvasElement,
+    isTransparent: boolean = false,
 ): Promise<Rfd2WgpuPresenter | null> {
     try {
         if (typeof document === "undefined") {
@@ -192,11 +193,32 @@ export async function createRfd2WgpuPresenter(
             nativeConstructors = fetchRuffle();
         }
         const constructors = await nativeConstructors;
-        const PresenterCtor = constructors[2];
+        const PresenterCtor = constructors[2] as
+            | (typeof Rfd2WgpuPresenter & {
+                  create_with_options?: (
+                      canvas: HTMLCanvasElement,
+                      isTransparent: boolean,
+                  ) => Promise<Rfd2WgpuPresenter>;
+              })
+            | undefined;
         if (!PresenterCtor || typeof PresenterCtor.create !== "function") {
             return null;
         }
-        return await PresenterCtor.create(canvas);
+        if (
+            isTransparent &&
+            typeof PresenterCtor.create_with_options === "function"
+        ) {
+            return await PresenterCtor.create_with_options(canvas, true);
+        }
+        const presenter = await PresenterCtor.create(canvas);
+        if (isTransparent) {
+            (
+                presenter as unknown as {
+                    set_transparent?: (transparent: boolean) => void;
+                }
+            ).set_transparent?.(true);
+        }
+        return presenter;
     } catch {
         return null;
     }

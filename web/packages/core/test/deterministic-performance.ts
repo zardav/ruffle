@@ -7,6 +7,8 @@ import zlib from "node:zlib";
 import {
     CanvasAudioBridge,
     DeterministicController,
+    applyFiltersToStraightRgba,
+    countDirtyPages,
     DeterministicWorkerClient,
     attachDeterministicWorkerHost,
     computeWasmBuildIdFromBytes,
@@ -1987,5 +1989,230 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
             if (origAudioCtx !== undefined) g.AudioContext = origAudioCtx;
             else delete g.AudioContext;
         }
+    });
+
+    it("zero-copy dirty-page scanner matches byte-for-byte reference across aligned, unaligned, and grown buffers", () => {
+        const PAGE = 4096;
+        // Include an unaligned byteOffset subarray to verify non-8-byte-aligned fallback path too
+        const rawBase = new Uint8Array(PAGE * 64 + 17);
+        const rawCur = new Uint8Array(PAGE * 80 + 17);
+        for (let i = 0; i < rawBase.length; i++) {
+            rawBase[i] = (i * 37 + 11) & 0xff;
+        }
+        rawCur.set(rawBase, 0);
+        // Dirty specific pages: page 0 (last byte), page 7 (middle), page 63 (first byte), page 70 (grown region)
+        rawCur[3 + PAGE - 1] ^= 0x01;
+        rawCur[3 + 7 * PAGE + 123] ^= 0x80;
+        rawCur[3 + 63 * PAGE] ^= 0x55;
+        rawCur[3 + 70 * PAGE + 4095] = 0x42;
+
+        for (const offset of [0, 3]) {
+            const base = rawBase.subarray(offset, offset + PAGE * 64);
+            const cur = rawCur.subarray(offset, offset + PAGE * 80);
+            if (offset === 0) {
+                // Mirror mutations at offset 0 for the aligned case
+                cur[PAGE - 1] ^= 0x01;
+                cur[7 * PAGE + 123] ^= 0x80;
+                cur[63 * PAGE] ^= 0x55;
+                cur[70 * PAGE + 4095] = 0x42;
+            }
+            const expected: number[] = [];
+            for (let p = 0; p < 80; p++) {
+                const start = p * PAGE;
+                let dirty = false;
+                for (let j = 0; j < PAGE; j++) {
+                    const b = start + j < base.length ? base[start + j] : 0;
+                    if (cur[start + j] !== b) {
+                        dirty = true;
+                        break;
+                    }
+                }
+                if (dirty) expected.push(p);
+            }
+            const actual = findDirtyPageIndices(base, cur);
+            assert.deepStrictEqual(actual, expected);
+            assert.strictEqual(countDirtyPages(base, cur), expected.length);
+            const delta = encodePageDeltaRaw(base, cur);
+            assert.strictEqual(delta.dirtyPages, expected.length);
+            assert.strictEqual(
+                hashDirtyPages(base, cur),
+                hashDirtyPages(base, cur),
+            );
+        }
+    });
+
+    it("Canvas2D fallback applyFiltersToStraightRgba executes BevelFilter and DisplacementMapFilter (never silently drops them)", () => {
+        const w = 16;
+        const h = 16;
+        const src = new Uint8ClampedArray(w * h * 4);
+        // Solid white 8x8 square in the center (x=4..12, y=4..12)
+        for (let y = 4; y < 12; y++) {
+            for (let x = 4; x < 12; x++) {
+                const off = (y * w + x) * 4;
+                src[off] = 200;
+                src[off + 1] = 200;
+                src[off + 2] = 200;
+                src[off + 3] = 255;
+            }
+        }
+
+        // 1. BevelFilter (inner bevel with bright red highlight and blue shadow)
+        const bevelOut = new Uint8ClampedArray(src);
+        applyFiltersToStraightRgba(
+            bevelOut,
+            w,
+            h,
+            [
+                {
+                    kind: "bevel",
+                    shadowColor: { r: 0, g: 0, b: 255, a: 255 },
+                    highlightColor: { r: 255, g: 0, b: 0, a: 255 },
+                    blurX: 3,
+                    blurY: 3,
+                    angle: 0.785398,
+                    distance: 2,
+                    strength: 2.0,
+                    flags: 0x80 | 1, // INNER | 1 pass
+                },
+            ],
+            1,
+        );
+        let bevelDiffPixels = 0;
+        for (let i = 0; i < src.length; i += 4) {
+            if (
+                bevelOut[i] !== src[i] ||
+                bevelOut[i + 1] !== src[i + 1] ||
+                bevelOut[i + 2] !== src[i + 2]
+            ) {
+                bevelDiffPixels++;
+            }
+        }
+        assert.ok(
+            bevelDiffPixels >= 8,
+            `BevelFilter must tint edge pixels on Canvas2D fallback, only changed ${bevelDiffPixels} pixels`,
+        );
+
+        // 2. DisplacementMapFilter with constant red=255 map shifting pixels horizontally
+        const mapData = new Uint8ClampedArray(w * h * 4);
+        for (let i = 0; i < mapData.length; i += 4) {
+            mapData[i] = 255;
+            mapData[i + 1] = 128;
+            mapData[i + 2] = 128;
+            mapData[i + 3] = 255;
+        }
+        const dispOut = new Uint8ClampedArray(src);
+        applyFiltersToStraightRgba(
+            dispOut,
+            w,
+            h,
+            [
+                {
+                    kind: "displacement_map",
+                    mapBitmapId: 42,
+                    mapPointX: 0,
+                    mapPointY: 0,
+                    componentX: 1,
+                    componentY: 2,
+                    scaleX: 8,
+                    scaleY: 0,
+                    viewscaleX: 1,
+                    viewscaleY: 1,
+                    mode: 0,
+                    color: { r: 0, g: 0, b: 0, a: 0 },
+                },
+            ],
+            1,
+            (id) => (id === 42 ? { data: mapData, width: w, height: h } : null),
+        );
+        let dispDiffPixels = 0;
+        for (let i = 0; i < src.length; i += 4) {
+            if (dispOut[i + 3] !== src[i + 3]) {
+                dispDiffPixels++;
+            }
+        }
+        assert.ok(
+            dispDiffPixels >= 16,
+            `DisplacementMapFilter must shift source pixels on Canvas2D fallback, only changed ${dispDiffPixels} pixels`,
+        );
+    });
+
+    it("CanvasAudioBridge pins T0 GPU snapshot, detects evicted restoreResources(), forwards setTransparent, and flushes audio on resetAudio()", () => {
+        const bridge = new CanvasAudioBridge();
+        const pinnedIds = new Set<number>();
+        const liveIds = new Set<number>();
+        let nextSnap = 1;
+        let transparentFlag = false;
+        let clearCalls = 0;
+
+        const fakeGpu: WgpuPresenterLike = {
+            present_packet() {},
+            re_present_last_frame() {},
+            clear_resources() {
+                clearCalls++;
+                liveIds.clear();
+                pinnedIds.clear();
+            },
+            snapshot_resources() {
+                const id = nextSnap++;
+                liveIds.add(id);
+                return id;
+            },
+            pin_snapshot(id: number) {
+                if (liveIds.has(id)) {
+                    pinnedIds.add(id);
+                    return true;
+                }
+                return false;
+            },
+            restore_resources(id: number) {
+                return liveIds.has(id);
+            },
+            release_snapshot(id: number) {
+                liveIds.delete(id);
+                pinnedIds.delete(id);
+            },
+            set_transparent(t: boolean) {
+                transparentFlag = t;
+            },
+            free() {},
+        };
+
+        const fakeCanvas = {
+            width: 320,
+            height: 240,
+            style: {},
+            addEventListener() {},
+            removeEventListener() {},
+            getBoundingClientRect() {
+                return { left: 0, top: 0, width: 320, height: 240 };
+            },
+        } as unknown as HTMLCanvasElement;
+
+        bridge.attachCanvas(fakeCanvas, () => {}, null, fakeGpu);
+        bridge.setTransparent(true);
+        assert.strictEqual(transparentFlag, true);
+
+        const t0 = bridge.snapshotResources();
+        bridge.pinResourceSnapshot(t0);
+        assert.strictEqual(pinnedIds.size, 1);
+        assert.strictEqual(bridge.restoreResources(t0), true);
+
+        // Simulate GPU ring eviction of an unpinned snapshot -> restoreResources must return false and clear GPU resources
+        const s2 = bridge.snapshotResources();
+        liveIds.delete(s2.gpuSnapshotId!);
+        assert.strictEqual(bridge.restoreResources(s2), false);
+        assert.strictEqual(clearCalls, 1);
+
+        // Remote observer must receive pinSnapshot and resetAudio ops cleanly
+        const ops: Array<{ op: string }> = [];
+        const remoteBridge = new CanvasAudioBridge();
+        remoteBridge.setRemoteObserver((op) => ops.push(op));
+        const rSnap = remoteBridge.snapshotResources();
+        remoteBridge.pinResourceSnapshot(rSnap);
+        remoteBridge.resetAudio();
+        assert.ok(ops.some((o) => o.op === "pinSnapshot"));
+        assert.ok(ops.some((o) => o.op === "resetAudio"));
+        bridge.destroy();
+        remoteBridge.destroy();
     });
 });

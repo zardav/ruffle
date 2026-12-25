@@ -86,7 +86,29 @@ struct CoreState {
     save_ram_buf: Vec<u8>,
     last_sol_digest: u64,
     last_save_ram_hash: u64,
+    last_save_ram_len: usize,
+    silent_audio_accum: f64,
     last_geometry: (u32, u32),
+}
+
+pub(crate) fn compute_silent_frame_count(fps: f64, accum: &mut f64) -> usize {
+    let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 60.0 };
+    let exact = 44_100.0 / safe_fps + *accum;
+    let frames = (exact.floor() as usize).clamp(1, 44_100);
+    *accum = (exact - frames as f64).clamp(0.0, 1.0);
+    frames
+}
+
+fn save_ram_active_signature(buf: &[u8]) -> (usize, u64) {
+    if buf.len() < 8 || buf[0..4] != SAVE_RAM_MAGIC {
+        return (0, 0);
+    }
+    let len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    if len == 0 || 8 + len > buf.len() {
+        return (0, 0);
+    }
+    let total = 8 + len;
+    (total, xxhash64(&buf[0..total], 0))
 }
 
 // Safety: Libretro core calls are serialized by the global Mutex and run on the frontend thread.
@@ -106,6 +128,8 @@ impl Default for CoreState {
             save_ram_buf: vec![0u8; SAVE_RAM_CAPACITY],
             last_sol_digest: 0,
             last_save_ram_hash: 0,
+            last_save_ram_len: 0,
+            silent_audio_accum: 0.0,
             last_geometry: (550, 400),
         }
     }
@@ -335,11 +359,15 @@ impl CoreState {
         // Encode into RETRO_MEMORY_SAVE_RAM shadow buffer ([RSOL][len:u32][json...])
         match serde_json::to_vec(&sols) {
             Ok(json) if 8 + json.len() <= self.save_ram_buf.len() => {
-                self.save_ram_buf.fill(0);
+                let new_total = 8 + json.len();
                 self.save_ram_buf[0..4].copy_from_slice(&SAVE_RAM_MAGIC);
                 self.save_ram_buf[4..8].copy_from_slice(&(json.len() as u32).to_le_bytes());
-                self.save_ram_buf[8..8 + json.len()].copy_from_slice(&json);
-                self.last_save_ram_hash = xxhash64(&self.save_ram_buf, 0);
+                self.save_ram_buf[8..new_total].copy_from_slice(&json);
+                if self.last_save_ram_len > new_total {
+                    self.save_ram_buf[new_total..self.last_save_ram_len].fill(0);
+                }
+                self.last_save_ram_len = new_total;
+                self.last_save_ram_hash = xxhash64(&self.save_ram_buf[0..new_total], 0);
             }
             Ok(json) => {
                 self.log_msg(
@@ -362,11 +390,6 @@ impl CoreState {
     }
 
     fn maybe_import_save_ram(&mut self) {
-        let cur_hash = xxhash64(&self.save_ram_buf, 0);
-        if cur_hash == self.last_save_ram_hash {
-            return;
-        }
-        self.last_save_ram_hash = cur_hash;
         if self.save_ram_buf.len() < 8 || self.save_ram_buf[0..4] != SAVE_RAM_MAGIC {
             return;
         }
@@ -374,8 +397,15 @@ impl CoreState {
         if len == 0 || 8 + len > self.save_ram_buf.len() {
             return;
         }
+        let total = 8 + len;
+        let cur_hash = xxhash64(&self.save_ram_buf[0..total], 0);
+        if cur_hash == self.last_save_ram_hash && total == self.last_save_ram_len {
+            return;
+        }
+        self.last_save_ram_hash = cur_hash;
+        self.last_save_ram_len = total;
         if let Ok(sols) =
-            serde_json::from_slice::<Vec<(String, Vec<u8>)>>(&self.save_ram_buf[8..8 + len])
+            serde_json::from_slice::<Vec<(String, Vec<u8>)>>(&self.save_ram_buf[8..total])
             && !sols.is_empty()
             && let Some(vm) = self.vm.as_mut()
             && vm.import_sols(&sols).is_ok()
@@ -604,7 +634,9 @@ pub extern "C" fn retro_init() {
         let mut state = core_mutex().lock().unwrap();
         state.options = unsafe { read_core_options(state.callbacks.env) };
         state.save_ram_buf.fill(0);
-        state.last_save_ram_hash = xxhash64(&state.save_ram_buf, 0);
+        state.last_save_ram_len = 0;
+        state.last_save_ram_hash = 0;
+        state.silent_audio_accum = 0.0;
         state.last_sol_digest = 0;
     }));
 }
@@ -699,7 +731,9 @@ pub unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
         state.last_sol_digest = 0;
         state.last_geometry = (w, h);
         state.save_ram_buf.fill(0);
-        state.last_save_ram_hash = xxhash64(&state.save_ram_buf, 0);
+        state.last_save_ram_len = 0;
+        state.last_save_ram_hash = 0;
+        state.silent_audio_accum = 0.0;
         state.input = InputManager::new(w, h);
         state.vm = Some(vm);
         state.renderer = ActiveRenderer::Software(SoftwareFramebuffer::default());
@@ -753,6 +787,7 @@ pub extern "C" fn retro_reset() {
                 return;
             }
             state.renderer.clear_resources();
+            state.silent_audio_accum = 0.0;
             state.input.reset(w, h);
             state.last_sol_digest = state.vm.as_mut().map_or(0, WasmVmHost::sol_digest);
         }
@@ -763,8 +798,13 @@ pub extern "C" fn retro_reset() {
 pub extern "C" fn retro_run() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let mut state = core_mutex().lock().unwrap();
+        let av_mask = state.audio_video_enable_mask();
+        let video_enabled = (av_mask & RETRO_AV_ENABLE_VIDEO) != 0;
+        let audio_enabled = (av_mask & RETRO_AV_ENABLE_AUDIO) != 0;
         state.refresh_options_if_updated();
-        state.maybe_import_save_ram();
+        if video_enabled {
+            state.maybe_import_save_ram();
+        }
 
         if let Some(poll_cb) = state.callbacks.input_poll {
             unsafe { poll_cb() };
@@ -778,10 +818,6 @@ pub extern "C" fn retro_run() {
         let input_state_cb = state.callbacks.input_state;
         let opts = state.options;
         let events = unsafe { state.input.poll_frame(input_state_cb, &opts, stage_w, stage_h) };
-
-        let av_mask = state.audio_video_enable_mask();
-        let video_enabled = (av_mask & RETRO_AV_ENABLE_VIDEO) != 0;
-        let audio_enabled = (av_mask & RETRO_AV_ENABLE_AUDIO) != 0;
         let is_hw = state.renderer.is_hardware();
 
         // Advance simulation by one deterministic frame.
@@ -818,6 +854,7 @@ pub extern "C" fn retro_run() {
         if audio_enabled && let Some(ref frame) = rfd2 {
             let silent_buf: Vec<i16>;
             let pcm_slice: &[i16] = if !frame.pcm_stereo_i16.is_empty() {
+                state.silent_audio_accum = 0.0;
                 &frame.pcm_stereo_i16
             } else {
                 let fps = state
@@ -826,7 +863,8 @@ pub extern "C" fn retro_run() {
                     .map(|v| v.effective_fps())
                     .filter(|f| f.is_finite() && *f > 0.0)
                     .unwrap_or(60.0);
-                let silent_frames = ((44_100.0 / fps).round() as usize).clamp(1, 44_100);
+                let silent_frames =
+                    compute_silent_frame_count(fps, &mut state.silent_audio_accum);
                 silent_buf = vec![0i16; silent_frames * 2];
                 &silent_buf
             };
@@ -975,8 +1013,11 @@ pub unsafe extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool
             return false;
         };
         let dst = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), size) };
-        match vm.serialize_into(dst, input_snap, compress, fast_savestate) {
-            Ok(_written) => true,
+        match vm.serialize_into_with_key(dst, input_snap, compress, fast_savestate) {
+            Ok((_written, snap_key)) => {
+                state.renderer.snapshot_resources(snap_key);
+                true
+            }
             Err(e) => {
                 state.log_msg(RETRO_LOG_ERROR, &format!("retro_serialize failed: {e}"));
                 false
@@ -993,13 +1034,25 @@ pub unsafe extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> 
             return false;
         }
         let mut state = core_mutex().lock().unwrap();
+        let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
+        let snap_key = WasmVmHost::peek_savestate_key(src);
+        let has_renderer_snap = snap_key.is_some_and(|k| state.renderer.has_snapshot(k));
         let Some(vm) = state.vm.as_mut() else {
             return false;
         };
-        let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
-        match vm.unserialize(src) {
+        match vm.unserialize_ex(src, !has_renderer_snap) {
             Ok(input_snap) => {
-                state.renderer.clear_resources();
+                let restored_renderer =
+                    snap_key.is_some_and(|k| state.renderer.restore_snapshot(k));
+                if !restored_renderer {
+                    state.renderer.clear_resources();
+                    if has_renderer_snap
+                        && let Some(vm) = state.vm.as_mut()
+                    {
+                        let _ = vm.post_restore_sync();
+                    }
+                }
+                state.silent_audio_accum = 0.0;
                 state.input.restore_snapshot(input_snap);
                 state.last_sol_digest = state.vm.as_mut().map_or(0, WasmVmHost::sol_digest);
                 true
@@ -1035,8 +1088,8 @@ pub extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
         // both to write loaded `.srm` bytes after `retro_load_game()` and to read saves.
         // Only refresh from the VM if the frontend has not overwritten the buffer and
         // SharedObjects mutated since the last sync.
-        let cur_buf_hash = xxhash64(&state.save_ram_buf, 0);
-        if cur_buf_hash == state.last_save_ram_hash {
+        let (cur_len, cur_buf_hash) = save_ram_active_signature(&state.save_ram_buf);
+        if cur_len == state.last_save_ram_len && cur_buf_hash == state.last_save_ram_hash {
             let cur_sol_digest = state.vm.as_mut().map_or(0, WasmVmHost::sol_digest);
             if cur_sol_digest != state.last_sol_digest {
                 state.sync_sols_to_save_ram_and_disk(false);
@@ -1053,5 +1106,46 @@ pub extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
         SAVE_RAM_CAPACITY
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::{SAVE_RAM_MAGIC, compute_silent_frame_count, save_ram_active_signature};
+
+    #[test]
+    fn silent_audio_fractional_accumulator_has_zero_drift() {
+        for fps in [24.0_f64, 30.0, 31.0, 60.0] {
+            let mut accum = 0.0;
+            let mut total = 0usize;
+            let frames_per_sec = fps.round() as usize;
+            for _ in 0..frames_per_sec {
+                total += compute_silent_frame_count(fps, &mut accum);
+            }
+            assert!(
+                total.abs_diff(44_100) <= 1,
+                "1 second at {fps} fps must sum to 44100 samples (±1), got {total}"
+            );
+        }
+        // Verify 24 fps alternates 1837 / 1838 exactly
+        let mut accum = 0.0;
+        assert_eq!(compute_silent_frame_count(24.0, &mut accum), 1837);
+        assert_eq!(compute_silent_frame_count(24.0, &mut accum), 1838);
+    }
+
+    #[test]
+    fn save_ram_signature_fast_path_skips_empty_buffer() {
+        let mut buf = vec![0u8; 4096];
+        assert_eq!(save_ram_active_signature(&buf), (0, 0));
+        let payload = b"[["save",[1,2,3]]]";
+        buf[0..4].copy_from_slice(&SAVE_RAM_MAGIC);
+        buf[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf[8..8 + payload.len()].copy_from_slice(payload);
+        let (len, hash1) = save_ram_active_signature(&buf);
+        assert_eq!(len, 8 + payload.len());
+        assert_ne!(hash1, 0);
+        // Trailing bytes outside active payload do not affect signature
+        buf[2048] = 0xAA;
+        assert_eq!(save_ram_active_signature(&buf), (len, hash1));
     }
 }

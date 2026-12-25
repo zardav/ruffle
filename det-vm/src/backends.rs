@@ -2134,6 +2134,30 @@ impl<'a> SoftCanvas<'a> {
                 (255.0 * da - db) * sa + db * inv_sa,
                 da,
             )
+        } else if mode == BlendMode::Overlay as u8 {
+            let ch = |sc: f32, dc: f32| -> f32 {
+                let s = if sa > 1e-6 { (sc / (255.0 * sa)).clamp(0.0, 1.0) } else { 0.0 };
+                let d = if da > 1e-6 { (dc / (255.0 * da)).clamp(0.0, 1.0) } else { 0.0 };
+                let blended = if d <= 0.5 {
+                    2.0 * d * s
+                } else {
+                    1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+                };
+                255.0 * (sa * da * blended) + sc * (1.0 - da) + dc * inv_sa
+            };
+            (ch(sr, dr), ch(sg, dg), ch(sb, db), sa + da * inv_sa)
+        } else if mode == BlendMode::HardLight as u8 {
+            let ch = |sc: f32, dc: f32| -> f32 {
+                let s = if sa > 1e-6 { (sc / (255.0 * sa)).clamp(0.0, 1.0) } else { 0.0 };
+                let d = if da > 1e-6 { (dc / (255.0 * da)).clamp(0.0, 1.0) } else { 0.0 };
+                let blended = if s <= 0.5 {
+                    2.0 * d * s
+                } else {
+                    1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+                };
+                255.0 * (sa * da * blended) + sc * (1.0 - da) + dc * inv_sa
+            };
+            (ch(sr, dr), ch(sg, dg), ch(sb, db), sa + da * inv_sa)
         } else if mode == BlendMode::Erase as u8 {
             (dr * inv_sa, dg * inv_sa, db * inv_sa, da * inv_sa)
         } else if mode == BlendMode::Alpha as u8 {
@@ -2465,8 +2489,8 @@ fn sample_fill_style(
         ProxyFillStyle::Bitmap {
             bitmap_id,
             matrix,
+            is_smoothed,
             is_repeating,
-            ..
         } => {
             if let Some(bmp) = bitmaps.get(bitmap_id)
                 && bmp.width > 0
@@ -2476,18 +2500,61 @@ fn sample_fill_style(
                 let (bx, by) = inv.apply(local_x, local_y);
                 let w = bmp.width as i32;
                 let h = bmp.height as i32;
-                let (ix, iy) = if *is_repeating {
-                    ((bx.floor() as i32).rem_euclid(w), (by.floor() as i32).rem_euclid(h))
-                } else {
-                    ((bx.floor() as i32).clamp(0, w - 1), (by.floor() as i32).clamp(0, h - 1))
-                };
-                let off = ((iy * w + ix) as usize) * 4;
-                if off + 4 <= bmp.rgba.len() {
-                    let c = ProxyColor {
-                        r: bmp.rgba[off],
-                        g: bmp.rgba[off + 1],
-                        b: bmp.rgba[off + 2],
-                        a: bmp.rgba[off + 3],
+                let expected_len = (bmp.width as usize)
+                    .saturating_mul(bmp.height as usize)
+                    .saturating_mul(4);
+                if bmp.rgba.len() >= expected_len {
+                    let fetch = |x: i32, y: i32| -> [f32; 4] {
+                        let (cx, cy) = if *is_repeating {
+                            (x.rem_euclid(w), y.rem_euclid(h))
+                        } else {
+                            (x.clamp(0, w - 1), y.clamp(0, h - 1))
+                        };
+                        let off = ((cy * w + cx) as usize) * 4;
+                        [
+                            f32::from(bmp.rgba[off]),
+                            f32::from(bmp.rgba[off + 1]),
+                            f32::from(bmp.rgba[off + 2]),
+                            f32::from(bmp.rgba[off + 3]),
+                        ]
+                    };
+                    let c = if *is_smoothed {
+                        let fx = bx - 0.5;
+                        let fy = by - 0.5;
+                        let x0 = fx.floor() as i32;
+                        let y0 = fy.floor() as i32;
+                        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+                        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+                        let c00 = fetch(x0, y0);
+                        let c10 = fetch(x0 + 1, y0);
+                        let c01 = fetch(x0, y0 + 1);
+                        let c11 = fetch(x0 + 1, y0 + 1);
+                        let w00 = (1.0 - tx) * (1.0 - ty);
+                        let w10 = tx * (1.0 - ty);
+                        let w01 = (1.0 - tx) * ty;
+                        let w11 = tx * ty;
+                        ProxyColor {
+                            r: (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11)
+                                .clamp(0.0, 255.0)
+                                .round() as u8,
+                            g: (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11)
+                                .clamp(0.0, 255.0)
+                                .round() as u8,
+                            b: (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11)
+                                .clamp(0.0, 255.0)
+                                .round() as u8,
+                            a: (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11)
+                                .clamp(0.0, 255.0)
+                                .round() as u8,
+                        }
+                    } else {
+                        let p = fetch(bx.floor() as i32, by.floor() as i32);
+                        ProxyColor {
+                            r: p[0] as u8,
+                            g: p[1] as u8,
+                            b: p[2] as u8,
+                            a: p[3] as u8,
+                        }
                     };
                     return (ct.apply_premul_rgba(c), true);
                 }
@@ -2586,6 +2653,260 @@ fn flatten_ops(ops: &[ProxyDrawOp], matrix: ProxyMatrix, close_subpaths: bool) -
 }
 
 #[allow(clippy::too_many_arguments)]
+fn push_ccw_poly(out: &mut Vec<Vec<(f32, f32)>>, mut pts: Vec<(f32, f32)>) {
+    if pts.len() < 3 {
+        return;
+    }
+    let mut area2 = 0.0f32;
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        area2 += x0 * y1 - x1 * y0;
+    }
+    if area2.abs() < 1e-6 {
+        return;
+    }
+    if area2 < 0.0 {
+        pts.reverse();
+    }
+    pts.push(pts[0]);
+    out.push(pts);
+}
+
+fn push_round_disk(out: &mut Vec<Vec<(f32, f32)>>, cx: f32, cy: f32, r: f32) {
+    let steps = (r * 2.5).ceil().clamp(8.0, 24.0) as usize;
+    let mut pts = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let ang = (i as f32) * std::f32::consts::TAU / (steps as f32);
+        pts.push((cx + r * ang.cos(), cy + r * ang.sin()));
+    }
+    push_ccw_poly(out, pts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_stroke_polygons(
+    subpaths: &[Vec<(f32, f32)>],
+    width: f32,
+    cap: u8,
+    end_cap: u8,
+    join: u8,
+    miter_limit: f32,
+    is_closed: bool,
+    allow_scale_x: bool,
+    allow_scale_y: bool,
+    matrix: ProxyMatrix,
+) -> Vec<Vec<(f32, f32)>> {
+    let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+    let sx = matrix.a.hypot(matrix.b);
+    let sy = matrix.c.hypot(matrix.d);
+    let uniform_scale = (sx + sy) * 0.5;
+    let eff_sx = if allow_scale_x { sx } else { 1.0 };
+    let eff_sy = if allow_scale_y { sy } else { 1.0 };
+    let is_hairline = width <= 0.0;
+    let base_half_w = if is_hairline { 0.5 } else { (width * 0.5).max(0.5) };
+    let seg_half_w = |nx: f32, ny: f32| -> f32 {
+        if is_hairline {
+            0.5
+        } else if allow_scale_x && allow_scale_y {
+            (width * uniform_scale * 0.5).max(0.5)
+        } else if !allow_scale_x && !allow_scale_y {
+            base_half_w
+        } else {
+            (width * 0.5 * (nx * eff_sx).hypot(ny * eff_sy)).max(0.5)
+        }
+    };
+    let miter_lim = if miter_limit.is_finite() && miter_limit >= 1.0 {
+        miter_limit
+    } else {
+        1.0
+    };
+
+    for sp in subpaths {
+        // Deduplicate consecutive identical points
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(sp.len());
+        for &p in sp {
+            if let Some(&last) = pts.last() {
+                if (p.0 - last.0).hypot(p.1 - last.1) <= 1e-4 {
+                    continue;
+                }
+            }
+            pts.push(p);
+        }
+        if pts.is_empty() {
+            continue;
+        }
+        let closed = is_closed
+            || (pts.len() >= 3
+                && (pts[0].0 - pts[pts.len() - 1].0).hypot(pts[0].1 - pts[pts.len() - 1].1)
+                    <= 1e-3);
+        if closed && pts.len() >= 2 {
+            let first = pts[0];
+            let last = pts[pts.len() - 1];
+            if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-3 {
+                pts.pop();
+            }
+        }
+        if pts.len() < 2 {
+            let (px, py) = pts[0];
+            let hw = seg_half_w(1.0, 0.0);
+            if cap == 1 || end_cap == 1 {
+                push_round_disk(&mut out, px, py, hw);
+            } else if cap == 2 || end_cap == 2 {
+                push_ccw_poly(
+                    &mut out,
+                    vec![
+                        (px - hw, py - hw),
+                        (px + hw, py - hw),
+                        (px + hw, py + hw),
+                        (px - hw, py + hw),
+                    ],
+                );
+            }
+            continue;
+        }
+
+        let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+        struct SegInfo {
+            p0: (f32, f32),
+            p1: (f32, f32),
+            tx: f32,
+            ty: f32,
+            nx: f32,
+            ny: f32,
+            hw: f32,
+        }
+        let mut segs: Vec<SegInfo> = Vec::with_capacity(seg_count);
+        for i in 0..seg_count {
+            let p0 = pts[i];
+            let p1 = pts[(i + 1) % pts.len()];
+            let dx = p1.0 - p0.0;
+            let dy = p1.1 - p0.1;
+            let len = dx.hypot(dy);
+            if len <= 1e-5 {
+                continue;
+            }
+            let tx = dx / len;
+            let ty = dy / len;
+            let nx = -ty;
+            let ny = tx;
+            let hw = seg_half_w(nx, ny);
+            segs.push(SegInfo {
+                p0,
+                p1,
+                tx,
+                ty,
+                nx,
+                ny,
+                hw,
+            });
+        }
+        if segs.is_empty() {
+            continue;
+        }
+
+        // 1. Emit segment quads (with square cap extensions on open endpoints)
+        let last_seg = segs.len() - 1;
+        for (i, s) in segs.iter().enumerate() {
+            let ext0 = if !closed && i == 0 && cap == 2 { s.hw } else { 0.0 };
+            let ext1 = if !closed && i == last_seg && end_cap == 2 {
+                s.hw
+            } else {
+                0.0
+            };
+            let ax = s.p0.0 - s.tx * ext0;
+            let ay = s.p0.1 - s.ty * ext0;
+            let bx = s.p1.0 + s.tx * ext1;
+            let by = s.p1.1 + s.ty * ext1;
+            let ox = s.nx * s.hw;
+            let oy = s.ny * s.hw;
+            push_ccw_poly(
+                &mut out,
+                vec![
+                    (ax + ox, ay + oy),
+                    (bx + ox, by + oy),
+                    (bx - ox, by - oy),
+                    (ax - ox, ay - oy),
+                ],
+            );
+        }
+
+        // 2. Emit round caps at open endpoints
+        if !closed {
+            if cap == 1 {
+                let s = &segs[0];
+                push_round_disk(&mut out, s.p0.0, s.p0.1, s.hw);
+            }
+            if end_cap == 1 {
+                let s = &segs[last_seg];
+                push_round_disk(&mut out, s.p1.0, s.p1.1, s.hw);
+            }
+        }
+
+        // 3. Emit joins between consecutive segments
+        let join_count = if closed { segs.len() } else { segs.len() - 1 };
+        for i in 0..join_count {
+            let s0 = &segs[i];
+            let s1 = &segs[(i + 1) % segs.len()];
+            let v = s0.p1;
+            let hw = s0.hw.max(s1.hw);
+            let cross = s0.tx * s1.ty - s0.ty * s1.tx;
+            let dot = s0.tx * s1.tx + s0.ty * s1.ty;
+            if cross.abs() < 1e-4 {
+                if dot < -0.999 && join == 1 {
+                    push_round_disk(&mut out, v.0, v.1, hw);
+                }
+                continue;
+            }
+            // Outer normals point toward the outside of the bend
+            let side = if cross > 0.0 { -1.0 } else { 1.0 };
+            let n0 = (s0.nx * side, s0.ny * side);
+            let n1 = (s1.nx * side, s1.ny * side);
+            let o0 = (v.0 + n0.0 * s0.hw, v.1 + n0.1 * s0.hw);
+            let o1 = (v.0 + n1.0 * s1.hw, v.1 + n1.1 * s1.hw);
+
+            match join {
+                1 => {
+                    // Round join: circular fan from n0 to n1
+                    let a0 = n0.1.atan2(n0.0);
+                    let mut delta = n1.1.atan2(n1.0) - a0;
+                    while delta > std::f32::consts::PI {
+                        delta -= std::f32::consts::TAU;
+                    }
+                    while delta < -std::f32::consts::PI {
+                        delta += std::f32::consts::TAU;
+                    }
+                    let arc_steps = ((delta.abs() * hw).ceil() as usize).clamp(3, 16);
+                    let mut fan = Vec::with_capacity(arc_steps + 2);
+                    fan.push(v);
+                    for k in 0..=arc_steps {
+                        let a = a0 + delta * (k as f32 / arc_steps as f32);
+                        fan.push((v.0 + hw * a.cos(), v.1 + hw * a.sin()));
+                    }
+                    push_ccw_poly(&mut out, fan);
+                }
+                0 => {
+                    // Miter join (falls back to bevel if miter ratio exceeds miter_limit)
+                    let denom = 1.0 + n0.0 * n1.0 + n0.1 * n1.1;
+                    let miter_ok = denom > 1e-6 && (2.0 / denom).sqrt() <= miter_lim;
+                    if miter_ok {
+                        let mx = v.0 + (n0.0 + n1.0) * (hw / denom);
+                        let my = v.1 + (n0.1 + n1.1) * (hw / denom);
+                        push_ccw_poly(&mut out, vec![v, o0, (mx, my), o1]);
+                    } else {
+                        push_ccw_poly(&mut out, vec![v, o0, o1]);
+                    }
+                }
+                _ => {
+                    // Bevel join
+                    push_ccw_poly(&mut out, vec![v, o0, o1]);
+                }
+            }
+        }
+    }
+
+    out
+}
+
 fn rasterize_polygon_scanline(
     canvas: &mut SoftCanvas<'_>,
     subpaths: &[Vec<(f32, f32)>],
@@ -3092,7 +3413,6 @@ fn rasterize_commands_inner(
                 };
                 let m = parent_matrix.mul(*matrix);
                 let inv = m.invert();
-                let scale = ((m.a * m.a + m.b * m.b).sqrt() + (m.c * m.c + m.d * m.d).sqrt()) * 0.5;
 
                 for path in &shape.paths {
                     match path {
@@ -3120,8 +3440,14 @@ fn rasterize_commands_inner(
                         }
                         ProxyDrawPath::Stroke {
                             width,
+                            cap,
+                            end_cap,
+                            join,
+                            miter_limit,
                             style,
                             is_closed,
+                            allow_scale_x,
+                            allow_scale_y,
                             ops,
                             ..
                         } => {
@@ -3129,41 +3455,52 @@ fn rasterize_commands_inner(
                                 continue;
                             }
                             let subpaths = flatten_ops(ops, m, *is_closed);
-                            // SWF width == 0 is a scale-invariant 1px hairline; positive widths
-                            // scale proportionally in local space without inflating thin strokes.
-                            let screen_w = if *width <= 0.0 {
-                                1.0
-                            } else {
-                                (*width * scale).max(1.0)
-                            };
-                            let half_w = screen_w * 0.5;
-                            let (stroke_color, is_premul) = sample_fill_style(
-                                style,
-                                0.0,
-                                0.0,
-                                *color_transform,
-                                bitmaps,
+                            let stroke_polys = expand_stroke_polygons(
+                                &subpaths,
+                                *width,
+                                *cap,
+                                *end_cap,
+                                *join,
+                                *miter_limit,
+                                *is_closed,
+                                *allow_scale_x,
+                                *allow_scale_y,
+                                m,
                             );
-                            for sp in &subpaths {
-                                for seg in sp.windows(2) {
-                                    canvas.draw_segment(
-                                        seg[0].0,
-                                        seg[0].1,
-                                        seg[1].0,
-                                        seg[1].1,
-                                        half_w,
-                                        stroke_color,
-                                        is_premul,
-                                        blend_mode,
-                                    );
-                                }
+                            if !stroke_polys.is_empty() {
+                                rasterize_polygon_scanline(
+                                    canvas,
+                                    &stroke_polys,
+                                    false,
+                                    style,
+                                    inv,
+                                    *color_transform,
+                                    bitmaps,
+                                    blend_mode,
+                                    None,
+                                );
                             }
                         }
                     }
                 }
             }
             ProxyCommand::Blend { mode, commands } => {
-                if *mode == BlendMode::Layer as u8 {
+                if *mode == BlendMode::Normal as u8 {
+                    if depth < MAX_OFFSCREEN_DEPTH {
+                        rasterize_commands_inner(
+                            canvas,
+                            commands,
+                            shapes,
+                            bitmaps,
+                            parent_matrix,
+                            blend_mode,
+                            depth + 1,
+                            scratch_used,
+                        );
+                    }
+                } else {
+                    // Flash/wgpu isolates every non-Normal blend group into an offscreen surface
+                    // rendered with Normal, then composites the group once onto the parent canvas.
                     let len = (canvas.width as usize)
                         .saturating_mul(canvas.height as usize)
                         .saturating_mul(4);
@@ -3194,11 +3531,16 @@ fn rasterize_commands_inner(
                             scratch_used,
                         );
                     }
+                    let composite_mode = if *mode == BlendMode::Layer as u8 {
+                        blend_mode
+                    } else {
+                        *mode
+                    };
                     for y in canvas.clip_y0..canvas.clip_y1 {
                         for x in canvas.clip_x0..canvas.clip_x1 {
                             let off = ((y * canvas.width + x) as usize) * 4;
                             let a = layer_buf[off + 3];
-                            if a > 0 || blend_mode == BlendMode::Alpha as u8 {
+                            if a > 0 || composite_mode == BlendMode::Alpha as u8 {
                                 canvas.blend_premul(
                                     x,
                                     y,
@@ -3206,23 +3548,12 @@ fn rasterize_commands_inner(
                                     layer_buf[off + 1],
                                     layer_buf[off + 2],
                                     a,
-                                    blend_mode,
+                                    composite_mode,
                                 );
                             }
                         }
                     }
                     *scratch_used = scratch_used.saturating_sub(len);
-                } else if depth < MAX_OFFSCREEN_DEPTH {
-                    rasterize_commands_inner(
-                        canvas,
-                        commands,
-                        shapes,
-                        bitmaps,
-                        parent_matrix,
-                        *mode,
-                        depth + 1,
-                        scratch_used,
-                    );
                 }
             }
             ProxyCommand::RenderAlphaMask { maskee, mask } => {
@@ -7268,6 +7599,247 @@ mod tests {
             disp_out.as_slice(),
             src_rgba.as_slice(),
             "DisplacementMapFilter must shift pixels along component_x"
+        );
+    }
+
+    #[test]
+    fn soft_canvas_gradient_and_bitmap_strokes_caps_joins_and_smoothing() {
+        let mut shapes: BTreeMap<u32, ProxyShape> = BTreeMap::new();
+        let mut bitmaps: BTreeMap<u32, StoredBitmap> = BTreeMap::new();
+
+        // 2x1 checkerboard bitmap: left pixel red, right pixel blue (premultiplied)
+        bitmaps.insert(
+            1,
+            StoredBitmap {
+                width: 2,
+                height: 1,
+                rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            },
+        );
+
+        // Shape 1: horizontal linear gradient stroke from red (x=0) to blue (x=32)
+        shapes.insert(
+            1,
+            ProxyShape {
+                id: 1,
+                bounds: [0.0, 0.0, 32.0, 16.0],
+                paths: vec![ProxyDrawPath::Stroke {
+                    width: 6.0,
+                    cap: 0,     // butt
+                    end_cap: 2, // square
+                    join: 0,    // miter
+                    miter_limit: 4.0,
+                    style: ProxyFillStyle::Gradient {
+                        kind: 0,
+                        matrix: ProxyMatrix {
+                            a: 32.0 / 32768.0,
+                            b: 0.0,
+                            c: 0.0,
+                            d: 16.0 / 32768.0,
+                            tx: 16.0,
+                            ty: 8.0,
+                        },
+                        spread: 0,
+                        interpolation: 0,
+                        focal_point: 0.0,
+                        stops: vec![
+                            ProxyGradientStop {
+                                ratio: 0,
+                                color: ProxyColor { r: 255, g: 0, b: 0, a: 255 },
+                            },
+                            ProxyGradientStop {
+                                ratio: 255,
+                                color: ProxyColor { r: 0, g: 0, b: 255, a: 255 },
+                            },
+                        ],
+                    },
+                    is_closed: false,
+                    allow_scale_x: true,
+                    allow_scale_y: true,
+                    is_pixel_hinted: false,
+                    allow_close: false,
+                    ops: vec![
+                        ProxyDrawOp::M { x: 4.0, y: 8.0 },
+                        ProxyDrawOp::L { x: 24.0, y: 8.0 },
+                    ],
+                }],
+            },
+        );
+
+        let mut buf = vec![0u8; 32 * 16 * 4];
+        {
+            let mut canvas = SoftCanvas::new(32, 16, PixelRegion::for_whole_size(32, 16), &mut buf);
+            let mut scratch = 0usize;
+            rasterize_commands_inner(
+                &mut canvas,
+                &[ProxyCommand::RenderShape {
+                    shape_id: 1,
+                    matrix: ProxyMatrix::identity(),
+                    color_transform: ProxyColorTransform::identity(),
+                }],
+                &shapes,
+                &bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+                0,
+                &mut scratch,
+            );
+        }
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 32 + x) * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+        // Butt start cap at x=4 must NOT paint x=2
+        assert_eq!(px(2, 8)[3], 0, "butt cap must stop at x=4");
+        // Square end cap at x=24 with hw=3 must extend into x=26
+        assert_eq!(px(26, 8)[3], 255, "square end cap must extend to x=24+3");
+        // Gradient stroke must transition from red-dominant near left to blue-dominant near right
+        assert!(
+            px(6, 8)[0] > px(6, 8)[2],
+            "left side of gradient stroke must be red-dominant, got {:?}",
+            px(6, 8)
+        );
+        assert!(
+            px(22, 8)[2] > px(22, 8)[0],
+            "right side of gradient stroke must be blue-dominant, got {:?}",
+            px(22, 8)
+        );
+
+        // Verify bilinear smoothing on ProxyFillStyle::Bitmap: scaling 2x1 -> 16x4
+        let make_bmp_shape = |smoothed: bool| ProxyShape {
+            id: 2,
+            bounds: [0.0, 0.0, 16.0, 4.0],
+            paths: vec![ProxyDrawPath::Fill {
+                style: ProxyFillStyle::Bitmap {
+                    bitmap_id: 1,
+                    matrix: ProxyMatrix {
+                        a: 8.0,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 4.0,
+                        tx: 0.0,
+                        ty: 0.0,
+                    },
+                    is_smoothed: smoothed,
+                    is_repeating: false,
+                },
+                even_odd: false,
+                ops: vec![
+                    ProxyDrawOp::M { x: 0.0, y: 0.0 },
+                    ProxyDrawOp::L { x: 16.0, y: 0.0 },
+                    ProxyDrawOp::L { x: 16.0, y: 4.0 },
+                    ProxyDrawOp::L { x: 0.0, y: 4.0 },
+                    ProxyDrawOp::L { x: 0.0, y: 0.0 },
+                ],
+            }],
+        };
+        let render_fill = |smoothed: bool| -> Vec<u8> {
+            let mut s = BTreeMap::new();
+            s.insert(2, make_bmp_shape(smoothed));
+            let mut out = vec![0u8; 16 * 4 * 4];
+            let mut canvas = SoftCanvas::new(16, 4, PixelRegion::for_whole_size(16, 4), &mut out);
+            let mut scratch = 0usize;
+            rasterize_commands_inner(
+                &mut canvas,
+                &[ProxyCommand::RenderShape {
+                    shape_id: 2,
+                    matrix: ProxyMatrix::identity(),
+                    color_transform: ProxyColorTransform::identity(),
+                }],
+                &s,
+                &bitmaps,
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+                0,
+                &mut scratch,
+            );
+            out
+        };
+        let nearest = render_fill(false);
+        let smooth = render_fill(true);
+        // Center pixel x=8 in smooth mode must blend red and blue (both R>50 and B>50)
+        let mid_smooth = &smooth[(2 * 16 + 8) * 4..(2 * 16 + 8) * 4 + 4];
+        let mid_nearest = &nearest[(2 * 16 + 8) * 4..(2 * 16 + 8) * 4 + 4];
+        assert!(
+            mid_smooth[0] > 50 && mid_smooth[2] > 50,
+            "smoothed bitmap fill must bilinearly interpolate at seam, got {mid_smooth:?}"
+        );
+        assert!(
+            mid_nearest[0] == 0 || mid_nearest[2] == 0,
+            "unsmoothed bitmap fill must stay nearest-neighbor, got {mid_nearest:?}"
+        );
+    }
+
+    #[test]
+    fn soft_canvas_non_layer_blend_group_isolation() {
+        // Background: white (255, 255, 255, 255)
+        // Inside Blend::Multiply group:
+        //   1. Red opaque rect (255, 0, 0, 255)
+        //   2. Green opaque rect (0, 255, 0, 255) completely covering red
+        // With proper Flash/wgpu group isolation, the group renders to pure GREEN, then
+        // Multiply(white, green) = GREEN (0, 255, 0).
+        // Without isolation, Multiply(white, red) = RED, then Multiply(red, green) = BLACK (0, 0, 0)!
+        let mut shapes: BTreeMap<u32, ProxyShape> = BTreeMap::new();
+        let make_rect = |id: u32, r: u8, g: u8, b: u8| ProxyShape {
+            id,
+            bounds: [0.0, 0.0, 8.0, 8.0],
+            paths: vec![ProxyDrawPath::Fill {
+                style: ProxyFillStyle::Color(ProxyColor { r, g, b, a: 255 }),
+                even_odd: false,
+                ops: vec![
+                    ProxyDrawOp::M { x: 0.0, y: 0.0 },
+                    ProxyDrawOp::L { x: 8.0, y: 0.0 },
+                    ProxyDrawOp::L { x: 8.0, y: 8.0 },
+                    ProxyDrawOp::L { x: 0.0, y: 8.0 },
+                    ProxyDrawOp::L { x: 0.0, y: 0.0 },
+                ],
+            }],
+        };
+        shapes.insert(1, make_rect(1, 255, 255, 255));
+        shapes.insert(2, make_rect(2, 255, 0, 0));
+        shapes.insert(3, make_rect(3, 0, 255, 0));
+
+        let mut buf = vec![0u8; 8 * 8 * 4];
+        {
+            let mut canvas = SoftCanvas::new(8, 8, PixelRegion::for_whole_size(8, 8), &mut buf);
+            let mut scratch = 0usize;
+            rasterize_commands_inner(
+                &mut canvas,
+                &[
+                    ProxyCommand::RenderShape {
+                        shape_id: 1,
+                        matrix: ProxyMatrix::identity(),
+                        color_transform: ProxyColorTransform::identity(),
+                    },
+                    ProxyCommand::Blend {
+                        mode: BlendMode::Multiply as u8,
+                        commands: vec![
+                            ProxyCommand::RenderShape {
+                                shape_id: 2,
+                                matrix: ProxyMatrix::identity(),
+                                color_transform: ProxyColorTransform::identity(),
+                            },
+                            ProxyCommand::RenderShape {
+                                shape_id: 3,
+                                matrix: ProxyMatrix::identity(),
+                                color_transform: ProxyColorTransform::identity(),
+                            },
+                        ],
+                    },
+                ],
+                &shapes,
+                &BTreeMap::new(),
+                ProxyMatrix::identity(),
+                BlendMode::Normal as u8,
+                0,
+                &mut scratch,
+            );
+        }
+        let off = (4 * 8 + 4) * 4;
+        assert_eq!(
+            &buf[off..off + 4],
+            &[0, 255, 0, 255],
+            "Multiply blend group must isolate children before multiplying against background"
         );
     }
 }

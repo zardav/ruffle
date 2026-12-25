@@ -1909,3 +1909,119 @@ fn test_12_real_retroarch_e2e_when_available() {
         "Real RetroArch E2E suite failed with status: {status}"
     );
 }
+
+#[test]
+fn test_13_fast_savestate_runahead_gpu_snapshot_and_quality_override() {
+    let swf_bytes = std::fs::read(swf_path("avm1/bitmap_data/test.swf")).expect("read swf");
+    let cfg = VmBootConfig {
+        swf_bytes,
+        swf_url: String::new(),
+        base_url: None,
+        virtual_assets: BTreeMap::new(),
+        parameters: Vec::new(),
+        initial_sols: Vec::new(),
+        seed: 0xFACE_CAFE,
+        start_epoch_ms: 1_710_000_000_000,
+        fixed_fps: 60.0,
+        timezone_offset_secs: 0,
+        max_timeout_checks: Some(200_000),
+    };
+    let mut vm = WasmVmHost::boot(&cfg, None).expect("boot WasmVmHost");
+
+    let pkt1 = vm.step_frame(&[], true).expect("step frame 1");
+    let frame1 = decode_rfd2_packet(&pkt1, true).expect("decode frame 1");
+    let hash_before = vm.state_hash();
+
+    // Verify fast Run-Ahead savestate (`SAVESTATE_FLAG_FAST_NO_HASH`) roundtrips bit-exactly
+    // via in-place `unserialize_ex(..., false)` and rejects corrupted payloads.
+    let mut buf = vec![0u8; vm.serialize_size_bound()];
+    let (written, snap_key) = vm
+        .serialize_into_with_key(&mut buf, Default::default(), false, true)
+        .expect("fast serialize_into_with_key");
+    assert!(written > 52);
+    assert_eq!(WasmVmHost::peek_savestate_key(&buf[..written]), Some(snap_key));
+
+    // Advance 3 frames, then restore without post_restore_sync and verify bit-exact RAM hash
+    for _ in 0..3 {
+        let _ = vm.step_frame(&[], false).expect("step forward");
+    }
+    assert_ne!(vm.state_hash(), hash_before);
+    vm.unserialize_ex(&buf[..written], false)
+        .expect("fast unserialize_ex");
+    assert_eq!(
+        vm.state_hash(),
+        hash_before,
+        "Fast Run-Ahead savestate must restore bit-exact WASM linear memory"
+    );
+
+    // Corrupting a byte inside the delta payload must fail integrity hash check
+    let mut bad = buf[..written].to_vec();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xFF;
+    assert!(
+        vm.unserialize_ex(&bad, false).is_err(),
+        "Corrupted fast savestate payload must be rejected"
+    );
+
+    // If a headless wgpu adapter is available, verify GPU renderer snapshot preservation,
+    // ruffle_quality override preservation on Frame 1, and MAX_GPU_DIM clamp safety.
+    if let Ok(mut gpu) = OffscreenWgpuRenderer::new(64, 64, 1, StageQuality::Best) {
+        let mut f1 = frame1;
+        f1.stage_quality = Some(StageQuality::High);
+        let _ = gpu
+            .render_and_capture_rgba(&f1, None)
+            .expect("render frame 1 on OffscreenWgpuRenderer");
+        assert_eq!(
+            gpu.active_quality(),
+            StageQuality::Best,
+            "Frame 1 default High RFT1 tag must NOT overwrite explicit user StageQuality::Best"
+        );
+
+        let counts_at_f1 = gpu.cached_resource_counts();
+        gpu.snapshot_resources(snap_key);
+        assert!(gpu.has_snapshot(snap_key));
+
+        // Upload an oversized empty bitmap (> MAX_GPU_DIM) plus an out-of-bounds DRT1 rect:
+        // must clamp stored dims to MAX_GPU_DIM and safely ignore the out-of-bounds subrect.
+        let mut mut_frame = Rfd2Frame {
+            width: 64,
+            height: 64,
+            clear_color: f1.clear_color,
+            frame_index: 2,
+            render_digest: 0,
+            audio_digest: 0,
+            freed_shapes: Vec::new(),
+            freed_bitmaps: Vec::new(),
+            dirty_shapes: Vec::new(),
+            dirty_bitmaps: vec![Rfd2Bitmap {
+                id: 99_999,
+                width: 8192,
+                height: 8192,
+                rgba: Vec::new(),
+            }],
+            dirty_bitmap_rects: vec![Rfd2BitmapRect {
+                id: 99_999,
+                x: 5000,
+                y: 5000,
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            }],
+            dirty_vector_caches: Vec::new(),
+            commands: Vec::new(),
+            pcm_stereo_i16: Vec::new(),
+            stage_quality: None,
+            mouse_visible: true,
+            mouse_cursor: 0,
+        };
+        let _ = gpu
+            .render_and_capture_rgba(&mut_frame, None)
+            .expect("clamped bitmap + out-of-bounds DRT1 must not panic");
+        assert!(gpu.cached_resource_counts().1 > counts_at_f1.1);
+
+        // Restoring the Run-Ahead snapshot must restore exact F1 resource counts without clearing VRAM
+        assert!(gpu.restore_snapshot(snap_key));
+        assert_eq!(gpu.cached_resource_counts(), counts_at_f1);
+        mut_frame.dirty_bitmaps.clear();
+    }
+}

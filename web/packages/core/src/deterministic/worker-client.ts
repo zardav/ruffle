@@ -58,7 +58,7 @@ import {
 } from "./worker-protocol.js";
 
 const MAX_PENDING_PAUSED_INPUTS = 512;
-const MAX_REMOTE_BRIDGE_SNAPSHOTS = 256;
+const MAX_REMOTE_BRIDGE_SNAPSHOTS = 512;
 
 export interface DeterministicWorkerClientOptions {
     /**
@@ -108,6 +108,9 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
 
     #bridge: CanvasAudioBridge = new CanvasAudioBridge();
     #remoteSnapshots: Map<number, BridgeResourceSnapshot> = new Map();
+    #pinnedRemoteSnapshots: Set<number> = new Set();
+    #pendingLivePresent: { packet: Uint8Array; playAudio: boolean } | null =
+        null;
     #worker: WorkerPortLike | null = null;
     #workerUrlResolved: string | null = null;
     #blobWorkerUrl: string | null = null;
@@ -134,6 +137,7 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         {
             resolve: (val: unknown) => void;
             reject: (err: Error) => void;
+            deferLiveDraw?: boolean | undefined;
         }
     > = new Map();
     #activeRpcCount = 0;
@@ -310,6 +314,7 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         method: string,
         args: unknown[] = [],
         transfer?: Transferable[],
+        deferLiveDraw: boolean = false,
     ): Promise<T> {
         this.#assertNotDestroyed();
         const worker = this.#ensureWorker();
@@ -319,6 +324,7 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
             this.#pendingRpcs.set(id, {
                 resolve: resolve as (val: unknown) => void,
                 reject,
+                deferLiveDraw,
             });
             const msg: MainToWorkerMessage = { type: "rpc", id, method, args };
             try {
@@ -337,6 +343,9 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
 
     #applySnapshot(snapshot: WorkerControllerSnapshot): void {
         this.#snapshot = snapshot;
+        if (snapshot.effectiveFps > 0) {
+            this.#bridge.setAudioFps(snapshot.effectiveFps);
+        }
         if (snapshot.recordedEvents !== undefined) {
             this.#recordedEvents = snapshot.recordedEvents;
         } else if (
@@ -357,11 +366,30 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         }
     }
 
-    #replayBridgeOps(ops: BridgeRemoteOp[]): void {
+    #flushPendingLivePresent(drawCanvas: boolean): void {
+        const pending = this.#pendingLivePresent;
+        if (!pending) {
+            return;
+        }
+        this.#pendingLivePresent = null;
+        this.#bridge.presentPacket(pending.packet, {
+            drawCanvas,
+            playAudio: pending.playAudio,
+        });
+    }
+
+    #replayBridgeOps(ops: BridgeRemoteOp[], deferLiveDraw: boolean = false): void {
         for (const op of ops) {
+            if (
+                this.#pendingLivePresent !== null &&
+                !(deferLiveDraw && op.op === "present" && op.drawCanvas)
+            ) {
+                this.#flushPendingLivePresent(false);
+            }
             switch (op.op) {
                 case "clear":
                     this.#remoteSnapshots.clear();
+                    this.#pinnedRemoteSnapshots.clear();
                     this.#bridge.clearResources();
                     break;
                 case "snapshot": {
@@ -369,13 +397,14 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                         this.#remoteSnapshots.size >=
                         MAX_REMOTE_BRIDGE_SNAPSHOTS
                     ) {
-                        const oldest = this.#remoteSnapshots.keys().next();
-                        if (!oldest.done) {
-                            const evictedSnap = this.#remoteSnapshots.get(
-                                oldest.value,
-                            );
-                            this.#remoteSnapshots.delete(oldest.value);
+                        for (const key of this.#remoteSnapshots.keys()) {
+                            if (this.#pinnedRemoteSnapshots.has(key)) {
+                                continue;
+                            }
+                            const evictedSnap = this.#remoteSnapshots.get(key);
+                            this.#remoteSnapshots.delete(key);
                             this.#bridge.releaseResourceSnapshot(evictedSnap);
+                            break;
                         }
                     }
                     this.#remoteSnapshots.set(
@@ -384,14 +413,28 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     );
                     break;
                 }
-                case "restore": {
+                case "pinSnapshot": {
+                    this.#pinnedRemoteSnapshots.add(op.id);
                     const snap = this.#remoteSnapshots.get(op.id);
                     if (snap) {
-                        this.#bridge.restoreResources(snap);
+                        this.#bridge.pinResourceSnapshot(snap);
+                    }
+                    break;
+                }
+                case "restore": {
+                    const snap = this.#remoteSnapshots.get(op.id);
+                    if (!snap || !this.#bridge.restoreResources(snap)) {
+                        this.#bridge.clearResources();
+                        if (!this.#destroyed) {
+                            void this.#callRpc<null>("rehydrateResources", [
+                                false,
+                            ]).catch(() => {});
+                        }
                     }
                     break;
                 }
                 case "releaseSnapshot": {
+                    this.#pinnedRemoteSnapshots.delete(op.id);
                     const snap = this.#remoteSnapshots.get(op.id);
                     if (snap) {
                         this.#remoteSnapshots.delete(op.id);
@@ -400,13 +443,30 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     break;
                 }
                 case "present":
-                    this.#bridge.presentPacket(op.packet, {
-                        drawCanvas: op.drawCanvas,
-                        playAudio: op.playAudio,
-                    });
+                    if (
+                        deferLiveDraw &&
+                        op.drawCanvas &&
+                        this.#rafId !== null
+                    ) {
+                        if (this.#pendingLivePresent !== null) {
+                            this.#flushPendingLivePresent(false);
+                        }
+                        this.#pendingLivePresent = {
+                            packet: op.packet,
+                            playAudio: op.playAudio,
+                        };
+                    } else {
+                        this.#bridge.presentPacket(op.packet, {
+                            drawCanvas: op.drawCanvas,
+                            playAudio: op.playAudio,
+                        });
+                    }
                     break;
                 case "rePresentLast":
                     this.#bridge.rePresentLastPacket();
+                    break;
+                case "resetAudio":
+                    this.#bridge.resetAudio();
                     break;
                 case "syncVirtualKeyboard":
                     this.#bridge.syncVirtualKeyboard(op.open, op.seq);
@@ -421,11 +481,14 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         }
         switch (msg.type) {
             case "reply": {
-                this.#replayBridgeOps(msg.bridgeOps);
+                const pending = this.#pendingRpcs.get(msg.id);
+                this.#replayBridgeOps(
+                    msg.bridgeOps,
+                    pending?.deferLiveDraw === true,
+                );
                 if (msg.snapshot) {
                     this.#applySnapshot(msg.snapshot);
                 }
-                const pending = this.#pendingRpcs.get(msg.id);
                 if (!pending) {
                     return;
                 }
@@ -688,6 +751,21 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         this.#fsCommandHandlers.delete(handler);
     }
 
+    setTransparent(transparent: boolean): void {
+        this.#bridge.setTransparent(transparent);
+    }
+
+    async prewarm(): Promise<void> {
+        if (this.#destroyed) {
+            return;
+        }
+        if (this.#precompiledWasmPromise) {
+            await this.#precompiledWasmPromise;
+        } else {
+            await this.#callRpc<null>("prewarm").catch(() => null);
+        }
+    }
+
     attachCanvas(
         canvas: HTMLCanvasElement,
         virtualKeyboard?: HTMLInputElement | null,
@@ -844,7 +922,10 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         this.stopLiveLoop();
         this.#pendingLiveInputs = [];
         this.#bridge.clearHeldInputs();
+        this.#pendingLivePresent = null;
         this.#remoteSnapshots.clear();
+        this.#pinnedRemoteSnapshots.clear();
+        this.#bridge.resetAudio();
 
         if (this.#precompiledWasmPromise && this.#lastSerializableConfig) {
             const gen = this.#precompiledWasmGen;
@@ -1204,8 +1285,14 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
             this.#lastRafMs = nowMs;
 
             if (this.#destroyed) {
+                this.#pendingLivePresent = null;
                 this.#rafId = null;
                 return;
+            }
+
+            // Flush any worker-rendered live frame packet right on the vsync rAF boundary.
+            if (this.#pendingLivePresent !== null) {
+                this.#flushPendingLivePresent(true);
             }
 
             const nonLiveRpcCount = Math.max(
@@ -1320,7 +1407,7 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                         stepped: number;
                         replayEnded: boolean;
                         triggeredAssetResolution: boolean;
-                    }>("stepLiveTick", [liveInputs, steps, playAudio])
+                    }>("stepLiveTick", [liveInputs, steps, playAudio], undefined, true)
                         .then((res) => {
                             // det-allow: host rAF pacing measurement only (never enters VM state)
                             const rpcEndMs = performance.now();
@@ -1367,7 +1454,11 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
             }
             this.#rafId = null;
         }
+        if (this.#pendingLivePresent !== null) {
+            this.#flushPendingLivePresent(true);
+        }
         this.#bridge.releaseAllInputs();
+        this.#bridge.resetAudio();
         if (!this.#destroyed && this.#snapshot.ready) {
             // Refresh heavy stats (stateHash / dirtyPageCount) after pausing large-heap games.
             void this.#callRpc<null>("syncSnapshot").catch(() => {});

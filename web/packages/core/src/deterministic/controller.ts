@@ -861,6 +861,56 @@ export class DeterministicController implements DeterministicPlayerAPI {
         this.#bridge.syncVirtualKeyboard(open, seq);
     }
 
+    setTransparent(transparent: boolean): void {
+        this.#bridge.setTransparent(transparent);
+    }
+
+    /**
+     * Pre-fetches and compiles `ruffle_det_vm_bg.wasm` in the background so it overlaps
+     * with SWF network fetches and `Rfd2WgpuPresenter` initialization.
+     */
+    async prewarm(): Promise<void> {
+        const cfg = this.#config;
+        if (!cfg || this.#destroyed || cfg.wasmLoader) {
+            return;
+        }
+        const defaultUrl = currentScriptURL
+            ? new URL("det-vm/ruffle_det_vm.js", currentScriptURL).href
+            : "./det-vm/ruffle_det_vm.js";
+        const baseUrl = cfg.detVmModuleUrl ?? defaultUrl;
+        const resolvedBaseUrl =
+            typeof location !== "undefined"
+                ? new URL(baseUrl, location.href).href
+                : baseUrl;
+        await resolveCompiledWasmModule(resolvedBaseUrl, cfg.detVmWasmSource);
+    }
+
+    /**
+     * Re-uploads all shapes/bitmaps/caches into the canvas/GPU presenter without
+     * mutating WASM linear memory (used if a GPU resource snapshot was evicted).
+     */
+    rehydrateResources(drawCanvas: boolean = true): void {
+        if (!this.#vm || !this.#binding || this.#destroyed) {
+            return;
+        }
+        const mem = new Uint8Array(this.#binding.memory.buffer);
+        const preLen = mem.byteLength;
+        const saved = new Uint8Array(preLen);
+        saved.set(mem);
+        this.#vm.post_restore_sync();
+        this.#bridge.clearResources();
+        const pkt = this.#vm.render_current_frame();
+        if (pkt.byteLength > 0) {
+            this.#bridge.presentPacket(pkt, {
+                drawCanvas,
+                playAudio: false,
+            });
+        }
+        if (this.#binding.memory.buffer.byteLength === preLen) {
+            new Uint8Array(this.#binding.memory.buffer).set(saved, 0);
+        }
+    }
+
     attachCanvas(
         canvas: HTMLCanvasElement,
         virtualKeyboard?: HTMLInputElement | null,
@@ -971,6 +1021,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#pendingLiveInputs = [];
             this.#historyStartFrame = 0;
             this.#clearReplayState();
+            this.#bridge.resetAudio();
             this.#bridge.clearResources();
 
             await this.#bootFreshVm(this.#config, this.#initialSols);
@@ -1121,6 +1172,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#vm.prepare_for_snapshot();
             }
         }
+        this.#bridge.setAudioFps(this.#vm.effective_fps());
         this.#lastPresentedFrame = -1;
         this.#memoryGrewDuringSyncPreview = false;
         this.#wasmBuildId = wasmBuildId;
@@ -1265,6 +1317,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#bridge.releaseResourceSnapshot(this.#bridgeResourcesT0);
         }
         this.#bridgeResourcesT0 = this.#bridge.snapshotResources();
+        this.#bridge.pinResourceSnapshot(this.#bridgeResourcesT0);
     }
 
     /**
@@ -2316,6 +2369,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
      */
     async loadStateDelta(blob: Uint8Array): Promise<LoadStateResult> {
         return this.#runExclusive(async () => {
+            this.#bridge.resetAudio();
             const ready = this.#requireReady();
             let { vm, binding } = ready;
 
@@ -3018,8 +3072,11 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     prevMemSnapshot,
                     active.binding.memory,
                 );
-                this.#bridge.restoreResources(prevBridgeResources);
-                this.#bridge.rePresentLastPacket();
+                if (this.#bridge.restoreResources(prevBridgeResources)) {
+                    this.#bridge.rePresentLastPacket();
+                } else {
+                    this.rehydrateResources(true);
+                }
                 this.#lastPresentedFrame = prevLastPresentedFrame;
             },
         };
@@ -3117,6 +3174,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
 
     pauseReplay(): void {
         this.#replayPlaying = false;
+        this.#bridge.resetAudio();
     }
 
     setReplaySpeed(speed: number): void {
@@ -3158,6 +3216,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
                 this.#bridge.clearHeldInputs();
                 return;
             }
+            this.#bridge.resetAudio();
 
             const checkpoints = this.#loadedReplay.checkpoints ?? [];
             const canUseCheckpoints =
@@ -3576,7 +3635,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
                     // Restore the exact host Canvas2D resource map from this rollback slot
                     // without mutating WASM linear memory (preserving bit-for-bit `getStateHash()`
                     // lockstep parity while evicting any mispredicted shapes/BitmapData).
-                    this.#bridge.restoreResources(slot.bridgeResources);
+                    this.#bridge.resetAudio();
+                    if (!this.#bridge.restoreResources(slot.bridgeResources)) {
+                        this.rehydrateResources(false);
+                    }
                     this.#pruneRollbackRingBefore(slot.frameIndex, slotIdx, slotMem);
                 } else {
                     if (this.#historyStartFrame > 0) {
@@ -3608,10 +3670,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             mem.fill(0, copyLen, mem.length);
                         }
                     }
-                    if (this.#bridgeResourcesT0) {
-                        this.#bridge.restoreResources(this.#bridgeResourcesT0);
-                    } else {
-                        this.#bridge.clearResources();
+                    this.#bridge.resetAudio();
+                    if (
+                        !this.#bridgeResourcesT0 ||
+                        !this.#bridge.restoreResources(this.#bridgeResourcesT0)
+                    ) {
+                        this.rehydrateResources(false);
                     }
                     this.#clearRollbackRing();
                 }
@@ -3827,7 +3891,10 @@ export class DeterministicController implements DeterministicPlayerAPI {
                         ({ vm, binding } = this.#requireReady());
                     }
                     this.#writeSnapshotToWasmMemory(slotMem, binding.memory);
-                    this.#bridge.restoreResources(slot.bridgeResources);
+                    this.#bridge.resetAudio();
+                    if (!this.#bridge.restoreResources(slot.bridgeResources)) {
+                        this.rehydrateResources(false);
+                    }
                     // Always strictly prune `< slot.frameIndex`: if `slot.frameIndex === clamped`,
                     // the next `stepFrame()` will re-record a fresh slot at `clamped`, preventing
                     // duplicate slots in `#rollbackRing`.
@@ -3862,10 +3929,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
                             mem.fill(0, copyLen, mem.length);
                         }
                     }
-                    if (this.#bridgeResourcesT0) {
-                        this.#bridge.restoreResources(this.#bridgeResourcesT0);
-                    } else {
-                        this.#bridge.clearResources();
+                    this.#bridge.resetAudio();
+                    if (
+                        !this.#bridgeResourcesT0 ||
+                        !this.#bridge.restoreResources(this.#bridgeResourcesT0)
+                    ) {
+                        this.rehydrateResources(false);
                     }
                     this.#clearRollbackRing();
                 }
@@ -4773,6 +4842,7 @@ export class DeterministicController implements DeterministicPlayerAPI {
             this.#rafId = null;
         }
         this.#bridge.releaseAllInputs();
+        this.#bridge.resetAudio();
     }
 
     #buildEventMapFromHeader(
@@ -4903,10 +4973,12 @@ export class DeterministicController implements DeterministicPlayerAPI {
         if (canReuseBaselineT0 && this.#binding && this.#baselineT0) {
             // Instant ~2 ms T0 linear memory reset instead of 100-250 ms full VM reboot!
             new Uint8Array(this.#binding.memory.buffer).set(this.#baselineT0, 0);
-            if (this.#bridgeResourcesT0) {
-                this.#bridge.restoreResources(this.#bridgeResourcesT0);
-            } else {
-                this.#bridge.clearResources();
+            this.#bridge.resetAudio();
+            if (
+                !this.#bridgeResourcesT0 ||
+                !this.#bridge.restoreResources(this.#bridgeResourcesT0)
+            ) {
+                this.rehydrateResources(false);
             }
         } else {
             this.#bridge.clearResources();

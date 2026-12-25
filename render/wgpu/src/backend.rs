@@ -495,9 +495,25 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         Ok(())
     }
 
+    /// Submits any pending GPU commands on the active frame encoder so subsequent
+    /// `queue.write_texture` calls observe earlier copy/render commands cleanly.
+    pub fn flush_active_frame(&mut self) {
+        self.active_frame.submit_direct(&self.descriptors);
+    }
+
     /// Duplicates an existing GPU texture via a device-side texture copy so
     /// copy-on-write sub-rectangle updates never mutate snapshotted textures.
     pub fn clone_texture(&mut self, handle: &BitmapHandle) -> Result<BitmapHandle, BitmapError> {
+        self.clone_texture_with_flush(handle, true)
+    }
+
+    /// Duplicates an existing GPU texture via a device-side texture copy, optionally
+    /// deferring `submit_direct` so callers can batch multiple CoW clones into a single flush.
+    pub fn clone_texture_with_flush(
+        &mut self,
+        handle: &BitmapHandle,
+        flush_after: bool,
+    ) -> Result<BitmapHandle, BitmapError> {
         let src_tex = as_texture(handle);
         let extent = wgpu::Extent3d {
             width: src_tex.texture.width(),
@@ -536,7 +552,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             },
             extent,
         );
-        self.active_frame.submit_direct(&self.descriptors);
+        if flush_after {
+            self.active_frame.submit_direct(&self.descriptors);
+        }
         Ok(BitmapHandle(Arc::new(Texture {
             view: dst_texture.create_view(&Default::default()),
             texture: dst_texture,

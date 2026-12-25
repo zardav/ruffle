@@ -20,6 +20,7 @@ use wasmtime::{Config, Engine, Extern, ExternType, Func, Instance, Memory, Modul
 const SAVESTATE_MAGIC: [u8; 4] = *b"RLRS";
 const SAVESTATE_VERSION: u8 = 1;
 const SAVESTATE_FLAG_GZIP: u8 = 1 << 0;
+const SAVESTATE_FLAG_FAST_NO_HASH: u8 = 1 << 1;
 const SAVESTATE_HEADER_LEN: usize = 52;
 const WASM_PAGE_BYTES: usize = 65_536;
 
@@ -623,6 +624,17 @@ impl WasmVmHost {
     ///
     /// When `fast_savestate` is `true` (e.g. RetroArch Rewind, Run-Ahead, or Rollback Netplay),
     /// skips full GC compaction (`prepare_for_snapshot`) to keep snapshotting sub-millisecond.
+    /// Extracts `(frame_index, integrity_hash)` from an `RLRS` save-state header in O(1)
+    /// for matching against the renderer's Run-Ahead CoW snapshot ring.
+    pub fn peek_savestate_key(src: &[u8]) -> Option<(u32, u64)> {
+        if src.len() < SAVESTATE_HEADER_LEN || src[0..4] != SAVESTATE_MAGIC || src[4] != SAVESTATE_VERSION {
+            return None;
+        }
+        let frame_index = u32::from_le_bytes(src[16..20].try_into().ok()?);
+        let state_hash = u64::from_le_bytes(src[24..32].try_into().ok()?);
+        Some((frame_index, state_hash))
+    }
+
     pub fn serialize_into(
         &mut self,
         dst: &mut [u8],
@@ -630,6 +642,21 @@ impl WasmVmHost {
         compress: bool,
         fast_savestate: bool,
     ) -> Result<usize, String> {
+        let (written, _key) =
+            self.serialize_into_with_key(dst, input_snapshot, compress, fast_savestate)?;
+        Ok(written)
+    }
+
+    /// Serializes the VM state and returns `(bytes_written, (frame_index, state_hash))`.
+    /// When `fast_savestate && !compress` (Run-Ahead / Rewind / Netplay), hashes only the
+    /// compact dirty-page delta instead of the full WASM linear memory heap.
+    pub fn serialize_into_with_key(
+        &mut self,
+        dst: &mut [u8],
+        input_snapshot: InputSnapshot,
+        compress: bool,
+        fast_savestate: bool,
+    ) -> Result<(usize, (u32, u64)), String> {
         if !fast_savestate {
             self.exports
                 .prepare_for_snapshot
@@ -640,13 +667,17 @@ impl WasmVmHost {
         let frame_index = self.frame_index();
         let mem = self.exports.memory.data(&self.store);
         let raw_mem_len = mem.len() as u32;
-        let state_hash = xxhash64(mem, 0);
 
         let (raw_delta, _dirty_pages) = PageDeltaCodec::encode_raw(&self.baseline_t0, mem);
-        let (flags, payload) = if compress {
-            (SAVESTATE_FLAG_GZIP, gzip_compress(&raw_delta)?)
+        let (flags, state_hash, payload) = if compress {
+            let full_hash = xxhash64(mem, 0);
+            (SAVESTATE_FLAG_GZIP, full_hash, gzip_compress(&raw_delta)?)
+        } else if fast_savestate {
+            let delta_hash = xxhash64(&raw_delta, 0);
+            (SAVESTATE_FLAG_FAST_NO_HASH, delta_hash, raw_delta)
         } else {
-            (0u8, raw_delta)
+            let full_hash = xxhash64(mem, 0);
+            (0u8, full_hash, raw_delta)
         };
 
         let total_len = SAVESTATE_HEADER_LEN + payload.len();
@@ -678,12 +709,22 @@ impl WasmVmHost {
         }
         self.max_serialized_len = self.max_serialized_len.max(total_len);
 
-        Ok(total_len)
+        Ok((total_len, (frame_index, state_hash)))
     }
 
     /// Restores the VM state from an `RLRS` v1 T0 page-delta buffer (tolerating trailing
     /// padding that RetroArch's Rewind / Netplay subsystems append up to `serialize_size`).
     pub fn unserialize(&mut self, src: &[u8]) -> Result<InputSnapshot, String> {
+        self.unserialize_ex(src, true)
+    }
+
+    /// Restores the VM state from an `RLRS` v1 T0 page-delta buffer, optionally skipping
+    /// `post_restore_sync()` when the host GPU renderer restored a matching CoW snapshot.
+    pub fn unserialize_ex(
+        &mut self,
+        src: &[u8],
+        call_post_restore_sync: bool,
+    ) -> Result<InputSnapshot, String> {
         if src.len() < SAVESTATE_HEADER_LEN {
             return Err("Save state buffer truncated".to_string());
         }
@@ -707,6 +748,35 @@ impl WasmVmHost {
             return Err("Save state payload truncated".to_string());
         }
         let payload = &src[SAVESTATE_HEADER_LEN..SAVESTATE_HEADER_LEN + payload_len];
+        let input_snap = InputSnapshot::from_bytes(&src[36..52]).unwrap_or_default();
+
+        if (flags & SAVESTATE_FLAG_FAST_NO_HASH) != 0 && (flags & SAVESTATE_FLAG_GZIP) == 0 {
+            let actual_delta_hash = xxhash64(payload, 0);
+            if actual_delta_hash != expected_hash {
+                return Err(format!(
+                    "Fast save state integrity hash mismatch: expected {expected_hash:016x}, got {actual_delta_hash:016x}"
+                ));
+            }
+            let target_len = PageDeltaCodec::validate_raw(payload)?;
+            if target_len != expected_mem_len {
+                return Err(format!(
+                    "Restored memory length mismatch: expected {expected_mem_len}, got {target_len}"
+                ));
+            }
+            self.resize_memory_to_exact(target_len)?;
+            {
+                let mem = self.exports.memory.data_mut(&mut self.store);
+                PageDeltaCodec::decode_raw_into(&self.baseline_t0, payload, mem)?;
+            }
+            if call_post_restore_sync {
+                self.exports
+                    .post_restore_sync
+                    .call(&mut self.store, ())
+                    .map_err(|e| format!("WASM trap in post_restore_sync: {e}"))?;
+            }
+            return Ok(input_snap);
+        }
+
         let restored = if (flags & SAVESTATE_FLAG_GZIP) != 0 {
             let raw = gzip_decompress(payload)?;
             PageDeltaCodec::decode_raw(&self.baseline_t0, &raw)?
@@ -727,13 +797,11 @@ impl WasmVmHost {
             ));
         }
 
-        let input_snap = InputSnapshot::from_bytes(&src[36..52]).unwrap_or_default();
-        self.restore_memory_image(&restored)?;
+        self.restore_memory_image(&restored, call_post_restore_sync)?;
         Ok(input_snap)
     }
 
-    fn restore_memory_image(&mut self, image: &[u8]) -> Result<(), String> {
-        let target_len = image.len();
+    fn resize_memory_to_exact(&mut self, target_len: usize) -> Result<(), String> {
         if !target_len.is_multiple_of(WASM_PAGE_BYTES) {
             return Err(format!("Target memory length {target_len} is not page-aligned"));
         }
@@ -756,20 +824,32 @@ impl WasmVmHost {
                 .map_err(|e| format!("Failed to grow WASM linear memory: {e}"))?;
         }
 
-        let mem = self.exports.memory.data_mut(&mut self.store);
-        if mem.len() != target_len {
+        let mem_len = self.exports.memory.data(&self.store).len();
+        if mem_len != target_len {
             return Err(format!(
-                "WASM linear memory size mismatch after resize: expected {target_len}, got {}",
-                mem.len()
+                "WASM linear memory size mismatch after resize: expected {target_len}, got {mem_len}"
             ));
         }
+        Ok(())
+    }
+
+    fn restore_memory_image(
+        &mut self,
+        image: &[u8],
+        call_post_restore_sync: bool,
+    ) -> Result<(), String> {
+        let target_len = image.len();
+        self.resize_memory_to_exact(target_len)?;
+        let mem = self.exports.memory.data_mut(&mut self.store);
         mem.copy_from_slice(image);
 
-        // Tell the restored VM to mark all shapes/bitmaps dirty so host GPU re-uploads them.
-        self.exports
-            .post_restore_sync
-            .call(&mut self.store, ())
-            .map_err(|e| format!("WASM trap in post_restore_sync: {e}"))?;
+        if call_post_restore_sync {
+            // Tell the restored VM to mark all shapes/bitmaps dirty so host GPU re-uploads them.
+            self.exports
+                .post_restore_sync
+                .call(&mut self.store, ())
+                .map_err(|e| format!("WASM trap in post_restore_sync: {e}"))?;
+        }
 
         Ok(())
     }

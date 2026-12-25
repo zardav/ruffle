@@ -71,6 +71,8 @@ pub struct DeterministicVm {
     ui_handle: DeterministicUiHandle,
     virtual_clock: Option<VirtualClock>,
     config: DeterministicConfig,
+    fixed_fps_locked: bool,
+    initial_effective_fps: f64,
     effective_fps: f64,
     stage_width: u32,
     stage_height: u32,
@@ -213,6 +215,10 @@ impl DeterministicVm {
         let stage_width = movie.width().to_pixels().round().max(1.0) as u32;
         let stage_height = movie.height().to_pixels().round().max(1.0) as u32;
         let swf_frame_rate = movie.frame_rate().to_f64();
+        let fixed_fps_locked = config
+            .fixed_fps
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+            .is_some();
         let effective_fps = config
             .fixed_fps
             .filter(|fps| fps.is_finite() && *fps > 0.0)
@@ -308,6 +314,8 @@ impl DeterministicVm {
             ui_handle,
             virtual_clock,
             config: config.with_fixed_fps(Some(effective_fps)),
+            fixed_fps_locked,
+            initial_effective_fps: effective_fps,
             effective_fps,
             stage_width,
             stage_height,
@@ -332,7 +340,16 @@ impl DeterministicVm {
             last_sol_count: 0,
             last_frame_hit_op_limit: false,
         };
-        vm.last_frame_hit_op_limit = vm.player.lock().unwrap().deterministic_execution_timed_out();
+        {
+            let lock = vm.player.lock().unwrap();
+            vm.last_frame_hit_op_limit = lock.deterministic_execution_timed_out();
+            if !vm.fixed_fps_locked {
+                let live_fps = lock.frame_rate();
+                if live_fps.is_finite() && live_fps > 0.0 {
+                    vm.effective_fps = live_fps.clamp(0.01, 1000.0);
+                }
+            }
+        }
         vm.refresh_logical_state_hash();
         Ok(vm)
     }
@@ -436,7 +453,6 @@ impl DeterministicVm {
             return Ok(Vec::new());
         }
 
-        let dt_ms = 1000.0 / self.effective_fps;
         let mut sched_idx = 0usize;
         let mut final_packet = Vec::new();
         let has_headless_prefix = !render_last || total_frames > 1;
@@ -445,6 +461,7 @@ impl DeterministicVm {
         }
 
         for rel in 0..total_frames {
+            let dt_ms = 1000.0 / self.effective_fps;
             let inputs: &[ReplayInputEvent] =
                 if sched_idx < schedule.len() && schedule[sched_idx].0 == rel {
                     let slice = schedule[sched_idx].1.as_slice();
@@ -478,6 +495,12 @@ impl DeterministicVm {
                 }
                 lock.step_frame(dt_ms, render);
                 self.last_frame_hit_op_limit = lock.deterministic_execution_timed_out();
+                if !self.fixed_fps_locked {
+                    let live_fps = lock.frame_rate();
+                    if live_fps.is_finite() && live_fps > 0.0 {
+                        self.effective_fps = live_fps.clamp(0.01, 1000.0);
+                    }
+                }
             }
 
             {
@@ -556,6 +579,12 @@ impl DeterministicVm {
                 self.render_handle.set_suppress_frame_submit(false);
             }
             self.last_frame_hit_op_limit = lock.deterministic_execution_timed_out();
+            if !self.fixed_fps_locked {
+                let live_fps = lock.frame_rate();
+                if live_fps.is_finite() && live_fps > 0.0 {
+                    self.effective_fps = live_fps.clamp(0.01, 1000.0);
+                }
+            }
         }
 
         // Poll any virtual Loader/URLLoader futures synchronously in deterministic FIFO order
@@ -887,7 +916,7 @@ impl DeterministicVm {
             swf_sha256: self.swf_sha256,
             seed: self.config.seed,
             start_epoch_ms: self.config.start_epoch_ms,
-            fixed_fps: self.effective_fps,
+            fixed_fps: self.initial_effective_fps,
             total_frames: self.frame_index,
             initial_sols: self.initial_sols.clone(),
             checkpoints: checkpoints

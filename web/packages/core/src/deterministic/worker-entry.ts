@@ -432,6 +432,20 @@ export function attachDeterministicWorkerHost(
         try {
             let result: unknown;
             switch (method) {
+                case "prewarm": {
+                    await controller.prewarm();
+                    result = null;
+                    includeHeavyStats = false;
+                    break;
+                }
+                case "rehydrateResources": {
+                    controller.rehydrateResources(
+                        args[0] !== undefined ? Boolean(args[0]) : true,
+                    );
+                    result = null;
+                    includeHeavyStats = false;
+                    break;
+                }
                 case "loadSwf": {
                     await controller.loadSwf(
                         args[0] as Uint8Array,

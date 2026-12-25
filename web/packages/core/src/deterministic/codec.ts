@@ -144,7 +144,6 @@ const WASM_ACCEL_CHUNK = WASM_ACCEL_CHUNK_PAGES * 4096; // 480 KB
 const WASM_ACCEL_CRC_CHUNK = WASM_ACCEL_CHUNK * 2; // 960 KB (reuses A+B scratch buffers)
 const WASM_ACCEL_A_PTR = 16384;
 const WASM_ACCEL_B_PTR = WASM_ACCEL_A_PTR + WASM_ACCEL_CHUNK;
-const WASM_ACCEL_IDX_PTR = 256;
 const WASM_ACCEL_SEQ_IDX_PTR = 1024; // 120 x 4 = 480 B sequential [0..119] indices for grown pages
 const WASM_ACCEL_STATE_PTR = 64;
 const WASM_ACCEL_CRC_TBL_PTR = 4096; // 8 x 256 x 4 = 8192 B slicing-by-8 IEEE CRC32 LUT (4096..12288)
@@ -749,26 +748,40 @@ export function findDirtyPageIndices(
 ): number[] {
     const totalPages = Math.ceil(effLen / PAGE_SIZE);
     const dirtyIndices: number[] = [];
-    const accel = getWasmAccel();
     const commonFullPages = Math.min(baseline.length, effLen) >>> 12;
-
-    if (accel && commonFullPages > 0) {
-        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
-            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
-            const bytes = cnt << 12;
-            const off = p << 12;
-            accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
-            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
-            const dirtyCnt = accel.scanDiff(
-                WASM_ACCEL_A_PTR,
-                WASM_ACCEL_B_PTR,
-                cnt,
-                WASM_ACCEL_IDX_PTR,
-            );
-            for (let i = 0; i < dirtyCnt; i++) {
-                dirtyIndices.push(
-                    p + accel.dv.getUint32(WASM_ACCEL_IDX_PTR + (i << 2), true),
-                );
+    if (
+        commonFullPages > 0 &&
+        typeof BigUint64Array !== "undefined" &&
+        (baseline.byteOffset & 7) === 0 &&
+        (current.byteOffset & 7) === 0
+    ) {
+        const b64 = new BigUint64Array(
+            baseline.buffer,
+            baseline.byteOffset,
+            commonFullPages << 9,
+        );
+        const c64 = new BigUint64Array(
+            current.buffer,
+            current.byteOffset,
+            commonFullPages << 9,
+        );
+        for (let p = 0; p < commonFullPages; p++) {
+            let i = p << 9;
+            const end = i + 512;
+            for (; i < end; i += 8) {
+                if (
+                    b64[i] !== c64[i] ||
+                    b64[i + 1] !== c64[i + 1] ||
+                    b64[i + 2] !== c64[i + 2] ||
+                    b64[i + 3] !== c64[i + 3] ||
+                    b64[i + 4] !== c64[i + 4] ||
+                    b64[i + 5] !== c64[i + 5] ||
+                    b64[i + 6] !== c64[i + 6] ||
+                    b64[i + 7] !== c64[i + 7]
+                ) {
+                    dirtyIndices.push(p);
+                    break;
+                }
             }
         }
         const fullCurrentPages = effLen >>> 12;
@@ -784,7 +797,6 @@ export function findDirtyPageIndices(
         }
         return dirtyIndices;
     }
-
     const b32 =
         (baseline.byteOffset & 3) === 0
             ? new Uint32Array(
@@ -836,122 +848,11 @@ export function encodePageDeltaRaw(
     options?: EncodePageDeltaOptions,
 ): PageDeltaRawResult {
     const effLen = effectiveMemoryLength(baseline, current);
-    const totalPages = Math.ceil(effLen / PAGE_SIZE);
     const skipHash = options?.skipHash ?? false;
-    const accel = getWasmAccel();
-
-    let dirtyIndices: number[];
-    let stateHash = 0n;
-
-    if (skipHash) {
-        dirtyIndices = findDirtyPageIndices(baseline, current, effLen);
-    } else if (accel) {
-        dirtyIndices = [];
-        accel.dv.setUint32(WASM_ACCEL_A_PTR, effLen >>> 0, true);
-        accel.dv.setUint32(
-            WASM_ACCEL_A_PTR + 4,
-            Math.floor(effLen / 4294967296) >>> 0,
-            true,
-        );
-        accel.hashBlock(WASM_ACCEL_A_PTR, 8, 0x52464454, 0);
-        accel.dv.setUint32(WASM_ACCEL_STATE_PTR, accel.dv.getUint32(0, true), true);
-        accel.dv.setUint32(
-            WASM_ACCEL_STATE_PTR + 4,
-            accel.dv.getUint32(4, true),
-            true,
-        );
-
-        const commonFullPages = Math.min(baseline.length, effLen) >>> 12;
-        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
-            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
-            const bytes = cnt << 12;
-            const off = p << 12;
-            accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
-            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
-            const dirtyCnt = accel.scanDiff(
-                WASM_ACCEL_A_PTR,
-                WASM_ACCEL_B_PTR,
-                cnt,
-                WASM_ACCEL_IDX_PTR,
-            );
-            if (dirtyCnt > 0) {
-                accel.hashDirtyChunk(
-                    WASM_ACCEL_B_PTR,
-                    WASM_ACCEL_IDX_PTR,
-                    dirtyCnt,
-                    p,
-                    WASM_ACCEL_STATE_PTR,
-                );
-                for (let i = 0; i < dirtyCnt; i++) {
-                    dirtyIndices.push(
-                        p +
-                            accel.dv.getUint32(
-                                WASM_ACCEL_IDX_PTR + (i << 2),
-                                true,
-                            ),
-                    );
-                }
-            }
-        }
-        const fullCurrentPages = effLen >>> 12;
-        for (let p = commonFullPages; p < fullCurrentPages; p += WASM_ACCEL_CHUNK_PAGES) {
-            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, fullCurrentPages - p);
-            const bytes = cnt << 12;
-            const off = p << 12;
-            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
-            accel.hashDirtyChunk(
-                WASM_ACCEL_B_PTR,
-                WASM_ACCEL_SEQ_IDX_PTR,
-                cnt,
-                p,
-                WASM_ACCEL_STATE_PTR,
-            );
-            for (let i = 0; i < cnt; i++) {
-                dirtyIndices.push(p + i);
-            }
-        }
-        stateHash =
-            BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR, true)) |
-            (BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR + 4, true)) << 32n);
-
-        if (fullCurrentPages < totalPages) {
-            const mixBuf = new Uint8Array(16);
-            const mixView = new DataView(mixBuf.buffer);
-            for (let pageIdx = fullCurrentPages; pageIdx < totalPages; pageIdx++) {
-                const start = pageIdx * PAGE_SIZE;
-                const end = Math.min(start + PAGE_SIZE, effLen);
-                if (!pagesEqualFallback(baseline, current, start, end, null, null)) {
-                    dirtyIndices.push(pageIdx);
-                    const pageHash = xxHash64(
-                        current.subarray(start, end),
-                        BigInt(pageIdx),
-                    );
-                    mixView.setBigUint64(0, stateHash, true);
-                    mixView.setBigUint64(8, pageHash, true);
-                    stateHash = xxHash64(mixBuf, BigInt(pageIdx));
-                }
-            }
-        }
-    } else {
-        dirtyIndices = findDirtyPageIndices(baseline, current, effLen);
-        const lenBuf = new Uint8Array(8);
-        new DataView(lenBuf.buffer).setBigUint64(0, BigInt(effLen), true);
-        stateHash = xxHash64Js(lenBuf, 0x5246_4454n);
-        const mixBuf = new Uint8Array(16);
-        const mixView = new DataView(mixBuf.buffer);
-        for (const pageIdx of dirtyIndices) {
-            const start = pageIdx * PAGE_SIZE;
-            const end = Math.min(start + PAGE_SIZE, effLen);
-            const pageHash = xxHash64Js(
-                current.subarray(start, end),
-                BigInt(pageIdx),
-            );
-            mixView.setBigUint64(0, stateHash, true);
-            mixView.setBigUint64(8, pageHash, true);
-            stateHash = xxHash64Js(mixBuf, BigInt(pageIdx));
-        }
-    }
-
+    const dirtyIndices = findDirtyPageIndices(baseline, current, effLen);
+    const stateHash = skipHash
+        ? 0n
+        : hashDirtyPageIndices(current, effLen, dirtyIndices);
     let totalBytes = 8;
     for (const pageIdx of dirtyIndices) {
         const start = pageIdx * PAGE_SIZE;
@@ -984,61 +885,12 @@ export function encodePageDeltaRaw(
     };
 }
 
-/**
- * Counts how many 4 KB pages in `current` differ from `baseline`.
- */
-export function countDirtyPages(
-    baseline: Uint8Array,
+function hashDirtyPageIndices(
     current: Uint8Array,
-): number {
-    const effLen = effectiveMemoryLength(baseline, current);
-    const totalPages = Math.ceil(effLen / PAGE_SIZE);
-    const accel = getWasmAccel();
-    const commonFullPages = Math.min(baseline.length, effLen) >>> 12;
-    let dirty = 0;
-
-    if (accel && commonFullPages > 0) {
-        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
-            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
-            const bytes = cnt << 12;
-            const off = p << 12;
-            accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
-            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
-            dirty += accel.scanDiff(
-                WASM_ACCEL_A_PTR,
-                WASM_ACCEL_B_PTR,
-                cnt,
-                WASM_ACCEL_IDX_PTR,
-            );
-        }
-        const fullCurrentPages = effLen >>> 12;
-        if (fullCurrentPages > commonFullPages) {
-            dirty += fullCurrentPages - commonFullPages;
-        }
-        for (let pageIdx = fullCurrentPages; pageIdx < totalPages; pageIdx++) {
-            const start = pageIdx * PAGE_SIZE;
-            const end = Math.min(start + PAGE_SIZE, effLen);
-            if (!pagesEqualFallback(baseline, current, start, end, null, null)) {
-                dirty++;
-            }
-        }
-        return dirty;
-    }
-
-    return findDirtyPageIndices(baseline, current, effLen).length;
-}
-
-/**
- * Fast xxHash64 over only dirty 4 KB pages vs `baseline` without allocating a delta buffer.
- */
-export function hashDirtyPages(
-    baseline: Uint8Array,
-    current: Uint8Array,
+    effLen: number,
+    dirtyIndices: readonly number[],
 ): bigint {
-    const effLen = effectiveMemoryLength(baseline, current);
-    const totalPages = Math.ceil(effLen / PAGE_SIZE);
     const accel = getWasmAccel();
-
     if (accel) {
         accel.dv.setUint32(WASM_ACCEL_A_PTR, effLen >>> 0, true);
         accel.dv.setUint32(
@@ -1047,83 +899,34 @@ export function hashDirtyPages(
             true,
         );
         accel.hashBlock(WASM_ACCEL_A_PTR, 8, 0x52464454, 0);
-        accel.dv.setUint32(WASM_ACCEL_STATE_PTR, accel.dv.getUint32(0, true), true);
-        accel.dv.setUint32(
-            WASM_ACCEL_STATE_PTR + 4,
-            accel.dv.getUint32(4, true),
-            true,
-        );
-
-        const commonFullPages = Math.min(baseline.length, effLen) >>> 12;
-        for (let p = 0; p < commonFullPages; p += WASM_ACCEL_CHUNK_PAGES) {
-            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, commonFullPages - p);
-            const bytes = cnt << 12;
-            const off = p << 12;
-            accel.u8.set(baseline.subarray(off, off + bytes), WASM_ACCEL_A_PTR);
-            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
-            const dirtyCnt = accel.scanDiff(
-                WASM_ACCEL_A_PTR,
-                WASM_ACCEL_B_PTR,
-                cnt,
-                WASM_ACCEL_IDX_PTR,
-            );
-            if (dirtyCnt > 0) {
-                accel.hashDirtyChunk(
-                    WASM_ACCEL_B_PTR,
-                    WASM_ACCEL_IDX_PTR,
-                    dirtyCnt,
-                    p,
-                    WASM_ACCEL_STATE_PTR,
-                );
-            }
+        let stateLo = accel.dv.getUint32(0, true);
+        let stateHi = accel.dv.getUint32(4, true);
+        for (let k = 0; k < dirtyIndices.length; k++) {
+            const pageIdx = dirtyIndices[k]!;
+            const start = pageIdx * PAGE_SIZE;
+            const end = Math.min(start + PAGE_SIZE, effLen);
+            const pageLen = end - start;
+            accel.u8.set(current.subarray(start, end), WASM_ACCEL_B_PTR);
+            accel.hashBlock(WASM_ACCEL_B_PTR, pageLen, pageIdx >>> 0, 0);
+            const pageLo = accel.dv.getUint32(0, true);
+            const pageHi = accel.dv.getUint32(4, true);
+            accel.dv.setUint32(WASM_ACCEL_STATE_PTR, stateLo, true);
+            accel.dv.setUint32(WASM_ACCEL_STATE_PTR + 4, stateHi, true);
+            accel.dv.setUint32(WASM_ACCEL_STATE_PTR + 8, pageLo, true);
+            accel.dv.setUint32(WASM_ACCEL_STATE_PTR + 12, pageHi, true);
+            accel.hashBlock(WASM_ACCEL_STATE_PTR, 16, pageIdx >>> 0, 0);
+            stateLo = accel.dv.getUint32(0, true);
+            stateHi = accel.dv.getUint32(4, true);
         }
-
-        const fullCurrentPages = effLen >>> 12;
-        for (let p = commonFullPages; p < fullCurrentPages; p += WASM_ACCEL_CHUNK_PAGES) {
-            const cnt = Math.min(WASM_ACCEL_CHUNK_PAGES, fullCurrentPages - p);
-            const bytes = cnt << 12;
-            const off = p << 12;
-            accel.u8.set(current.subarray(off, off + bytes), WASM_ACCEL_B_PTR);
-            accel.hashDirtyChunk(
-                WASM_ACCEL_B_PTR,
-                WASM_ACCEL_SEQ_IDX_PTR,
-                cnt,
-                p,
-                WASM_ACCEL_STATE_PTR,
-            );
-        }
-
-        let stateHash =
-            BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR, true)) |
-            (BigInt(accel.dv.getUint32(WASM_ACCEL_STATE_PTR + 4, true)) << 32n);
-
-        if (fullCurrentPages < totalPages) {
-            const mixBuf = new Uint8Array(16);
-            const mixView = new DataView(mixBuf.buffer);
-            for (let pageIdx = fullCurrentPages; pageIdx < totalPages; pageIdx++) {
-                const start = pageIdx * PAGE_SIZE;
-                const end = Math.min(start + PAGE_SIZE, effLen);
-                if (!pagesEqualFallback(baseline, current, start, end, null, null)) {
-                    const pageHash = xxHash64(
-                        current.subarray(start, end),
-                        BigInt(pageIdx),
-                    );
-                    mixView.setBigUint64(0, stateHash, true);
-                    mixView.setBigUint64(8, pageHash, true);
-                    stateHash = xxHash64(mixBuf, BigInt(pageIdx));
-                }
-            }
-        }
-        return stateHash;
+        return BigInt(stateLo) | (BigInt(stateHi) << 32n);
     }
-
     const lenBuf = new Uint8Array(8);
     new DataView(lenBuf.buffer).setBigUint64(0, BigInt(effLen), true);
     let stateHash = xxHash64Js(lenBuf, 0x5246_4454n);
     const mixBuf = new Uint8Array(16);
     const mixView = new DataView(mixBuf.buffer);
-    const dirtyIndices = findDirtyPageIndices(baseline, current, effLen);
-    for (const pageIdx of dirtyIndices) {
+    for (let k = 0; k < dirtyIndices.length; k++) {
+        const pageIdx = dirtyIndices[k]!;
         const start = pageIdx * PAGE_SIZE;
         const end = Math.min(start + PAGE_SIZE, effLen);
         const pageHash = xxHash64Js(
@@ -1138,10 +941,28 @@ export function hashDirtyPages(
 }
 
 /**
- * Applies a raw 4 KB page delta onto `baseline` and writes the restored linear
- * memory directly into `targetMemory` (growing `targetMemory` if required).
- * Returns `{ targetLen, dirtyPages }`.
+ * Counts how many 4 KB pages in `current` differ from `baseline`.
  */
+export function countDirtyPages(
+    baseline: Uint8Array,
+    current: Uint8Array,
+): number {
+    const effLen = effectiveMemoryLength(baseline, current);
+    return findDirtyPageIndices(baseline, current, effLen).length;
+}
+
+/**
+ * Fast xxHash64 over only dirty 4 KB pages vs `baseline` without allocating a delta buffer.
+ */
+export function hashDirtyPages(
+    baseline: Uint8Array,
+    current: Uint8Array,
+): bigint {
+    const effLen = effectiveMemoryLength(baseline, current);
+    const dirtyIndices = findDirtyPageIndices(baseline, current, effLen);
+    return hashDirtyPageIndices(current, effLen, dirtyIndices);
+}
+
 export function applyPageDeltaToWasmMemory(
     baseline: Uint8Array,
     deltaRaw: Uint8Array,

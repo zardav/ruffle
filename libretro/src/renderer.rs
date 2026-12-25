@@ -38,7 +38,7 @@ use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule
 use ruffle_render_wgpu::backend::{WgpuRenderBackend, create_wgpu_instance};
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame, TextureTarget};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(not(target_os = "macos"))]
 use std::ffi::CString;
 use std::ffi::{CStr, c_char, c_void};
@@ -641,12 +641,16 @@ fn convert_filters(
                 mode,
                 color,
             } => {
-                let map_bitmap = if *map_bitmap_id == 0 {
-                    None
+                let (map_bitmap, map_hc_scale_x, map_hc_scale_y) = if *map_bitmap_id == 0 {
+                    (None, 1.0f32, 1.0f32)
                 } else if let Some(hc) = hi_dpi_caches.get(map_bitmap_id) {
-                    Some(hc.handle.clone())
+                    (Some(hc.handle.clone()), hc.scale_x.max(1e-4), hc.scale_y.max(1e-4))
                 } else {
-                    bitmaps.get(map_bitmap_id).map(|(h, _, _)| h.clone())
+                    (
+                        bitmaps.get(map_bitmap_id).map(|(h, _, _)| h.clone()),
+                        1.0f32,
+                        1.0f32,
+                    )
                 };
                 let dm_mode = match *mode {
                     0 => DisplacementMapFilterMode::Clamp,
@@ -654,6 +658,8 @@ fn convert_filters(
                     2 => DisplacementMapFilterMode::Ignore,
                     _ => DisplacementMapFilterMode::Wrap,
                 };
+                // Compensate HiDPI map textures so UV lookup divides by `viewscale / hc_s`
+                // while displacement amplitude (`viewscale * scale`) stays unchanged.
                 Filter::DisplacementMapFilter(DisplacementMapFilter {
                     color: *color,
                     component_x: *component_x,
@@ -661,10 +667,10 @@ fn convert_filters(
                     map_bitmap,
                     map_point: *map_point,
                     mode: dm_mode,
-                    scale_x: *dm_sx,
-                    scale_y: *dm_sy,
-                    viewscale_x: *viewscale_x,
-                    viewscale_y: *viewscale_y,
+                    scale_x: *dm_sx * map_hc_scale_x,
+                    scale_y: *dm_sy * map_hc_scale_y,
+                    viewscale_x: *viewscale_x / map_hc_scale_x,
+                    viewscale_y: *viewscale_y / map_hc_scale_y,
                 })
             }
         };
@@ -855,6 +861,21 @@ fn shape_referenced_bitmaps(shape: &Rfd2Shape) -> Vec<u32> {
     ids
 }
 
+const MAX_RENDERER_SNAPSHOTS: usize = 16;
+
+#[derive(Clone)]
+struct RendererSnapshot {
+    shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
+    bitmap_to_shapes: BTreeMap<u32, BTreeSet<u32>>,
+    shape_caches: BTreeMap<u32, ShapeTessCache>,
+    bitmaps: BTreeMap<u32, (BitmapHandle, u32, u32)>,
+    vector_caches: BTreeMap<u32, StoredVectorCache>,
+    hi_dpi_caches: BTreeMap<u32, HiDpiCacheEntry>,
+    dirty_vector_cache_ids: BTreeSet<u32>,
+    next_vc_seq: u64,
+    last_swf_quality: Option<StageQuality>,
+}
+
 pub struct WgpuPacketRenderer<T: RenderTarget> {
     backend: WgpuRenderBackend<T>,
     shape_defs: BTreeMap<u32, Arc<Rfd2Shape>>,
@@ -871,6 +892,8 @@ pub struct WgpuPacketRenderer<T: RenderTarget> {
     last_scale_y: f32,
     quality: StageQuality,
     last_swf_quality: Option<StageQuality>,
+    snapshots: BTreeMap<(u32, u64), RendererSnapshot>,
+    snapshot_order: VecDeque<(u32, u64)>,
 }
 
 impl<T: RenderTarget> WgpuPacketRenderer<T> {
@@ -901,6 +924,8 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
             last_scale_y: scale as f32,
             quality,
             last_swf_quality: None,
+            snapshots: BTreeMap::new(),
+            snapshot_order: VecDeque::new(),
         })
     }
 
@@ -966,6 +991,71 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         self.hi_dpi_caches.clear();
         self.dirty_vector_cache_ids.clear();
         self.last_swf_quality = None;
+        self.snapshots.clear();
+        self.snapshot_order.clear();
+    }
+
+    /// Captures a lightweight CoW snapshot of GPU resource maps keyed by `(frame_index, hash)`
+    /// so RetroArch Run-Ahead / Rewind restores avoid clearing & re-uploading VRAM every frame.
+    pub fn snapshot_resources(&mut self, key: (u32, u64)) {
+        if !self.snapshots.contains_key(&key) {
+            while self.snapshots.len() >= MAX_RENDERER_SNAPSHOTS {
+                if let Some(oldest) = self.snapshot_order.pop_front() {
+                    self.snapshots.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.snapshot_order.push_back(key);
+        }
+        self.snapshots.insert(
+            key,
+            RendererSnapshot {
+                shape_defs: self.shape_defs.clone(),
+                bitmap_to_shapes: self.bitmap_to_shapes.clone(),
+                shape_caches: self.shape_caches.clone(),
+                bitmaps: self.bitmaps.clone(),
+                vector_caches: self.vector_caches.clone(),
+                hi_dpi_caches: self.hi_dpi_caches.clone(),
+                dirty_vector_cache_ids: self.dirty_vector_cache_ids.clone(),
+                next_vc_seq: self.next_vc_seq,
+                last_swf_quality: self.last_swf_quality,
+            },
+        );
+    }
+
+    pub fn has_snapshot(&self, key: (u32, u64)) -> bool {
+        self.snapshots.contains_key(&key)
+    }
+
+    pub fn restore_snapshot(&mut self, key: (u32, u64)) -> bool {
+        let Some(snap) = self.snapshots.get(&key).cloned() else {
+            return false;
+        };
+        self.shape_defs = snap.shape_defs;
+        self.bitmap_to_shapes = snap.bitmap_to_shapes;
+        self.shape_caches = snap.shape_caches;
+        self.bitmaps = snap.bitmaps;
+        self.vector_caches = snap.vector_caches;
+        self.hi_dpi_caches = snap.hi_dpi_caches;
+        self.dirty_vector_cache_ids = snap.dirty_vector_cache_ids;
+        self.next_vc_seq = snap.next_vc_seq;
+        if self.last_swf_quality != snap.last_swf_quality {
+            self.last_swf_quality = snap.last_swf_quality;
+            let effective_q = snap.last_swf_quality.unwrap_or(self.quality);
+            if self.quality == StageQuality::High || snap.last_swf_quality.is_some() {
+                self.backend.set_quality(effective_q);
+            }
+        }
+        true
+    }
+
+    pub fn cached_resource_counts(&self) -> (usize, usize) {
+        (self.shape_defs.len(), self.bitmaps.len())
+    }
+
+    pub fn active_quality(&self) -> StageQuality {
+        self.quality
     }
 
     /// Evicts freed resources, uploads dirty bitmaps / `DRT1` subrects / shapes,
@@ -979,8 +1069,12 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         if let Some(q) = frame.stage_quality
             && self.last_swf_quality != Some(q)
         {
+            let prev = self.last_swf_quality;
             self.last_swf_quality = Some(q);
-            if q != StageQuality::High || self.quality != q {
+            // Respect explicit user RetroArch `ruffle_quality` override on initial frame;
+            // apply SWF `stage.quality` only when user left default (`High`) or when the
+            // SWF dynamically mutates `stage.quality` mid-movie.
+            if prev.is_some() || self.quality == StageQuality::High {
                 self.backend.set_quality(q);
             }
         }
@@ -1021,7 +1115,7 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
                     NonZeroU32::new(bmp.height.min(MAX_GPU_DIM)),
                 ) && let Ok(handle) = self.backend.create_empty_texture(nw, nh)
                 {
-                    self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                    self.bitmaps.insert(bmp.id, (handle, nw.get(), nh.get()));
                     self.invalidate_shapes_for_bitmap(bmp.id);
                 }
                 continue;
@@ -1063,53 +1157,66 @@ impl<T: RenderTarget> WgpuPacketRenderer<T> {
         }
 
         // Apply DRT1 partial dirty-rect sub-uploads into existing GPU textures.
-        let mut flushed_for_subrects = false;
-        for rect in &frame.dirty_bitmap_rects {
-            if rect.width == 0 || rect.height == 0 {
-                continue;
-            }
-            let expected_len = (rect.width as usize)
-                .checked_mul(rect.height as usize)
-                .and_then(|px| px.checked_mul(4));
-            if expected_len != Some(rect.rgba.len()) {
-                continue;
-            }
-            let Some((existing, ew, eh)) = self
-                .bitmaps
-                .get(&rect.id)
-                .map(|(h, ew, eh)| (h.clone(), *ew, *eh))
-            else {
-                continue;
-            };
-            self.vector_caches.remove(&rect.id);
-            self.hi_dpi_caches.remove(&rect.id);
-            self.dirty_vector_cache_ids.remove(&rect.id);
-
-            let (target_handle, need_flush) = if Arc::strong_count(&existing.0) > 1 {
-                match self.backend.clone_texture(&existing) {
-                    Ok(cloned) => {
-                        self.bitmaps.insert(rect.id, (cloned.clone(), ew, eh));
-                        self.invalidate_shapes_for_bitmap(rect.id);
-                        flushed_for_subrects = true;
-                        (cloned, false)
-                    }
-                    Err(_) => (existing, !flushed_for_subrects),
+        // Batch all CoW clones first and flush active GPU work at most once so
+        // multi-rect frames avoid per-texture pipeline stalls.
+        if !frame.dirty_bitmap_rects.is_empty() {
+            let mut valid_rects: Vec<(usize, u32, u32)> = Vec::new();
+            let mut cow_ids: BTreeSet<u32> = BTreeSet::new();
+            for (idx, rect) in frame.dirty_bitmap_rects.iter().enumerate() {
+                if rect.width == 0 || rect.height == 0 {
+                    continue;
                 }
-            } else {
-                (existing, !flushed_for_subrects)
-            };
-            if need_flush {
-                flushed_for_subrects = true;
+                let expected_len = (rect.width as usize)
+                    .checked_mul(rect.height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if expected_len != Some(rect.rgba.len()) {
+                    continue;
+                }
+                let Some((existing, ew, eh)) = self.bitmaps.get(&rect.id) else {
+                    continue;
+                };
+                if rect.x.saturating_add(rect.width) > *ew
+                    || rect.y.saturating_add(rect.height) > *eh
+                {
+                    continue;
+                }
+                if Arc::strong_count(&existing.0) > 1 {
+                    cow_ids.insert(rect.id);
+                }
+                valid_rects.push((idx, *ew, *eh));
             }
-            let _ = self.backend.update_texture_subrect_with_flush(
-                &target_handle,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                &rect.rgba,
-                need_flush,
-            );
+            for id in cow_ids {
+                if let Some((existing, ew, eh)) = self
+                    .bitmaps
+                    .get(&id)
+                    .map(|(h, ew, eh)| (h.clone(), *ew, *eh))
+                    && let Ok(cloned) = self.backend.clone_texture_with_flush(&existing, false)
+                {
+                    self.bitmaps.insert(id, (cloned, ew, eh));
+                    self.invalidate_shapes_for_bitmap(id);
+                }
+            }
+            if !valid_rects.is_empty() {
+                self.backend.flush_active_frame();
+            }
+            for (idx, _ew, _eh) in valid_rects {
+                let rect = &frame.dirty_bitmap_rects[idx];
+                self.vector_caches.remove(&rect.id);
+                self.hi_dpi_caches.remove(&rect.id);
+                self.dirty_vector_cache_ids.remove(&rect.id);
+                if let Some((target_handle, _, _)) = self.bitmaps.get(&rect.id) {
+                    let target_handle = target_handle.clone();
+                    let _ = self.backend.update_texture_subrect_with_flush(
+                        &target_handle,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        &rect.rgba,
+                        false,
+                    );
+                }
+            }
         }
 
         for shape in &frame.dirty_shapes {
@@ -2034,6 +2141,18 @@ impl GlWgpuRenderer {
         self.renderer.clear_resources();
     }
 
+    pub fn snapshot_resources(&mut self, key: (u32, u64)) {
+        self.renderer.snapshot_resources(key);
+    }
+
+    pub fn has_snapshot(&self, key: (u32, u64)) -> bool {
+        self.renderer.has_snapshot(key)
+    }
+
+    pub fn restore_snapshot(&mut self, key: (u32, u64)) -> bool {
+        self.renderer.restore_snapshot(key)
+    }
+
     pub fn output_size(&self) -> (u32, u32) {
         self.renderer.output_size()
     }
@@ -2370,6 +2489,26 @@ impl OffscreenWgpuRenderer {
             .ok_or_else(|| "Offscreen TextureTarget capture_frame returned None".to_string())?;
         Ok((w, h, img.into_raw()))
     }
+
+    pub fn snapshot_resources(&mut self, key: (u32, u64)) {
+        self.inner.snapshot_resources(key);
+    }
+
+    pub fn has_snapshot(&self, key: (u32, u64)) -> bool {
+        self.inner.has_snapshot(key)
+    }
+
+    pub fn restore_snapshot(&mut self, key: (u32, u64)) -> bool {
+        self.inner.restore_snapshot(key)
+    }
+
+    pub fn cached_resource_counts(&self) -> (usize, usize) {
+        self.inner.cached_resource_counts()
+    }
+
+    pub fn active_quality(&self) -> StageQuality {
+        self.inner.active_quality()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2457,6 +2596,33 @@ impl ActiveRenderer {
             #[cfg(not(target_os = "macos"))]
             Self::OpenGl(r) => r.clear_resources(),
             Self::Software(_) => {}
+        }
+    }
+
+    pub fn snapshot_resources(&mut self, key: (u32, u64)) {
+        match self {
+            Self::Vulkan(r) => r.snapshot_resources(key),
+            #[cfg(not(target_os = "macos"))]
+            Self::OpenGl(r) => r.snapshot_resources(key),
+            Self::Software(_) => {}
+        }
+    }
+
+    pub fn has_snapshot(&self, key: (u32, u64)) -> bool {
+        match self {
+            Self::Vulkan(r) => r.has_snapshot(key),
+            #[cfg(not(target_os = "macos"))]
+            Self::OpenGl(r) => r.has_snapshot(key),
+            Self::Software(_) => false,
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, key: (u32, u64)) -> bool {
+        match self {
+            Self::Vulkan(r) => r.restore_snapshot(key),
+            #[cfg(not(target_os = "macos"))]
+            Self::OpenGl(r) => r.restore_snapshot(key),
+            Self::Software(_) => false,
         }
     }
 }

@@ -92,7 +92,7 @@ fn stage_quality_from_u8(v: u8) -> StageQuality {
         _ => StageQuality::High,
     }
 }
-const MAX_SNAPSHOTS: usize = 64;
+const MAX_SNAPSHOTS: usize = 512;
 const MAX_GPU_DIM: u32 = 4096;
 const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
 const RETESSELLATION_SCALE_THRESHOLD_INVERSE: f32 = 1.0 / RETESSELLATION_SCALE_THRESHOLD;
@@ -1445,12 +1445,15 @@ fn convert_filters(
                 mode,
                 color,
             } => {
-                let map_bitmap = if *map_bitmap_id == 0 {
-                    None
+                let (map_bitmap, map_hc_scale) = if *map_bitmap_id == 0 {
+                    (None, None)
                 } else if let Some(hc) = hi_dpi_caches.get(map_bitmap_id) {
-                    Some(hc.handle.clone())
+                    (Some(hc.handle.clone()), Some((hc.scale_x, hc.scale_y)))
                 } else {
-                    bitmaps.get(map_bitmap_id).map(|(h, _, _)| h.clone())
+                    (
+                        bitmaps.get(map_bitmap_id).map(|(h, _, _)| h.clone()),
+                        None,
+                    )
                 };
                 let dm_mode = match *mode {
                     0 => DisplacementMapFilterMode::Clamp,
@@ -1458,6 +1461,21 @@ fn convert_filters(
                     2 => DisplacementMapFilterMode::Ignore,
                     _ => DisplacementMapFilterMode::Wrap,
                 };
+                // Compensate HiDPI CCH1 map_bitmap dimensions before rf.scale(scale_x, scale_y)
+                // so map_uv isn't double-scaled while displacement magnitude stays exact.
+                let (adj_dm_sx, adj_dm_sy, adj_vs_x, adj_vs_y) =
+                    if let Some((hc_sx, hc_sy)) = map_hc_scale {
+                        let sx_safe = hc_sx.max(1e-4);
+                        let sy_safe = hc_sy.max(1e-4);
+                        (
+                            *dm_sx * sx_safe,
+                            *dm_sy * sy_safe,
+                            *viewscale_x / sx_safe,
+                            *viewscale_y / sy_safe,
+                        )
+                    } else {
+                        (*dm_sx, *dm_sy, *viewscale_x, *viewscale_y)
+                    };
                 Filter::DisplacementMapFilter(DisplacementMapFilter {
                     color: *color,
                     component_x: *component_x,
@@ -1465,10 +1483,10 @@ fn convert_filters(
                     map_bitmap,
                     map_point: *map_point,
                     mode: dm_mode,
-                    scale_x: *dm_sx,
-                    scale_y: *dm_sy,
-                    viewscale_x: *viewscale_x,
-                    viewscale_y: *viewscale_y,
+                    scale_x: adj_dm_sx,
+                    scale_y: adj_dm_sy,
+                    viewscale_x: adj_vs_x,
+                    viewscale_y: adj_vs_y,
                 })
             }
         };
@@ -1497,9 +1515,14 @@ fn build_command_list(
             } => {
                 let mut t = transform.clone();
                 t.matrix = scale_mat * t.matrix;
-                let sx = f32::abs(t.matrix.a + t.matrix.c);
-                let sy = f32::abs(t.matrix.b + t.matrix.d);
-                let current_scale = ((sx * sx + sy * sy) / 2.0).sqrt();
+                // Rotation- and reflection-invariant RMS column norm (avoids collapse on 45 deg mirrors).
+                let current_scale = ((t.matrix.a * t.matrix.a
+                    + t.matrix.b * t.matrix.b
+                    + t.matrix.c * t.matrix.c
+                    + t.matrix.d * t.matrix.d)
+                    * 0.5)
+                    .sqrt()
+                    .max(1.0);
                 if let Some(handle) = ctx.get_or_register_shape(*shape_id, current_scale) {
                     out.commands.push(Command::RenderShape {
                         shape: handle,
@@ -1653,7 +1676,9 @@ pub struct Rfd2WgpuPresenter {
     resource_gen: u64,
     last_snapshot: Option<(u64, Arc<PresenterSnapshot>)>,
     snapshots: BTreeMap<u32, Arc<PresenterSnapshot>>,
+    pinned_snapshots: BTreeSet<u32>,
     next_snapshot_id: u32,
+    is_transparent: bool,
 }
 
 impl Rfd2WgpuPresenter {
@@ -1826,8 +1851,13 @@ impl Rfd2WgpuPresenter {
         }
 
         let stage_cmds = build_command_list(commands, &mut cmd_ctx, scale_x, scale_y);
+        let effective_clear = if self.is_transparent {
+            Color::from_rgba(0)
+        } else {
+            clear_color
+        };
         self.backend
-            .submit_frame(clear_color, stage_cmds, cache_entries);
+            .submit_frame(effective_clear, stage_cmds, cache_entries);
     }
 }
 
@@ -1836,6 +1866,14 @@ impl Rfd2WgpuPresenter {
     /// Initializes a `WgpuRenderBackend<SwapChainTarget>` (`wgpu-webgl`) on the
     /// supplied canvas without logging console errors on fallback.
     pub async fn create(canvas: HtmlCanvasElement) -> Result<Rfd2WgpuPresenter, JsValue> {
+        Self::create_with_options(canvas, false).await
+    }
+
+    /// Initializes `Rfd2WgpuPresenter` with optional transparent stage clearing (`wmode="transparent"`).
+    pub async fn create_with_options(
+        canvas: HtmlCanvasElement,
+        is_transparent: bool,
+    ) -> Result<Rfd2WgpuPresenter, JsValue> {
         let mut backend = WgpuRenderBackend::for_canvas(canvas.clone(), false)
             .await
             .map_err(|e| JsValue::from_str(&format!("wgpu-webgl init unavailable: {e}")))?;
@@ -1862,8 +1900,14 @@ impl Rfd2WgpuPresenter {
             resource_gen: 1,
             last_snapshot: None,
             snapshots: BTreeMap::new(),
+            pinned_snapshots: BTreeSet::new(),
             next_snapshot_id: 1,
+            is_transparent,
         })
+    }
+
+    pub fn set_transparent(&mut self, transparent: bool) {
+        self.is_transparent = transparent;
     }
 
     pub fn renderer_name(&self) -> String {
@@ -1881,14 +1925,37 @@ impl Rfd2WgpuPresenter {
         self.last_commands.clear();
         self.has_last_frame = false;
         self.snapshots.clear();
+        self.pinned_snapshots.clear();
         self.mark_resources_dirty();
+    }
+
+    /// Pins a snapshot ID (e.g. T0 baseline) so automatic ring eviction never drops it.
+    pub fn pin_snapshot(&mut self, snap_id: u32) -> bool {
+        if self.snapshots.contains_key(&snap_id) {
+            self.pinned_snapshots.insert(snap_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unpin_snapshot(&mut self, snap_id: u32) {
+        self.pinned_snapshots.remove(&snap_id);
     }
 
     pub fn snapshot_resources(&mut self) -> u32 {
         let id = self.next_snapshot_id;
         self.next_snapshot_id = self.next_snapshot_id.wrapping_add(1).max(1);
-        if self.snapshots.len() >= MAX_SNAPSHOTS
-            && let Some(oldest) = self.snapshots.keys().next().copied()
+        let unpinned_count = self
+            .snapshots
+            .len()
+            .saturating_sub(self.pinned_snapshots.len());
+        if unpinned_count >= MAX_SNAPSHOTS
+            && let Some(oldest) = self
+                .snapshots
+                .keys()
+                .find(|k| !self.pinned_snapshots.contains(k))
+                .copied()
         {
             self.snapshots.remove(&oldest);
         }
@@ -1974,6 +2041,7 @@ impl Rfd2WgpuPresenter {
     }
 
     pub fn release_snapshot(&mut self, snap_id: u32) {
+        self.pinned_snapshots.remove(&snap_id);
         self.snapshots.remove(&snap_id);
     }
 
@@ -2042,7 +2110,7 @@ impl Rfd2WgpuPresenter {
                     NonZeroU32::new(bmp.height.min(MAX_GPU_DIM)),
                 ) && let Ok(handle) = self.backend.create_empty_texture(nw, nh)
                 {
-                    self.bitmaps.insert(bmp.id, (handle, bmp.width, bmp.height));
+                    self.bitmaps.insert(bmp.id, (handle, nw.get(), nh.get()));
                     self.invalidate_shapes_for_bitmap(bmp.id);
                 }
                 continue;
@@ -2082,7 +2150,8 @@ impl Rfd2WgpuPresenter {
             }
         }
 
-        let mut flushed_for_subrects = false;
+        // Pass 1: batch all CoW texture clones onto the active command encoder (zero mid-loop flushes).
+        let mut has_valid_subrects = false;
         for rect in &frame.dirty_bitmap_rects {
             if rect.width == 0 || rect.height == 0 {
                 continue;
@@ -2097,38 +2166,52 @@ impl Rfd2WgpuPresenter {
                 Some((h, ew, eh)) => (Arc::strong_count(&h.0) > 1, h.clone(), *ew, *eh),
                 None => continue,
             };
+            if rect.x >= ew || rect.y >= eh {
+                continue;
+            }
+            has_valid_subrects = true;
             self.vector_caches.remove(&rect.id);
             self.hi_dpi_caches.remove(&rect.id);
             self.dirty_vector_cache_ids.remove(&rect.id);
-
-            let (target_handle, need_flush) = if is_shared {
-                match self.backend.clone_texture(&existing) {
-                    Ok(cloned) => {
-                        self.bitmaps.insert(rect.id, (cloned.clone(), ew, eh));
-                        self.invalidate_shapes_for_bitmap(rect.id);
-                        // clone_texture already called submit_direct for copy_texture_to_texture.
-                        flushed_for_subrects = true;
-                        (cloned, false)
-                    }
-                    Err(_) => (existing, !flushed_for_subrects),
-                }
-            } else {
-                (existing, !flushed_for_subrects)
-            };
-            if need_flush {
-                flushed_for_subrects = true;
+            if is_shared
+                && let Ok(cloned) = self.backend.clone_texture_with_flush(&existing, false)
+            {
+                self.bitmaps.insert(rect.id, (cloned, ew, eh));
+                self.invalidate_shapes_for_bitmap(rect.id);
             }
-            let _ = self.backend.update_texture_subrect_with_flush(
-                &target_handle,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                &rect.rgba,
-                need_flush,
-            );
         }
-
+        // Single flush commits all pending draw commands and CoW texture copies before write_texture.
+        if has_valid_subrects {
+            self.backend.flush_active_frame();
+            for rect in &frame.dirty_bitmap_rects {
+                if rect.width == 0 || rect.height == 0 {
+                    continue;
+                }
+                let expected_len = (rect.width as usize)
+                    .checked_mul(rect.height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if expected_len != Some(rect.rgba.len()) {
+                    continue;
+                }
+                let Some((target_handle, ew, eh)) = self.bitmaps.get(&rect.id) else {
+                    continue;
+                };
+                if rect.x.saturating_add(rect.width) > *ew
+                    || rect.y.saturating_add(rect.height) > *eh
+                {
+                    continue;
+                }
+                let _ = self.backend.update_texture_subrect_with_flush(
+                    target_handle,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    &rect.rgba,
+                    false,
+                );
+            }
+        }
         for shape in frame.dirty_shapes {
             let id = shape.id;
             let arc_shape = Arc::new(shape);

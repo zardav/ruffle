@@ -1035,6 +1035,104 @@ impl PageDeltaCodec {
         Ok(out)
     }
 
+    /// Validates a raw page-delta payload without allocating a target memory buffer.
+    /// Returns the declared `target_len`.
+    pub fn validate_raw(delta_raw: &[u8]) -> Result<usize, String> {
+        let mut cur = Cursor::new(delta_raw);
+        let target_len = cur.read_u32()? as usize;
+        if target_len > MAX_TARGET_MEM_BYTES {
+            return Err(format!(
+                "Page delta target memory length {target_len} exceeds maximum {MAX_TARGET_MEM_BYTES}"
+            ));
+        }
+        let dirty_count = cur.read_u32()? as usize;
+        let min_entry_bytes = dirty_count
+            .checked_mul(6)
+            .ok_or_else(|| "Dirty page count overflow".to_string())?;
+        if min_entry_bytes > cur.remaining() {
+            return Err(format!(
+                "Truncated page delta: {dirty_count} dirty entries require at least {min_entry_bytes} bytes, only {} remain",
+                cur.remaining()
+            ));
+        }
+        for _ in 0..dirty_count {
+            let page_idx = cur.read_u32()? as usize;
+            let page_len = cur.read_u16()? as usize;
+            if page_len > PAGE_SIZE {
+                return Err(format!(
+                    "Page delta entry length {page_len} exceeds PAGE_SIZE ({PAGE_SIZE})"
+                ));
+            }
+            let start = page_idx
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| "Page index overflow".to_string())?;
+            let end = start
+                .checked_add(page_len)
+                .ok_or_else(|| "Page end overflow".to_string())?;
+            if end > target_len {
+                return Err(format!("Page delta out of bounds: {end} > {target_len}"));
+            }
+            let _ = cur.read_slice(page_len)?;
+        }
+        if cur.remaining() != 0 {
+            return Err(format!(
+                "Trailing {} garbage byte(s) in PageDelta payload",
+                cur.remaining()
+            ));
+        }
+        Ok(target_len)
+    }
+
+    /// Decodes a validated raw page-delta payload directly into `dst` (which must have
+    /// length equal to the payload's `target_len`), avoiding a full-heap temporary `Vec<u8>`.
+    pub fn decode_raw_into(
+        baseline: &[u8],
+        delta_raw: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let mut cur = Cursor::new(delta_raw);
+        let target_len = cur.read_u32()? as usize;
+        if target_len != dst.len() {
+            return Err(format!(
+                "Page delta target length {target_len} does not match destination length {}",
+                dst.len()
+            ));
+        }
+        let dirty_count = cur.read_u32()? as usize;
+        let copy_len = baseline.len().min(target_len);
+        dst[..copy_len].copy_from_slice(&baseline[..copy_len]);
+        if target_len > copy_len {
+            dst[copy_len..target_len].fill(0);
+        }
+        for _ in 0..dirty_count {
+            let page_idx = cur.read_u32()? as usize;
+            let page_len = cur.read_u16()? as usize;
+            if page_len > PAGE_SIZE {
+                return Err(format!(
+                    "Page delta entry length {page_len} exceeds PAGE_SIZE ({PAGE_SIZE})"
+                ));
+            }
+            let start = page_idx
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| "Page index overflow".to_string())?;
+            let end = start
+                .checked_add(page_len)
+                .ok_or_else(|| "Page end overflow".to_string())?;
+            if end > dst.len() {
+                return Err(format!("Page delta out of bounds: {end} > {}", dst.len()));
+            }
+            let page_bytes = cur.read_slice(page_len)?;
+            dst[start..end].copy_from_slice(page_bytes);
+        }
+        if cur.remaining() != 0 {
+            return Err(format!(
+                "Trailing {} garbage byte(s) in PageDelta payload",
+                cur.remaining()
+            ));
+        }
+        Ok(())
+    }
+
     /// Computes a fast xxHash64 digest over only the modified 4 KB pages vs `baseline`
     /// (plus `current.len()`).
     pub fn hash_dirty_pages(baseline: &[u8], current: &[u8]) -> u64 {
@@ -2634,5 +2732,31 @@ mod tests {
         };
         let bad_save_bytes = bad_save.encode().expect("encode bad save");
         assert!(SaveStateEnvelope::decode(&bad_save_bytes).is_err());
+    }
+
+    #[test]
+    fn page_delta_validate_and_decode_raw_into_parity() {
+        let mut baseline = vec![0x11u8; 65_536];
+        for i in 0..baseline.len() {
+            baseline[i] = ((i * 31) & 0xFF) as u8;
+        }
+        let mut current = vec![0u8; 131_072];
+        current[..baseline.len()].copy_from_slice(&baseline);
+        current[4096..4112].fill(0xAA);
+        current[70_000..70_050].fill(0x55);
+
+        let (raw, dirty) = PageDeltaCodec::encode_raw(&baseline, &current);
+        assert!(dirty >= 2);
+        let decoded = PageDeltaCodec::decode_raw(&baseline, &raw).expect("decode_raw");
+        let target_len = PageDeltaCodec::validate_raw(&raw).expect("validate_raw");
+        assert_eq!(target_len, current.len());
+
+        let mut dst = vec![0xEEu8; target_len];
+        PageDeltaCodec::decode_raw_into(&baseline, &raw, &mut dst).expect("decode_raw_into");
+        assert_eq!(dst, decoded);
+        assert_eq!(dst, current);
+
+        // Truncated raw delta must fail validate_raw cleanly
+        assert!(PageDeltaCodec::validate_raw(&raw[..raw.len() - 4]).is_err());
     }
 }
