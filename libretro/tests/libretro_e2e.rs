@@ -1930,7 +1930,7 @@ fn test_13_fast_savestate_runahead_gpu_snapshot_and_quality_override() {
 
     let pkt1 = vm.step_frame(&[], true).expect("step frame 1");
     let frame1 = decode_rfd2_packet(&pkt1, true).expect("decode frame 1");
-    let hash_before = vm.state_hash();
+    let hash_before = vm.logical_state_hash();
 
     // Verify fast Run-Ahead savestate (`SAVESTATE_FLAG_FAST_NO_HASH`) roundtrips bit-exactly
     // via in-place `unserialize_ex(..., false)` and rejects corrupted payloads.
@@ -1945,11 +1945,11 @@ fn test_13_fast_savestate_runahead_gpu_snapshot_and_quality_override() {
     for _ in 0..3 {
         let _ = vm.step_frame(&[], false).expect("step forward");
     }
-    assert_ne!(vm.state_hash(), hash_before);
+    assert_ne!(vm.logical_state_hash(), hash_before);
     vm.unserialize_ex(&buf[..written], false)
         .expect("fast unserialize_ex");
     assert_eq!(
-        vm.state_hash(),
+        vm.logical_state_hash(),
         hash_before,
         "Fast Run-Ahead savestate must restore bit-exact WASM linear memory"
     );
