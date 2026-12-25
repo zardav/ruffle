@@ -7604,13 +7604,14 @@ mod tests {
 
     #[test]
     fn soft_canvas_gradient_and_bitmap_strokes_caps_joins_and_smoothing() {
-        let mut shapes: BTreeMap<u32, ProxyShape> = BTreeMap::new();
+        let mut shapes: BTreeMap<u32, StoredShape> = BTreeMap::new();
         let mut bitmaps: BTreeMap<u32, StoredBitmap> = BTreeMap::new();
 
         // 2x1 checkerboard bitmap: left pixel red, right pixel blue (premultiplied)
         bitmaps.insert(
             1,
             StoredBitmap {
+                id: 1,
                 width: 2,
                 height: 1,
                 rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
@@ -7620,35 +7621,32 @@ mod tests {
         // Shape 1: horizontal linear gradient stroke from red (x=0) to blue (x=32)
         shapes.insert(
             1,
-            ProxyShape {
+            StoredShape {
                 id: 1,
-                bounds: [0.0, 0.0, 32.0, 16.0],
                 paths: vec![ProxyDrawPath::Stroke {
                     width: 6.0,
                     cap: 0,     // butt
                     end_cap: 2, // square
                     join: 0,    // miter
                     miter_limit: 4.0,
-                    style: ProxyFillStyle::Gradient {
-                        kind: 0,
+                    style: ProxyFillStyle::LinearGradient {
                         matrix: ProxyMatrix {
-                            a: 32.0 / 32768.0,
+                            a: 32.0 / 1638.4,
                             b: 0.0,
                             c: 0.0,
-                            d: 16.0 / 32768.0,
+                            d: 16.0 / 1638.4,
                             tx: 16.0,
                             ty: 8.0,
                         },
                         spread: 0,
                         interpolation: 0,
-                        focal_point: 0.0,
                         stops: vec![
                             ProxyGradientStop {
-                                ratio: 0,
+                                ratio: 0.0,
                                 color: ProxyColor { r: 255, g: 0, b: 0, a: 255 },
                             },
                             ProxyGradientStop {
-                                ratio: 255,
+                                ratio: 1.0,
                                 color: ProxyColor { r: 0, g: 0, b: 255, a: 255 },
                             },
                         ],
@@ -7663,6 +7661,9 @@ mod tests {
                         ProxyDrawOp::L { x: 24.0, y: 8.0 },
                     ],
                 }],
+                retained_bitmaps: Vec::new(),
+                content_hash: 0,
+                encoded_paths: Vec::new(),
             },
         );
 
@@ -7706,9 +7707,8 @@ mod tests {
         );
 
         // Verify bilinear smoothing on ProxyFillStyle::Bitmap: scaling 2x1 -> 16x4
-        let make_bmp_shape = |smoothed: bool| ProxyShape {
+        let make_bmp_shape = |smoothed: bool| StoredShape {
             id: 2,
-            bounds: [0.0, 0.0, 16.0, 4.0],
             paths: vec![ProxyDrawPath::Fill {
                 style: ProxyFillStyle::Bitmap {
                     bitmap_id: 1,
@@ -7732,6 +7732,9 @@ mod tests {
                     ProxyDrawOp::L { x: 0.0, y: 0.0 },
                 ],
             }],
+            retained_bitmaps: Vec::new(),
+            content_hash: 0,
+            encoded_paths: Vec::new(),
         };
         let render_fill = |smoothed: bool| -> Vec<u8> {
             let mut s = BTreeMap::new();
@@ -7779,12 +7782,13 @@ mod tests {
         // With proper Flash/wgpu group isolation, the group renders to pure GREEN, then
         // Multiply(white, green) = GREEN (0, 255, 0).
         // Without isolation, Multiply(white, red) = RED, then Multiply(red, green) = BLACK (0, 0, 0)!
-        let mut shapes: BTreeMap<u32, ProxyShape> = BTreeMap::new();
-        let make_rect = |id: u32, r: u8, g: u8, b: u8| ProxyShape {
+        let mut shapes: BTreeMap<u32, StoredShape> = BTreeMap::new();
+        let make_rect = |id: u32, r: u8, g: u8, b: u8| StoredShape {
             id,
-            bounds: [0.0, 0.0, 8.0, 8.0],
             paths: vec![ProxyDrawPath::Fill {
-                style: ProxyFillStyle::Color(ProxyColor { r, g, b, a: 255 }),
+                style: ProxyFillStyle::Color {
+                    color: ProxyColor { r, g, b, a: 255 },
+                },
                 even_odd: false,
                 ops: vec![
                     ProxyDrawOp::M { x: 0.0, y: 0.0 },
@@ -7794,6 +7798,9 @@ mod tests {
                     ProxyDrawOp::L { x: 0.0, y: 0.0 },
                 ],
             }],
+            retained_bitmaps: Vec::new(),
+            content_hash: 0,
+            encoded_paths: Vec::new(),
         };
         shapes.insert(1, make_rect(1, 255, 255, 255));
         shapes.insert(2, make_rect(2, 255, 0, 0));

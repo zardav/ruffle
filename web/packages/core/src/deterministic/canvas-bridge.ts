@@ -3869,22 +3869,31 @@ export class CanvasAudioBridge {
                 sx,
                 sy,
                 (mapId) => {
-                    const resolved = this.#resolveBitmapCanvas(
+                    const vcResolved = this.#getOrRasterizeVectorCache(
                         mapId,
                         sx,
                         alphaMaskDepth + 1,
                     );
-                    if (!resolved) {
+                    const bmpCanvas = vcResolved
+                        ? vcResolved.canvas
+                        : this.#bitmaps.get(mapId);
+                    if (!bmpCanvas) {
                         return null;
                     }
-                    const mctx = resolved.canvas.getContext("2d", {
+                    const logicalWidth = vcResolved
+                        ? vcResolved.logicalWidth
+                        : bmpCanvas.width;
+                    const logicalHeight = vcResolved
+                        ? vcResolved.logicalHeight
+                        : bmpCanvas.height;
+                    const mctx = bmpCanvas.getContext("2d", {
                         willReadFrequently: true,
                     });
                     if (!mctx || typeof mctx.getImageData !== "function") {
                         return null;
                     }
-                    const mw = resolved.canvas.width;
-                    const mh = resolved.canvas.height;
+                    const mw = bmpCanvas.width;
+                    const mh = bmpCanvas.height;
                     if (mw <= 0 || mh <= 0) {
                         return null;
                     }
@@ -3893,14 +3902,8 @@ export class CanvasAudioBridge {
                         width: mw,
                         height: mh,
                         data: mImg.data,
-                        scaleX:
-                            resolved.logicalWidth > 0
-                                ? mw / resolved.logicalWidth
-                                : 1,
-                        scaleY:
-                            resolved.logicalHeight > 0
-                                ? mh / resolved.logicalHeight
-                                : 1,
+                        scaleX: logicalWidth > 0 ? mw / logicalWidth : 1,
+                        scaleY: logicalHeight > 0 ? mh / logicalHeight : 1,
                     };
                 },
             );
