@@ -1993,50 +1993,55 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
 
     it("zero-copy dirty-page scanner matches byte-for-byte reference across aligned, unaligned, and grown buffers", () => {
         const PAGE = 4096;
-        // Include an unaligned byteOffset subarray to verify non-8-byte-aligned fallback path too
-        const rawBase = new Uint8Array(PAGE * 64 + 17);
-        const rawCur = new Uint8Array(PAGE * 80 + 17);
-        for (let i = 0; i < rawBase.length; i++) {
-            rawBase[i] = (i * 37 + 11) & 0xff;
-        }
-        rawCur.set(rawBase, 0);
-        // Dirty specific pages: page 0 (last byte), page 7 (middle), page 63 (first byte), page 70 (grown region)
-        rawCur[3 + PAGE - 1] ^= 0x01;
-        rawCur[3 + 7 * PAGE + 123] ^= 0x80;
-        rawCur[3 + 63 * PAGE] ^= 0x55;
-        rawCur[3 + 70 * PAGE + 4095] = 0x42;
-
         for (const offset of [0, 3]) {
+            const rawBase = new Uint8Array(PAGE * 64 + 17);
+            const rawCur = new Uint8Array(PAGE * 80 + 17);
+            for (let i = 0; i < rawBase.length; i++) {
+                rawBase[i] = (i * 37 + 11) & 0xff;
+            }
+            rawCur.set(rawBase, 0);
             const base = rawBase.subarray(offset, offset + PAGE * 64);
             const cur = rawCur.subarray(offset, offset + PAGE * 80);
-            if (offset === 0) {
-                // Mirror mutations at offset 0 for the aligned case
-                cur[PAGE - 1] ^= 0x01;
-                cur[7 * PAGE + 123] ^= 0x80;
-                cur[63 * PAGE] ^= 0x55;
-                cur[70 * PAGE + 4095] = 0x42;
-            }
-            const expected: number[] = [];
-            for (let p = 0; p < 80; p++) {
-                const start = p * PAGE;
-                let dirty = false;
-                for (let j = 0; j < PAGE; j++) {
-                    const b = start + j < base.length ? base[start + j] : 0;
-                    if (cur[start + j] !== b) {
-                        dirty = true;
-                        break;
+            // Dirty specific pages: page 0 (last byte), page 7 (middle), page 63 (first byte), page 70 (grown region)
+            cur[PAGE - 1] ^= 0x01;
+            cur[7 * PAGE + 123] ^= 0x80;
+            cur[63 * PAGE] ^= 0x55;
+            cur[70 * PAGE + 4095] = 0x42;
+
+            // Byte-for-byte reference matching Rust PageDeltaCodec::encode_raw semantics:
+            // any page extending past base.length within 0..effLen is dirty.
+            const refDirty = (effLen: number): number[] => {
+                const total = Math.ceil(effLen / PAGE);
+                const out: number[] = [];
+                for (let p = 0; p < total; p++) {
+                    const start = p * PAGE;
+                    const end = Math.min(start + PAGE, effLen);
+                    if (end > base.length) {
+                        out.push(p);
+                        continue;
+                    }
+                    for (let j = start; j < end; j++) {
+                        if (cur[j] !== base[j]) {
+                            out.push(p);
+                            break;
+                        }
                     }
                 }
-                if (dirty) expected.push(p);
-            }
-            const actual = findDirtyPageIndices(base, cur);
-            assert.deepStrictEqual(actual, expected);
-            assert.strictEqual(countDirtyPages(base, cur), expected.length);
+                return out;
+            };
+
+            const actualAll = findDirtyPageIndices(base, cur);
+            assert.deepStrictEqual(actualAll, refDirty(cur.length));
+
             const delta = encodePageDeltaRaw(base, cur);
-            assert.strictEqual(delta.dirtyPages, expected.length);
+            // Trailing zero pages 71..79 are trimmed by effectiveMemoryLength
+            assert.strictEqual(delta.targetLen, 71 * PAGE);
+            const expectedTrimmed = refDirty(delta.targetLen);
+            assert.strictEqual(delta.dirtyPages, expectedTrimmed.length);
+            assert.strictEqual(countDirtyPages(base, cur), expectedTrimmed.length);
             assert.strictEqual(
                 hashDirtyPages(base, cur),
-                hashDirtyPages(base, cur),
+                delta.stateHash,
             );
         }
     });
@@ -2045,7 +2050,7 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
         const w = 16;
         const h = 16;
         const src = new Uint8ClampedArray(w * h * 4);
-        // Solid white 8x8 square in the center (x=4..12, y=4..12)
+        // Solid gray 8x8 square in the center (x=4..12, y=4..12)
         for (let y = 4; y < 12; y++) {
             for (let x = 4; x < 12; x++) {
                 const off = (y * w + x) * 4;
@@ -2059,22 +2064,23 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
         // 1. BevelFilter (inner bevel with bright red highlight and blue shadow)
         const bevelOut = new Uint8ClampedArray(src);
         applyFiltersToStraightRgba(
-            bevelOut,
             w,
             h,
+            bevelOut,
             [
                 {
                     kind: "bevel",
-                    shadowColor: { r: 0, g: 0, b: 255, a: 255 },
-                    highlightColor: { r: 255, g: 0, b: 0, a: 255 },
-                    blurX: 3,
-                    blurY: 3,
+                    shadow_color: { r: 0, g: 0, b: 255, a: 255 },
+                    highlight_color: { r: 255, g: 0, b: 0, a: 255 },
+                    blur_x: 3,
+                    blur_y: 3,
                     angle: 0.785398,
                     distance: 2,
                     strength: 2.0,
                     flags: 0x80 | 1, // INNER | 1 pass
                 },
             ],
+            1,
             1,
         );
         let bevelDiffPixels = 0;
@@ -2102,27 +2108,30 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
         }
         const dispOut = new Uint8ClampedArray(src);
         applyFiltersToStraightRgba(
-            dispOut,
             w,
             h,
+            dispOut,
             [
                 {
                     kind: "displacement_map",
-                    mapBitmapId: 42,
-                    mapPointX: 0,
-                    mapPointY: 0,
-                    componentX: 1,
-                    componentY: 2,
-                    scaleX: 8,
-                    scaleY: 0,
-                    viewscaleX: 1,
-                    viewscaleY: 1,
+                    map_bitmap_id: 42,
+                    map_point: [0, 0],
+                    component_x: 1,
+                    component_y: 2,
+                    scale_x: 8,
+                    scale_y: 0,
+                    viewscale_x: 1,
+                    viewscale_y: 1,
                     mode: 0,
                     color: { r: 0, g: 0, b: 0, a: 0 },
                 },
             ],
             1,
-            (id) => (id === 42 ? { data: mapData, width: w, height: h } : null),
+            1,
+            (id) =>
+                id === 42
+                    ? { data: mapData, width: w, height: h, scaleX: 1, scaleY: 1 }
+                    : null,
         );
         let dispDiffPixels = 0;
         for (let i = 0; i < src.length; i += 4) {

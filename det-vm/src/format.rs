@@ -1092,17 +1092,17 @@ impl PageDeltaCodec {
     ) -> Result<(), String> {
         let mut cur = Cursor::new(delta_raw);
         let target_len = cur.read_u32()? as usize;
-        if target_len != dst.len() {
+        if target_len > dst.len() {
             return Err(format!(
-                "Page delta target length {target_len} does not match destination length {}",
+                "Page delta target length {target_len} exceeds destination length {}",
                 dst.len()
             ));
         }
         let dirty_count = cur.read_u32()? as usize;
         let copy_len = baseline.len().min(target_len);
         dst[..copy_len].copy_from_slice(&baseline[..copy_len]);
-        if target_len > copy_len {
-            dst[copy_len..target_len].fill(0);
+        if dst.len() > copy_len {
+            dst[copy_len..].fill(0);
         }
         for _ in 0..dirty_count {
             let page_idx = cur.read_u32()? as usize;
@@ -2749,12 +2749,18 @@ mod tests {
         assert!(dirty >= 2);
         let decoded = PageDeltaCodec::decode_raw(&baseline, &raw).expect("decode_raw");
         let target_len = PageDeltaCodec::validate_raw(&raw).expect("validate_raw");
-        assert_eq!(target_len, current.len());
+        assert_eq!(target_len, decoded.len());
+        assert!(target_len <= current.len());
 
-        let mut dst = vec![0xEEu8; target_len];
-        PageDeltaCodec::decode_raw_into(&baseline, &raw, &mut dst).expect("decode_raw_into");
-        assert_eq!(dst, decoded);
-        assert_eq!(dst, current);
+        let mut dst_exact = vec![0xEEu8; target_len];
+        PageDeltaCodec::decode_raw_into(&baseline, &raw, &mut dst_exact)
+            .expect("decode_raw_into exact");
+        assert_eq!(dst_exact, decoded);
+
+        let mut dst_full = vec![0xEEu8; current.len()];
+        PageDeltaCodec::decode_raw_into(&baseline, &raw, &mut dst_full)
+            .expect("decode_raw_into padded");
+        assert_eq!(dst_full, current);
 
         // Truncated raw delta must fail validate_raw cleanly
         assert!(PageDeltaCodec::validate_raw(&raw[..raw.len() - 4]).is_err());

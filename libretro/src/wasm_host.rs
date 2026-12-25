@@ -505,7 +505,7 @@ impl WasmVmHost {
 
     /// Resets the VM back to frame 0 (`T0` baseline) instantaneously without re-parsing the SWF.
     pub fn reset_to_t0(&mut self) -> Result<(), String> {
-        self.restore_memory_image(&self.baseline_t0.clone())
+        self.restore_memory_image(&self.baseline_t0.clone(), true)
     }
 
     /// Advances one deterministic frame and returns the raw `RFD2` frame packet.
@@ -758,12 +758,12 @@ impl WasmVmHost {
                 ));
             }
             let target_len = PageDeltaCodec::validate_raw(payload)?;
-            if target_len != expected_mem_len {
+            if target_len > expected_mem_len {
                 return Err(format!(
-                    "Restored memory length mismatch: expected {expected_mem_len}, got {target_len}"
+                    "Restored memory length mismatch: expected <= {expected_mem_len}, got {target_len}"
                 ));
             }
-            self.resize_memory_to_exact(target_len)?;
+            self.resize_memory_to_exact(expected_mem_len)?;
             {
                 let mem = self.exports.memory.data_mut(&mut self.store);
                 PageDeltaCodec::decode_raw_into(&self.baseline_t0, payload, mem)?;
@@ -777,18 +777,21 @@ impl WasmVmHost {
             return Ok(input_snap);
         }
 
-        let restored = if (flags & SAVESTATE_FLAG_GZIP) != 0 {
+        let mut restored = if (flags & SAVESTATE_FLAG_GZIP) != 0 {
             let raw = gzip_decompress(payload)?;
             PageDeltaCodec::decode_raw(&self.baseline_t0, &raw)?
         } else {
             PageDeltaCodec::decode_raw(&self.baseline_t0, payload)?
         };
 
-        if restored.len() != expected_mem_len {
+        if restored.len() > expected_mem_len {
             return Err(format!(
-                "Restored memory length mismatch: expected {expected_mem_len}, got {}",
+                "Restored memory length mismatch: expected <= {expected_mem_len}, got {}",
                 restored.len()
             ));
+        }
+        if restored.len() < expected_mem_len {
+            restored.resize(expected_mem_len, 0);
         }
         let actual_hash = xxhash64(&restored, 0);
         if actual_hash != expected_hash {

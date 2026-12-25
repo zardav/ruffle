@@ -1137,7 +1137,7 @@ mod unit_tests {
     fn save_ram_signature_fast_path_skips_empty_buffer() {
         let mut buf = vec![0u8; 4096];
         assert_eq!(save_ram_active_signature(&buf), (0, 0));
-        let payload = b"[["save",[1,2,3]]]";
+        let payload = br#"[["save",[1,2,3]]]"#;
         buf[0..4].copy_from_slice(&SAVE_RAM_MAGIC);
         buf[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         buf[8..8 + payload.len()].copy_from_slice(payload);
