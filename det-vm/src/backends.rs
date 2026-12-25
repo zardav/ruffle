@@ -2652,7 +2652,6 @@ fn flatten_ops(ops: &[ProxyDrawOp], matrix: ProxyMatrix, close_subpaths: bool) -
     subpaths
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_ccw_poly(out: &mut Vec<Vec<(f32, f32)>>, mut pts: Vec<(f32, f32)>) {
     if pts.len() < 3 {
         return;
@@ -2725,10 +2724,10 @@ fn expand_stroke_polygons(
         // Deduplicate consecutive identical points
         let mut pts: Vec<(f32, f32)> = Vec::with_capacity(sp.len());
         for &p in sp {
-            if let Some(&last) = pts.last() {
-                if (p.0 - last.0).hypot(p.1 - last.1) <= 1e-4 {
-                    continue;
-                }
+            if let Some(&last) = pts.last()
+                && (p.0 - last.0).hypot(p.1 - last.1) <= 1e-4
+            {
+                continue;
             }
             pts.push(p);
         }
@@ -2907,6 +2906,7 @@ fn expand_stroke_polygons(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_polygon_scanline(
     canvas: &mut SoftCanvas<'_>,
     subpaths: &[Vec<(f32, f32)>],

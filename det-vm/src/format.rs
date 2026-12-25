@@ -2737,8 +2737,8 @@ mod tests {
     #[test]
     fn page_delta_validate_and_decode_raw_into_parity() {
         let mut baseline = vec![0x11u8; 65_536];
-        for i in 0..baseline.len() {
-            baseline[i] = ((i * 31) & 0xFF) as u8;
+        for (i, byte) in baseline.iter_mut().enumerate() {
+            *byte = ((i * 31) & 0xFF) as u8;
         }
         let mut current = vec![0u8; 131_072];
         current[..baseline.len()].copy_from_slice(&baseline);
