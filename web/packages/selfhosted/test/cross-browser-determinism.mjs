@@ -4044,6 +4044,7 @@ try {
             const row = new Uint8Array(stride);
             const colors = new Set();
             let cornerRgb = [0, 0, 0];
+            let nonBlackPixels = 0;
             let idx = 0;
             for (let y = 0; y < height; y++) {
                 const ftype = raw[idx++];
@@ -4071,10 +4072,23 @@ try {
                 }
                 for (let x = 0; x < width; x += 1) {
                     const o = x * bpp;
-                    colors.add((row[o] << 16) | (row[o + 1] << 8) | row[o + 2]);
+                    const r = row[o];
+                    const g = row[o + 1];
+                    const b = row[o + 2];
+                    if (r > 12 || g > 12 || b > 12) {
+                        nonBlackPixels++;
+                    }
+                    colors.add((r << 16) | (g << 8) | b);
                 }
             }
-            return { width, height, uniqueColors: colors.size, cornerRgb };
+            const totalPixels = Math.max(1, width * height);
+            return {
+                width,
+                height,
+                uniqueColors: colors.size,
+                cornerRgb,
+                nonBlackRatio: nonBlackPixels / totalPixels,
+            };
         };
 
         await runInBrowser(BROWSERS[0], "/", async (page) => {
@@ -4263,8 +4277,143 @@ try {
                 `wmode="transparent" must expose magenta parent background at corner (2,2), got rgb(${cr},${cg},${cb})`,
             );
 
+            // 6. Live worker: true play() visual regression guard (CCH1 glow, DRT1 dynamic BitmapData,
+            //    and real Shumway acid-blend SWF): screenshot MUST be captured WHILE play() is actively
+            //    running (before pause()) so rAF-deferred presentation is verified end-to-end on WebGL!
+            const waitForWorkerFrames = async (playerId, targetFrames) => {
+                return await page.evaluate(
+                    async ({ id, target }) => {
+                        const p = document.getElementById(id);
+                        const start = performance.now();
+                        while (p.getFrameIndex() < target && performance.now() - start < 5000) {
+                            await new Promise((r) => setTimeout(r, 25));
+                        }
+                        // Wait two extra rAF ticks so the latest deferred worker frame is flushed to WebGL
+                        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                        return p.getFrameIndex();
+                    },
+                    { id: playerId, target: targetFrames },
+                );
+            };
+
+            // 6a. worker: true + rollback buffer + live play() on CCH1 Glow SWF
+            await page.evaluate(async (b64) => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.id = "worker-live-glow";
+                p.style.width = "320px";
+                p.style.height = "240px";
+                p.style.display = "block";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 0xAA11n,
+                    startEpochMs: 1710000000000,
+                    fixedFps: 30,
+                    worker: true,
+                });
+                await p.load({ data: window.__fromB64(b64) });
+                p.enableRollbackBuffer(180, 2);
+                p.play();
+            }, glowSwfB64);
+            const workerGlowFrames = await waitForWorkerFrames("worker-live-glow", 6);
+            assert.ok(
+                workerGlowFrames >= 6,
+                `worker:true live play() on glow SWF did not advance frames (got ${workerGlowFrames})`,
+            );
+            const workerLiveGlowShot = await page.locator("#worker-live-glow").screenshot();
+            const workerLiveGlowStats = analyzePng(workerLiveGlowShot);
+            assert.ok(
+                workerLiveGlowStats.uniqueColors >= 6 && workerLiveGlowStats.nonBlackRatio >= 0.05,
+                `worker:true live play() rendered a black/blank canvas on glow SWF: ${JSON.stringify(workerLiveGlowStats)}`,
+            );
+            await page.evaluate(() => {
+                document.getElementById("worker-live-glow")?.pause();
+            });
+            const workerPausedGlowShot = await page.locator("#worker-live-glow").screenshot();
+            const workerPausedGlowStats = analyzePng(workerPausedGlowShot);
+            assert.ok(
+                workerPausedGlowStats.uniqueColors >= 6 && workerPausedGlowStats.nonBlackRatio >= 0.05,
+                `worker:true paused canvas after live play() lost visuals: ${JSON.stringify(workerPausedGlowStats)}`,
+            );
+
+            // 6b. worker: true + rollback buffer + live play() on DRT1 dynamic BitmapData SWF
+            await page.evaluate(async (b64) => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.id = "worker-live-drt1";
+                p.style.width = "320px";
+                p.style.height = "240px";
+                p.style.display = "block";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 0xAA22n,
+                    startEpochMs: 1710000000000,
+                    fixedFps: 30,
+                    worker: true,
+                });
+                await p.load({ data: window.__fromB64(b64) });
+                p.enableRollbackBuffer(180, 2);
+                p.play();
+            }, fillRectSwfB64);
+            const workerDrtFrames = await waitForWorkerFrames("worker-live-drt1", 6);
+            assert.ok(
+                workerDrtFrames >= 6,
+                `worker:true live play() on DRT1 SWF did not advance frames (got ${workerDrtFrames})`,
+            );
+            const workerLiveDrtShot = await page.locator("#worker-live-drt1").screenshot();
+            const workerLiveDrtStats = analyzePng(workerLiveDrtShot);
+            assert.ok(
+                workerLiveDrtStats.uniqueColors >= 3 && workerLiveDrtStats.nonBlackRatio >= 0.05,
+                `worker:true live play() rendered a black/blank canvas on DRT1 SWF: ${JSON.stringify(workerLiveDrtStats)}`,
+            );
+            await page.evaluate(() => {
+                document.getElementById("worker-live-drt1")?.pause();
+            });
+
+            // 6c. worker: true + rollback buffer + live play() on real Shumway acid-blend SWF
+            await page.evaluate(async () => {
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "";
+                const p = window.RufflePlayer.newest().createPlayer();
+                p.id = "worker-live-acid";
+                p.style.width = "320px";
+                p.style.height = "240px";
+                p.style.display = "block";
+                mount.appendChild(p);
+                p.configureDeterminism({
+                    seed: 0xAA33n,
+                    startEpochMs: 1710000000000,
+                    fixedFps: 60,
+                    worker: true,
+                });
+                await p.load({
+                    url: "/swfs/from_shumway/acid/acid-blend/test.swf",
+                    autoplay: "on",
+                    unmuteOverlay: "hidden",
+                    splashScreen: false,
+                });
+                p.enableRollbackBuffer(180, 15);
+                p.play();
+            });
+            const workerAcidFrames = await waitForWorkerFrames("worker-live-acid", 8);
+            assert.ok(
+                workerAcidFrames >= 8,
+                `worker:true live play() on acid-blend SWF did not advance frames (got ${workerAcidFrames})`,
+            );
+            const workerLiveAcidShot = await page.locator("#worker-live-acid").screenshot();
+            const workerLiveAcidStats = analyzePng(workerLiveAcidShot);
+            assert.ok(
+                workerLiveAcidStats.uniqueColors >= 12 && workerLiveAcidStats.nonBlackRatio >= 0.15,
+                `worker:true live play() rendered a black/blank canvas on acid-blend SWF: ${JSON.stringify(workerLiveAcidStats)}`,
+            );
+            await page.evaluate(() => {
+                document.getElementById("worker-live-acid")?.pause();
+            });
+
             console.log(
-                `  [${BROWSERS[0]}] GPU CCH1 Glow + DRT1 rollback COW + resize + WebGL2->Canvas2D fallback + wmode=transparent PASS (glow=${stats1.uniqueColors}->${stats2.uniqueColors}, drt1=${drtStatsBefore.uniqueColors}->${drtStatsAfter.uniqueColors}->${drtStatsResized.uniqueColors}, fallback=${fallbackStats.uniqueColors}, wmodeCorner=rgb(${cr},${cg},${cb}))`,
+                `  [${BROWSERS[0]}] GPU CCH1 Glow + DRT1 rollback COW + resize + WebGL2->Canvas2D fallback + wmode=transparent + worker:true live play() PASS (glow=${stats1.uniqueColors}->${stats2.uniqueColors}, drt1=${drtStatsBefore.uniqueColors}->${drtStatsAfter.uniqueColors}->${drtStatsResized.uniqueColors}, fallback=${fallbackStats.uniqueColors}, wmodeCorner=rgb(${cr},${cg},${cb}), workerLiveGlow=${workerLiveGlowStats.uniqueColors}/${(workerLiveGlowStats.nonBlackRatio * 100).toFixed(0)}%, workerLiveDrt=${workerLiveDrtStats.uniqueColors}/${(workerLiveDrtStats.nonBlackRatio * 100).toFixed(0)}%, workerLiveAcid=${workerLiveAcidStats.uniqueColors}/${(workerLiveAcidStats.nonBlackRatio * 100).toFixed(0)}%)`,
             );
         });
     }

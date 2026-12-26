@@ -1654,7 +1654,43 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 removeEventListener: () => {},
                 getContext: () => null,
             } as unknown as HTMLCanvasElement;
-            client.attachCanvas(stubCanvas);
+            let liveDrawTrueCount = 0;
+            let liveDrawFalseCount = 0;
+            let nextGpuSnap = 1;
+            const liveGpuSnaps = new Set<number>();
+            const spyGpu: WgpuPresenterLike = {
+                renderer_name: () => "spy-wgpu",
+                clear_resources() {
+                    liveGpuSnaps.clear();
+                },
+                snapshot_resources() {
+                    const id = nextGpuSnap++;
+                    liveGpuSnaps.add(id);
+                    return id;
+                },
+                pin_snapshot(id: number) {
+                    return liveGpuSnaps.has(id);
+                },
+                restore_resources(id: number) {
+                    return liveGpuSnaps.has(id);
+                },
+                release_snapshot(id: number) {
+                    liveGpuSnaps.delete(id);
+                },
+                present_packet(
+                    _pkt: Uint8Array,
+                    _w: number,
+                    _h: number,
+                    drawCanvas: boolean,
+                ) {
+                    if (drawCanvas) liveDrawTrueCount++;
+                    else liveDrawFalseCount++;
+                },
+                re_present_last_frame: () => true,
+                free() {},
+            };
+            client.attachCanvas(stubCanvas, null, spyGpu);
+            client.enableRollbackBuffer(60, 5);
             client.startLiveLoop();
             let now = 1000;
             for (let i = 0; i < 60; i++) {
@@ -1672,6 +1708,8 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
                 }
                 await new Promise((r) => setTimeout(r, 2));
             }
+            const drawnBeforePause = liveDrawTrueCount;
+            const skippedBeforePause = liveDrawFalseCount;
             client.stopLiveLoop();
             await new Promise((r) => setTimeout(r, 15));
 
@@ -1718,6 +1756,15 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
             assert.ok(
                 client.getMemoryStats().checkpointCount <= 4,
                 `maxRecordedCheckpoints=4 must bound retained checkpoints, got ${client.getMemoryStats().checkpointCount}`,
+            );
+            assert.ok(
+                drawnBeforePause >= 20,
+                `Live worker rAF loop must present drawCanvas=true on rAF ticks (regression guard against syncVirtualKeyboard flushing drawCanvas=false), got drawnBeforePause=${drawnBeforePause}, skippedBeforePause=${skippedBeforePause}`,
+            );
+            assert.strictEqual(
+                skippedBeforePause,
+                0,
+                `Single-step live worker ticks must never downgrade drawCanvas=true to drawCanvas=false, got ${skippedBeforePause}`,
             );
         } finally {
             client.destroy();
@@ -2223,5 +2270,156 @@ describe("Deterministic performance, WASM codec acceleration & incremental rollb
         assert.ok(ops.some((o) => o.op === "resetAudio"));
         bridge.destroy();
         remoteBridge.destroy();
+    });
+
+    it("DeterministicWorkerClient defers live present until rAF without syncVirtualKeyboard downgrading drawCanvas to false", async function () {
+        if (!fs.existsSync(detVmJsPath) || !fs.existsSync(detVmWasmPath)) {
+            this.skip();
+        }
+        const swfPath = path.join(
+            repoRoot,
+            "tests/tests/swfs/avm1/array_sort_random/test.swf",
+        );
+        const swfBytes = new Uint8Array(fs.readFileSync(swfPath));
+
+        const mainListeners = new Set<(ev: MessageEvent | ErrorEvent) => void>();
+        const workerListeners = new Set<(ev: MessageEvent | ErrorEvent) => void>();
+        const mainPort: WorkerPortLike = {
+            postMessage(msg: unknown) {
+                queueMicrotask(() => {
+                    for (const fn of workerListeners) {
+                        fn({ data: msg } as MessageEvent);
+                    }
+                });
+            },
+            addEventListener(type, fn) {
+                if (type === "message") mainListeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "message") mainListeners.delete(fn);
+            },
+            terminate() {
+                mainListeners.clear();
+                workerListeners.clear();
+            },
+        };
+        const workerPort: WorkerPortLike = {
+            postMessage(msg: unknown) {
+                queueMicrotask(() => {
+                    for (const fn of mainListeners) {
+                        fn({ data: msg } as MessageEvent);
+                    }
+                });
+            },
+            addEventListener(type, fn) {
+                if (type === "message") workerListeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "message") workerListeners.delete(fn);
+            },
+        };
+
+        const detachHost = attachDeterministicWorkerHost(workerPort, {
+            wasmLoader: makeWasmLoader(),
+        });
+        const client = new DeterministicWorkerClient({
+            workerFactory: () => mainPort,
+        });
+        const g = globalThis as unknown as {
+            requestAnimationFrame?: (cb: (t: number) => void) => number;
+            cancelAnimationFrame?: (id: number) => void;
+        };
+        const origRaf = g.requestAnimationFrame;
+        const origCancel = g.cancelAnimationFrame;
+        let nextRafId = 1;
+        const pendingRaf = new Map<number, (t: number) => void>();
+        g.requestAnimationFrame = (cb) => {
+            const id = nextRafId++;
+            pendingRaf.set(id, cb);
+            return id;
+        };
+        g.cancelAnimationFrame = (id) => {
+            pendingRaf.delete(id);
+        };
+        const pumpRaf = (ts: number) => {
+            const entries = Array.from(pendingRaf.entries());
+            pendingRaf.clear();
+            for (const [, cb] of entries) cb(ts);
+        };
+
+        const presentLog: Array<{ drawCanvas: boolean; outWidth: number; outHeight: number }> = [];
+        const spyGpu: WgpuPresenterLike = {
+            renderer_name: () => "spy-wgpu",
+            clear_resources() {},
+            snapshot_resources: () => 1,
+            pin_snapshot: () => true,
+            restore_resources: () => true,
+            release_snapshot() {},
+            present_packet(_pkt, outWidth, outHeight, drawCanvas) {
+                presentLog.push({ drawCanvas, outWidth, outHeight });
+            },
+            re_present_last_frame: () => true,
+            free() {},
+        };
+        const stubCanvas = {
+            width: 550,
+            height: 400,
+            style: { objectFit: "contain", cursor: "" },
+            getBoundingClientRect: () => ({ width: 550, height: 400, left: 0, top: 0 }),
+            addEventListener() {},
+            removeEventListener() {},
+            getContext: () => null,
+        } as unknown as HTMLCanvasElement;
+
+        try {
+            client.configureDeterminism({
+                seed: 0xBEEFn,
+                startEpochMs: 1700000000000,
+                fixedFps: 30,
+            });
+            await client.loadSwf(swfBytes);
+            client.attachCanvas(stubCanvas, null, spyGpu);
+            client.enableRollbackBuffer(60, 2);
+            client.startLiveLoop();
+
+            // Anchor mock rAF timestamps to current performance.now() so dt is always exact
+            const baseNow = performance.now();
+            pumpRaf(baseNow);
+            pumpRaf(baseNow + 34);
+            await new Promise((r) => setTimeout(r, 15));
+            // Worker replied with [present(drawCanvas:true), syncVirtualKeyboard] — must be DEFERRED until next rAF,
+            // NOT prematurely flushed with drawCanvas=false!
+            assert.strictEqual(
+                presentLog.length,
+                0,
+                `Worker live present must defer until next rAF instead of flushing early: ${JSON.stringify(presentLog)}`,
+            );
+
+            // Next rAF flushes frame 1 with drawCanvas=true and dispatches frame 2
+            pumpRaf(baseNow + 68);
+            assert.strictEqual(presentLog.length, 1);
+            assert.strictEqual(
+                presentLog[0]!.drawCanvas,
+                true,
+                "Deferred live present MUST flush with drawCanvas=true on rAF",
+            );
+
+            await new Promise((r) => setTimeout(r, 15));
+            // Calling stopLiveLoop() while frame 2 is pending must flush it with drawCanvas=true
+            client.stopLiveLoop();
+            assert.strictEqual(presentLog.length, 2);
+            assert.strictEqual(
+                presentLog[1]!.drawCanvas,
+                true,
+                "stopLiveLoop() must flush any pending deferred live frame with drawCanvas=true",
+            );
+        } finally {
+            client.destroy();
+            detachHost();
+            if (origRaf) g.requestAnimationFrame = origRaf;
+            else delete g.requestAnimationFrame;
+            if (origCancel) g.cancelAnimationFrame = origCancel;
+            else delete g.cancelAnimationFrame;
+        }
     });
 });

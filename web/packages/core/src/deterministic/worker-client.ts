@@ -380,19 +380,20 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
 
     #replayBridgeOps(ops: BridgeRemoteOp[], deferLiveDraw: boolean = false): void {
         for (const op of ops) {
-            if (
-                this.#pendingLivePresent !== null &&
-                !(deferLiveDraw && op.op === "present" && op.drawCanvas)
-            ) {
-                this.#flushPendingLivePresent(false);
-            }
             switch (op.op) {
                 case "clear":
+                    // Discards all GPU/Canvas2D resources; any deferred live frame is obsolete.
+                    this.#pendingLivePresent = null;
                     this.#remoteSnapshots.clear();
                     this.#pinnedRemoteSnapshots.clear();
                     this.#bridge.clearResources();
                     break;
                 case "snapshot": {
+                    // Ensure any deferred live packet is both uploaded and presented before
+                    // snapshotting resources so we never lose a rendered frame.
+                    if (this.#pendingLivePresent !== null) {
+                        this.#flushPendingLivePresent(true);
+                    }
                     if (
                         this.#remoteSnapshots.size >=
                         MAX_REMOTE_BRIDGE_SNAPSHOTS
@@ -414,6 +415,9 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     break;
                 }
                 case "pinSnapshot": {
+                    if (this.#pendingLivePresent !== null) {
+                        this.#flushPendingLivePresent(true);
+                    }
                     this.#pinnedRemoteSnapshots.add(op.id);
                     const snap = this.#remoteSnapshots.get(op.id);
                     if (snap) {
@@ -422,6 +426,8 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     break;
                 }
                 case "restore": {
+                    // Restoring an earlier resource snapshot supersedes any deferred live frame.
+                    this.#pendingLivePresent = null;
                     const snap = this.#remoteSnapshots.get(op.id);
                     if (!snap || !this.#bridge.restoreResources(snap)) {
                         this.#bridge.clearResources();
@@ -434,6 +440,9 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     break;
                 }
                 case "releaseSnapshot": {
+                    if (this.#pendingLivePresent !== null) {
+                        this.#flushPendingLivePresent(true);
+                    }
                     this.#pinnedRemoteSnapshots.delete(op.id);
                     const snap = this.#remoteSnapshots.get(op.id);
                     if (snap) {
@@ -448,6 +457,8 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                         op.drawCanvas &&
                         this.#rafId !== null
                     ) {
+                        // A newer draw-enabled live frame supersedes any prior deferred frame:
+                        // upload the older packet's dirty resources/audio without a redundant draw.
                         if (this.#pendingLivePresent !== null) {
                             this.#flushPendingLivePresent(false);
                         }
@@ -456,6 +467,11 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                             playAudio: op.playAudio,
                         };
                     } else {
+                        if (this.#pendingLivePresent !== null) {
+                            // If this non-deferred packet will draw, skip redundant draw on the
+                            // superseded deferred packet; otherwise preserve the visual draw.
+                            this.#flushPendingLivePresent(!op.drawCanvas);
+                        }
                         this.#bridge.presentPacket(op.packet, {
                             drawCanvas: op.drawCanvas,
                             playAudio: op.playAudio,
@@ -463,12 +479,21 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
                     }
                     break;
                 case "rePresentLast":
+                    if (this.#pendingLivePresent !== null) {
+                        this.#flushPendingLivePresent(true);
+                    }
                     this.#bridge.rePresentLastPacket();
                     break;
                 case "resetAudio":
+                    // Audio reset must not drop a deferred visual frame, but mute stale pre-reset PCM.
+                    if (this.#pendingLivePresent !== null) {
+                        this.#pendingLivePresent.playAudio = false;
+                    }
                     this.#bridge.resetAudio();
                     break;
                 case "syncVirtualKeyboard":
+                    // Virtual keyboard DOM sync is emitted right after every drawn live frame;
+                    // it does not touch canvas/GPU state and must NOT flush `#pendingLivePresent`.
                     this.#bridge.syncVirtualKeyboard(op.open, op.seq);
                     break;
             }
@@ -1584,8 +1609,10 @@ export class DeterministicWorkerClient implements DeterministicPlayerAPI {
         this.#pendingRpcs.clear();
         this.#activeRpcCount = 0;
         this.#liveStepInFlight = false;
+        this.#pendingLivePresent = null;
         this.#pendingLiveInputs = [];
         this.#remoteSnapshots.clear();
+        this.#pinnedRemoteSnapshots.clear();
 
         if (this.#worker) {
             try {
