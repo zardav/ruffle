@@ -217,8 +217,7 @@ impl DeterministicVm {
         let swf_frame_rate = movie.frame_rate().to_f64();
         let fixed_fps_locked = config
             .fixed_fps
-            .filter(|fps| fps.is_finite() && *fps > 0.0)
-            .is_some();
+            .is_some_and(|fps| fps.is_finite() && fps > 0.0);
         let effective_fps = config
             .fixed_fps
             .filter(|fps| fps.is_finite() && *fps > 0.0)

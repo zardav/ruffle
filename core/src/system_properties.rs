@@ -223,7 +223,7 @@ impl PlayerType {
         match player_runtime {
             PlayerRuntime::FlashPlayer => {
                 cfg_select! {
-                    target_family = "wasm" => PlayerType::PlugIn,
+                    target_family = "wasm" => PlayerType::PlugIn, // det-allow: PlayerBuilder::build forces PlayerType::PlugIn in deterministic mode
                     _ => PlayerType::StandAlone,
                 }
             }

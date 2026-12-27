@@ -1,6 +1,6 @@
 //! LocalConnection-specific AMF0 reference state.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::avm1::Value;
 use flash_lso::types::Reference;
@@ -11,7 +11,7 @@ use flash_lso::types::Reference;
 #[derive(Default)]
 pub(super) struct LocalConnectionReferenceState<'gc> {
     date_times: Vec<Option<f64>>,
-    xml_references: HashMap<u16, (Value<'gc>, Option<Value<'gc>>)>,
+    xml_references: BTreeMap<u16, (Value<'gc>, Option<Value<'gc>>)>,
 }
 
 impl<'gc> LocalConnectionReferenceState<'gc> {
