@@ -398,7 +398,7 @@ fn register_rfd2_shape<T: RenderTarget>(
                 winding_rule,
                 commands,
             } => DrawPath::Fill {
-                style: &owned_fills[style_idx],
+                style: std::borrow::Cow::Borrowed(&owned_fills[style_idx]),
                 commands,
                 winding_rule,
             },
@@ -407,7 +407,7 @@ fn register_rfd2_shape<T: RenderTarget>(
                 is_closed,
                 commands,
             } => DrawPath::Stroke {
-                style: &owned_lines[style_idx],
+                style: std::borrow::Cow::Borrowed(&owned_lines[style_idx]),
                 is_closed,
                 commands,
             },

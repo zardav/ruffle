@@ -153,9 +153,8 @@ fn run_single_swf(
 ) -> SwfOutcome {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let start = Instant::now();
-        let swf_bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(_) => return SwfOutcome::BootError,
+        let Ok(swf_bytes) = std::fs::read(path) else {
+            return SwfOutcome::BootError;
         };
         let assets = load_sibling_assets(path);
         let cfg = DeterministicConfig::new(0xC02B_0001, 1_710_000_000_000)
@@ -163,7 +162,7 @@ fn run_single_swf(
             .with_timezone_offset_secs(0)
             .with_max_timeout_checks(Some(max_timeout_checks));
 
-        let mut vm_a = match DeterministicVm::new_with_assets(
+        let Ok(mut vm_a) = DeterministicVm::new_with_assets(
             &swf_bytes,
             "",
             cfg,
@@ -171,11 +170,10 @@ fn run_single_swf(
             assets.clone(),
             DEFAULT_WASM_BUILD_ID.into(),
             "corpus".into(),
-        ) {
-            Ok(vm) => vm,
-            Err(_) => return SwfOutcome::BootError,
+        ) else {
+            return SwfOutcome::BootError;
         };
-        let mut vm_b = match DeterministicVm::new_with_assets(
+        let Ok(mut vm_b) = DeterministicVm::new_with_assets(
             &swf_bytes,
             "",
             cfg,
@@ -183,9 +181,8 @@ fn run_single_swf(
             assets.clone(),
             DEFAULT_WASM_BUILD_ID.into(),
             "corpus".into(),
-        ) {
-            Ok(vm) => vm,
-            Err(_) => return SwfOutcome::BootError,
+        ) else {
+            return SwfOutcome::BootError;
         };
         vm_a.set_capture_traces(true);
         vm_b.set_capture_traces(true);

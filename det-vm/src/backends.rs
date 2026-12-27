@@ -7368,7 +7368,7 @@ mod tests {
         };
         let distilled = DistilledShape {
             paths: vec![DrawPath::Fill {
-                style: &fill_style,
+                style: std::borrow::Cow::Borrowed(&fill_style),
                 commands: vec![
                     DrawCommand::MoveTo(Point::new(Twips::ZERO, Twips::ZERO)),
                     DrawCommand::LineTo(Point::new(Twips::from_pixels(16.0), Twips::ZERO)),
@@ -7427,7 +7427,7 @@ mod tests {
         };
         let make_shape = || DistilledShape {
             paths: vec![DrawPath::Fill {
-                style: &fill_style,
+                style: std::borrow::Cow::Borrowed(&fill_style),
                 commands: vec![
                     DrawCommand::MoveTo(Point::new(Twips::ZERO, Twips::ZERO)),
                     DrawCommand::LineTo(Point::new(Twips::from_pixels(20.0), Twips::ZERO)),
