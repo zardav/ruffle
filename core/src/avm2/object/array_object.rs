@@ -67,7 +67,25 @@ impl<'gc> ArrayObject<'gc> {
         Self::from_storage(context, ArrayStorage::new(0))
     }
 
-    /// Build an array object from storage.
+    /// Build an array object from a slice.
+    pub fn from_slice(context: &mut UpdateContext<'gc>, values: &[Value<'gc>]) -> ArrayObject<'gc> {
+        let storage = ArrayStorage::from_iter(values.iter().copied());
+
+        Self::from_storage(context, storage)
+    }
+
+    /// Build an array object from an iterable.
+    pub fn from_iter<I, V>(context: &mut UpdateContext<'gc>, values: I) -> ArrayObject<'gc>
+    where
+        I: IntoIterator<Item = V>,
+        V: Into<Value<'gc>>,
+    {
+        let storage = ArrayStorage::from_iter(values);
+
+        Self::from_storage(context, storage)
+    }
+
+    /// Build an array object from dense storage.
     ///
     /// This will produce an instance of the system `Array` class.
     pub fn from_storage(
@@ -267,8 +285,7 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
 
     fn property_is_enumerable(&self, name: AvmString<'gc>) -> bool {
         ArrayIndex::from_wstr(&name)
-            .map(|index| index.as_usize() < self.0.array.borrow().length())
-            .unwrap_or(false)
+            .is_some_and(|index| index.as_usize() < self.0.array.borrow().length())
             || self.base().property_is_enumerable(name)
     }
 }

@@ -281,6 +281,10 @@ impl<'gc> DisplacementMapFilter<'gc> {
         Ok(())
     }
 
+    pub fn map_bitmap_data(self) -> Option<BitmapData<'gc>> {
+        self.0.map_bitmap.get()
+    }
+
     pub fn filter(
         self,
         context: &mut UpdateContext<'gc>,
@@ -294,6 +298,7 @@ impl<'gc> DisplacementMapFilter<'gc> {
             map_bitmap: filter
                 .map_bitmap
                 .get()
+                .filter(|b| !b.disposed())
                 .map(|b| b.bitmap_handle(context.gc(), context.renderer)),
             map_point: (map_point.x, map_point.y),
             mode: filter.mode.get(),

@@ -40,7 +40,7 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_macros::istr;
+use ruffle_macros::{Avm2Enum, istr};
 use ruffle_render::commands::Command as RenderCommand;
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::matrix::Matrix;
@@ -55,12 +55,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::interactive::Avm2MousePick;
 
 /// The kind of autosizing behavior an `EditText` should have, if any
-#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Collect, Debug, PartialEq, Eq, Avm2Enum)]
 #[collect(no_drop)]
 pub enum AutoSizeMode {
+    #[avm2_variant("none")]
     None,
+    #[avm2_variant("left")]
     Left,
+    #[avm2_variant("center")]
     Center,
+    #[avm2_variant("right")]
     Right,
 }
 
@@ -792,7 +796,8 @@ impl<'gc> EditText<'gc> {
 
     fn device_font_scale_x(self) -> f32 {
         let m = self.local_to_global_matrix();
-        m.d / m.a
+        // The y scale over the x scale. Unlike d / a, it's defined at a quarter turn.
+        m.determinant() / (m.a * m.a + m.b * m.b)
     }
 
     /// Returns the matrix for transforming from layout
@@ -3460,8 +3465,8 @@ impl EditTextRestrict {
             .collect::<VecDeque<char>>();
         let mut tokens: VecDeque<EditTextRestrictToken> = VecDeque::with_capacity(characters.len());
 
-        while !characters.is_empty() {
-            match characters.pop_front().unwrap() {
+        while let Some(c) = characters.pop_front() {
+            match c {
                 // Handle escapes: \\, \-, \^.
                 // In fact, other escapes also work, so that \a is equivalent to a, not to \\a.
                 '\\' => {
@@ -3494,8 +3499,8 @@ impl EditTextRestrict {
         let mut current_intervals: Vec<(char, char)> = vec![];
         let mut last_char: Option<char> = None;
         let mut now_allowing = true;
-        while !tokens.is_empty() {
-            last_char = match tokens.pop_front().unwrap() {
+        while let Some(token) = tokens.pop_front() {
+            last_char = match token {
                 EditTextRestrictToken::Char(c) => {
                     current_intervals.push((c, c));
                     Some(c)

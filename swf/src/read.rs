@@ -590,7 +590,7 @@ impl<'a> Reader<'a> {
             TagCode::EnableDebugger => Tag::EnableDebugger(tag_reader.read_str()?),
             TagCode::EnableDebugger2 => {
                 tag_reader.read_u16()?; // Reserved
-                Tag::EnableDebugger(tag_reader.read_str()?)
+                Tag::EnableDebugger2(tag_reader.read_str()?)
             }
 
             TagCode::ScriptLimits => Tag::ScriptLimits {
@@ -1882,7 +1882,7 @@ pub fn read_compression_type<R: Read>(mut input: R) -> Result<Compression> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unusual_byte_groupings)]
+#[allow(clippy::unusual_byte_groupings)]
 pub mod tests {
     use super::*;
     use crate::test_data;

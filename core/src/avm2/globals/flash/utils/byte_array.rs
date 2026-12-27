@@ -12,7 +12,6 @@ use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use flash_lso::amf0::read::AMF0Decoder;
 use flash_lso::amf3::read::AMF3Decoder;
 use flash_lso::types::{AMFVersion, Element};
-use ruffle_macros::istr;
 use ruffle_wstr::WString;
 
 pub use crate::avm2::object::byte_array_allocator;
@@ -338,10 +337,7 @@ pub fn get_endian<'gc>(
     let this = this.as_object().unwrap();
 
     if let Some(bytearray) = this.as_bytearray() {
-        return Ok(match bytearray.endian() {
-            Endian::Big => istr!("bigEndian").into(),
-            Endian::Little => istr!("littleEndian").into(),
-        });
+        return Ok(bytearray.endian().as_avm2_str(activation).into());
     }
 
     Ok(Value::Undefined)
@@ -356,13 +352,11 @@ pub fn set_endian<'gc>(
 
     if let Some(mut bytearray) = this.as_bytearray_mut() {
         let endian = args.get_string_non_null(activation, 0, "endian")?;
-        if &endian == b"bigEndian" {
-            bytearray.set_endian(Endian::Big);
-        } else if &endian == b"littleEndian" {
-            bytearray.set_endian(Endian::Little);
-        } else {
-            return Err(make_error_2008(activation, "endian"));
-        }
+        let Some(endian) = Endian::from_avm2_str(&endian) else {
+            return Err(make_error_2008(activation, "type"));
+        };
+
+        bytearray.set_endian(endian);
     }
 
     Ok(Value::Undefined)
@@ -730,7 +724,7 @@ pub fn write_utf_bytes<'gc>(
     Ok(Value::Undefined)
 }
 
-pub fn compress<'gc>(
+pub fn _compress<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
@@ -739,9 +733,8 @@ pub fn compress<'gc>(
 
     if let Some(mut bytearray) = this.as_bytearray_mut() {
         let algorithm = args.get_string_non_null(activation, 0, "algorithm")?;
-        let algorithm = match CompressionAlgorithm::from_avm2_str(&algorithm) {
-            Some(algorithm) => algorithm,
-            None => return Err(make_error_2058(activation)),
+        let Some(algorithm) = CompressionAlgorithm::from_avm2_str(&algorithm) else {
+            return Err(make_error_2058(activation));
         };
         let buffer = bytearray.compress(algorithm);
         bytearray.clear();
@@ -754,7 +747,7 @@ pub fn compress<'gc>(
     Ok(Value::Undefined)
 }
 
-pub fn uncompress<'gc>(
+pub fn _uncompress<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
@@ -763,13 +756,11 @@ pub fn uncompress<'gc>(
 
     if let Some(mut bytearray) = this.as_bytearray_mut() {
         let algorithm = args.get_string_non_null(activation, 0, "algorithm")?;
-        let algorithm = match CompressionAlgorithm::from_avm2_str(&algorithm) {
-            Some(algorithm) => algorithm,
-            None => return Err(make_error_2058(activation)),
+        let Some(algorithm) = CompressionAlgorithm::from_avm2_str(&algorithm) else {
+            return Err(make_error_2058(activation));
         };
-        let buffer = match bytearray.decompress(algorithm) {
-            Some(buffer) => buffer,
-            None => return Err(make_error_2058(activation)),
+        let Some(buffer) = bytearray.decompress(algorithm) else {
+            return Err(make_error_2058(activation));
         };
         bytearray.clear();
         bytearray

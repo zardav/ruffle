@@ -347,10 +347,7 @@ fn color_matrix_filter_to_avm2<'gc>(
     activation: &mut Activation<'_, 'gc>,
     filter: &ColorMatrixFilter,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let matrix = ArrayObject::from_storage(
-        activation.context,
-        filter.matrix.iter().map(|v| Value::from(*v)).collect(),
-    );
+    let matrix = ArrayObject::from_iter(activation.context, filter.matrix.iter().copied());
     activation
         .avm2()
         .classes()
@@ -421,13 +418,9 @@ fn convolution_filter_to_avm2<'gc>(
     activation: &mut Activation<'_, 'gc>,
     filter: &ConvolutionFilter,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let matrix = ArrayObject::from_storage(
+    let matrix = ArrayObject::from_iter(
         activation.context,
-        filter
-            .matrix
-            .iter()
-            .map(|v| Value::from(f64::from(*v)))
-            .collect(),
+        filter.matrix.iter().map(|v| f64::from(*v)),
     );
     activation.avm2().classes().convolutionfilter.construct(
         activation,
@@ -493,12 +486,9 @@ fn avm2_to_displacement_map_filter<'gc>(
         .coerce_to_number(activation)?;
     let map_bitmap =
         if let Value::Object(bitmap) = object.get_slot(displacement_map_filter_slots::MAP_BITMAP) {
-            Some(
-                bitmap
-                    .as_bitmap_data()
-                    .unwrap()
-                    .bitmap_handle(activation.gc(), activation.context.renderer),
-            )
+            Some(bitmap.as_bitmap_data().unwrap())
+                .filter(|b| !b.disposed())
+                .map(|b| b.bitmap_handle(activation.gc(), activation.context.renderer))
         } else {
             None
         };
@@ -783,26 +773,15 @@ fn gradient_filter_to_avm2<'gc>(
     filter: &GradientFilter,
     class: ClassObject<'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    let colors = ArrayObject::from_storage(
+    let colors = ArrayObject::from_iter(
         activation.context,
-        filter
-            .colors
-            .iter()
-            .map(|v| Value::from(v.color.to_rgb()))
-            .collect(),
+        filter.colors.iter().map(|v| v.color.to_rgb()),
     );
-    let alphas = ArrayObject::from_storage(
+    let alphas = ArrayObject::from_iter(
         activation.context,
-        filter
-            .colors
-            .iter()
-            .map(|v| Value::from(f64::from(v.color.a) / 255.0))
-            .collect(),
+        filter.colors.iter().map(|v| f64::from(v.color.a) / 255.0),
     );
-    let ratios = ArrayObject::from_storage(
-        activation.context,
-        filter.colors.iter().map(|v| Value::from(v.ratio)).collect(),
-    );
+    let ratios = ArrayObject::from_iter(activation.context, filter.colors.iter().map(|v| v.ratio));
     class.construct(
         activation,
         &[
@@ -828,25 +807,33 @@ fn gradient_filter_to_avm2<'gc>(
     )
 }
 
+/// Returns the left, top, right and bottom extensions of a `ShaderFilter`.
+pub fn shader_filter_extensions<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    object: Object<'gc>,
+) -> Result<(i32, i32, i32, i32), Error<'gc>> {
+    Ok((
+        object
+            .get_slot(shader_filter_slots::_LEFT_EXTENSION)
+            .coerce_to_i32(activation)?,
+        object
+            .get_slot(shader_filter_slots::_TOP_EXTENSION)
+            .coerce_to_i32(activation)?,
+        object
+            .get_slot(shader_filter_slots::_RIGHT_EXTENSION)
+            .coerce_to_i32(activation)?,
+        object
+            .get_slot(shader_filter_slots::_BOTTOM_EXTENSION)
+            .coerce_to_i32(activation)?,
+    ))
+}
+
 fn avm2_to_shader_filter<'gc>(
     activation: &mut Activation<'_, 'gc>,
     object: Object<'gc>,
 ) -> Result<ShaderFilter<'static>, Error<'gc>> {
-    let bottom_extension = object
-        .get_slot(shader_filter_slots::_BOTTOM_EXTENSION)
-        .coerce_to_i32(activation)?;
-
-    let left_extension = object
-        .get_slot(shader_filter_slots::_LEFT_EXTENSION)
-        .coerce_to_i32(activation)?;
-
-    let right_extension = object
-        .get_slot(shader_filter_slots::_RIGHT_EXTENSION)
-        .coerce_to_i32(activation)?;
-
-    let top_extension = object
-        .get_slot(shader_filter_slots::_TOP_EXTENSION)
-        .coerce_to_i32(activation)?;
+    let (left_extension, top_extension, right_extension, bottom_extension) =
+        shader_filter_extensions(activation, object)?;
 
     let shader_obj = object
         .get_slot(shader_filter_slots::_SHADER)

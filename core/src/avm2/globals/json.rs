@@ -2,7 +2,6 @@
 
 use crate::avm2::Error;
 use crate::avm2::activation::Activation;
-use crate::avm2::array::ArrayStorage;
 use crate::avm2::error::{make_error_1129, make_error_1131, make_error_1132};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::array::ArrayIter;
@@ -52,7 +51,7 @@ fn deserialize_json_inner<'gc>(
             obj.into()
         }
         JsonValue::Array(js_arr) => {
-            let storage = js_arr
+            let vec = js_arr
                 .iter()
                 .enumerate()
                 .map(|(key, val)| {
@@ -66,9 +65,9 @@ fn deserialize_json_inner<'gc>(
                         }
                     }
                 })
-                .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
+                .collect::<Result<Vec<Value<'gc>>, Error<'gc>>>()?;
 
-            let array = ArrayObject::from_storage(activation.context, storage);
+            let array = ArrayObject::from_slice(activation.context, &vec);
             array.into()
         }
     })
@@ -284,9 +283,7 @@ pub fn parse_core<'gc>(
 
     let reviver = args.try_get_function(1);
 
-    let parsed = if let Ok(parsed) = serde_json::from_str(&input.to_utf8_lossy()) {
-        parsed
-    } else {
+    let Ok(parsed) = serde_json::from_str(&input.to_utf8_lossy()) else {
         return Err(make_error_1132(activation));
     };
 

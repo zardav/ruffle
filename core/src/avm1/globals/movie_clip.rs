@@ -238,8 +238,7 @@ pub fn hit_test<'gc>(
         let y = args.get(1).unwrap().coerce_to_f64(activation)?;
         let shape = args
             .get(2)
-            .map(|v| v.as_bool(activation.swf_version()))
-            .unwrap_or(false);
+            .is_some_and(|v| v.as_bool(activation.swf_version()));
         if x.is_finite() && y.is_finite() {
             // The docs say the point is in "Stage coordinates", but actually they are in root coordinates.
             // root can be moved via _root._x etc., so we actually have to transform from root to world space.
@@ -412,11 +411,8 @@ fn line_gradient_style<'gc>(
             // Silently fail if too many arguments are passed.
             return Ok(Value::Undefined);
         }
-        let gradient_type = if let Some(gradient) =
-            parse_gradient_type(gradient_type.coerce_to_string(activation)?)
-        {
-            gradient
-        } else {
+        let Some(gradient_type) = parse_gradient_type(gradient_type.coerce_to_string(activation)?)
+        else {
             avm_warn!(
                 activation,
                 "lineGradientStyle() received invalid fill type {:?}",
@@ -427,11 +423,9 @@ fn line_gradient_style<'gc>(
         let colors = colors.coerce_to_object_or_bare(activation)?;
         let alphas = alphas.coerce_to_object_or_bare(activation)?;
         let ratios = ratios.coerce_to_object_or_bare(activation)?;
-        let records = if let Some(records) =
+        let Some(records) =
             build_gradient_records(activation, "lineGradientStyle()", colors, alphas, ratios)?
-        {
-            records
-        } else {
+        else {
             return Ok(Value::Undefined);
         };
         let matrix = matrix.coerce_to_object_or_bare(activation)?;
@@ -553,7 +547,10 @@ fn begin_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if let Some(rgb) = args.get(0) {
+    // Note: FP treats undefined as no fill
+    if let Some(rgb) = args.get(0)
+        && rgb != &Value::Undefined
+    {
         let rgb = rgb.coerce_to_u32(activation)?;
         let alpha = if let Some(alpha) = args.get(1) {
             alpha.coerce_to_f64(activation)?.clamp(0.0, 100.0)
@@ -643,11 +640,8 @@ fn begin_gradient_fill<'gc>(
             // Silently fail if too many arguments are passed.
             return Ok(Value::Undefined);
         }
-        let gradient_type = if let Some(gradient) =
-            parse_gradient_type(gradient_type.coerce_to_string(activation)?)
-        {
-            gradient
-        } else {
+        let Some(gradient_type) = parse_gradient_type(gradient_type.coerce_to_string(activation)?)
+        else {
             avm_warn!(
                 activation,
                 "beginGradientFill() received invalid fill type {:?}",
@@ -658,11 +652,9 @@ fn begin_gradient_fill<'gc>(
         let colors = colors.coerce_to_object_or_bare(activation)?;
         let alphas = alphas.coerce_to_object_or_bare(activation)?;
         let ratios = ratios.coerce_to_object_or_bare(activation)?;
-        let records = if let Some(records) =
+        let Some(records) =
             build_gradient_records(activation, "beginGradientFill()", colors, alphas, ratios)?
-        {
-            records
-        } else {
+        else {
             return Ok(Value::Undefined);
         };
         let matrix = matrix.coerce_to_object_or_bare(activation)?;
@@ -1236,8 +1228,7 @@ fn start_drag<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let lock_center = args
         .get(0)
-        .map(|o| o.as_bool(activation.swf_version()))
-        .unwrap_or(false);
+        .is_some_and(|o| o.as_bool(activation.swf_version()));
 
     let constraint_args = if args.len() > 1 {
         let x_min = args
@@ -1359,10 +1350,7 @@ fn swap_depths<'gc>(
         return Ok(Value::Undefined);
     }
 
-    let mut parent = if let Some(parent) = movie_clip.avm1_parent().and_then(|o| o.as_movie_clip())
-    {
-        parent
-    } else {
+    let Some(mut parent) = movie_clip.avm1_parent().and_then(|o| o.as_movie_clip()) else {
         return Ok(Value::Undefined);
     };
 

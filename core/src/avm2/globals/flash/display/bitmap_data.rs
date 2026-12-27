@@ -7,14 +7,16 @@ use crate::avm2::error::{
     Error2004Type, Error2006Type, make_error_2004, make_error_2005, make_error_2006,
     make_error_2008, make_error_2015, make_error_2027, make_error_3699,
 };
-use crate::avm2::filters::FilterAvm2Ext;
+use crate::avm2::filters::{FilterAvm2Ext, shader_filter_extensions};
 use crate::avm2::function::FunctionArgs;
+use crate::avm2::globals::array::resolve_array_hole;
 use crate::avm2::globals::flash::display::display_object::object_to_rectangle;
 use crate::avm2::globals::flash::geom::transform::object_to_color_transform;
 use crate::avm2::globals::flash::geom::transform::object_to_matrix;
 use crate::avm2::globals::slots::{
     flash_display_jpeg_encoder_options as jpeg_encoder_options_slots,
     flash_display_png_encoder_options as png_encoder_options_slots,
+    flash_filters_displacement_map_filter as displacement_map_filter_slots,
     flash_geom_point as point_slots, flash_geom_rectangle as rectangle_slots,
 };
 pub use crate::avm2::object::bitmap_data_allocator;
@@ -65,8 +67,8 @@ fn get_rectangle_x_y_width_height<'gc>(
     let x_int = round_to_even(x);
     let y_int = round_to_even(y);
 
-    let width_int = x_max - x_int;
-    let height_int = y_max - y_int;
+    let width_int = x_max.wrapping_sub(x_int);
+    let height_int = y_max.wrapping_sub(y_int);
 
     Ok((x_int, y_int, width_int, height_int))
 }
@@ -1168,6 +1170,97 @@ pub fn apply_filter<'gc>(
     Ok(Value::Undefined)
 }
 
+/// Implements `BitmapData.generateFilterRect`
+pub fn generate_filter_rect<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let this = this.as_object().unwrap();
+
+    let Some(bitmap_data) = this.as_bitmap_data() else {
+        return Ok(Value::Undefined);
+    };
+
+    bitmap_data.check_valid(activation)?;
+    let source_rect = args.get_object(activation, 0, "sourceRect")?;
+    let filter = args.get_object(activation, 1, "filterObject")?;
+    let source_rect = rectangle_to_pixel_edges(activation, source_rect)?;
+    let classes = activation.avm2().classes();
+
+    let rect = if filter.is_of_type(classes.shaderfilter.inner_class_definition()) {
+        // Only the extensions matter, so this works without a shader too.
+        let (left, top, right, bottom) = shader_filter_extensions(activation, filter)?;
+
+        operations::generate_shader_filter_rect(
+            bitmap_data.width(),
+            bitmap_data.height(),
+            left,
+            top,
+            right,
+            bottom,
+        )
+    } else {
+        let displacement_map =
+            if filter.is_of_type(classes.displacementmapfilter.inner_class_definition()) {
+                filter
+                    .get_slot(displacement_map_filter_slots::MAP_BITMAP)
+                    .as_object()
+                    .and_then(|map| map.as_bitmap_data())
+            } else {
+                None
+            };
+        let filter = Filter::from_avm2_object(activation, filter)?;
+
+        operations::generate_filter_rect(
+            activation.context.renderer,
+            bitmap_data.width(),
+            bitmap_data.height(),
+            source_rect,
+            &filter,
+            displacement_map,
+        )
+    };
+
+    activation.avm2().classes().rectangle.construct(
+        activation,
+        &[
+            rect.x_min.into(),
+            rect.y_min.into(),
+            rect.x_max.wrapping_sub(rect.x_min).into(),
+            rect.y_max.wrapping_sub(rect.y_min).into(),
+        ],
+    )
+}
+
+/// Converts a `Rectangle` to whole pixels by rounding its edges to even, as
+/// `BitmapData.generateFilterRect` does. Out-of-range edges are saturated and
+/// NaN edges become 0.
+fn rectangle_to_pixel_edges<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    rectangle: Object<'gc>,
+) -> Result<Rectangle<i32>, Error<'gc>> {
+    let x = rectangle
+        .get_slot(rectangle_slots::X)
+        .coerce_to_number(activation)?;
+    let y = rectangle
+        .get_slot(rectangle_slots::Y)
+        .coerce_to_number(activation)?;
+    let width = rectangle
+        .get_slot(rectangle_slots::WIDTH)
+        .coerce_to_number(activation)?;
+    let height = rectangle
+        .get_slot(rectangle_slots::HEIGHT)
+        .coerce_to_number(activation)?;
+
+    Ok(Rectangle {
+        x_min: x.round_ties_even() as i32,
+        x_max: (x + width).round_ties_even() as i32,
+        y_min: y.round_ties_even() as i32,
+        y_max: (y + height).round_ties_even() as i32,
+    })
+}
+
 /// Implement `BitmapData.clone`
 pub fn clone<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -1219,19 +1312,32 @@ pub fn palette_map<'gc>(
         let dest_point = get_point_x_y(activation, dest_point)?;
 
         let mut get_channel = |index: usize, shift: usize| -> Result<[u32; 256], Error<'gc>> {
-            let arg = args.try_get_object(index);
-            let mut array = [0_u32; 256];
-            for (i, item) in array.iter_mut().enumerate() {
-                *item = if let Some(arg) = arg {
-                    arg.get_enumerant_value(i as u32, activation)?
-                        .coerce_to_u32(activation)?
-                } else {
-                    // This is an "identity mapping", fulfilling the part of the spec that
-                    // says that channels which have no array provided are simply copied.
-                    (i << shift) as u32
-                }
+            let Some(arg) = args.try_get_object(index) else {
+                // This is an "identity mapping", fulfilling the part of the spec that
+                // says that channels which have no array provided are simply copied.
+                return Ok(std::array::from_fn(|i| (i << shift) as u32));
+            };
+
+            let array_object = arg
+                .as_array_object()
+                .expect("paletteMap arrays are typed as Array");
+
+            // Entries are only read up to the length the array has when this
+            // channel starts, even if converting an entry makes the array longer.
+            let length = array_object.storage().length();
+            let mut channel = [0_u32; 256];
+
+            for (i, item) in channel.iter_mut().enumerate().take(length) {
+                // Converting an entry can run valueOf(), which may change the
+                // array, so each entry is read right before it's converted.
+                // Entries removed by shortening the array count as holes.
+                let element = array_object.storage().get(i);
+                let value = resolve_array_hole(activation, arg, i, element)?;
+
+                *item = value.coerce_to_u32(activation)?;
             }
-            Ok(array)
+
+            Ok(channel)
         };
 
         let red_array = get_channel(3, 16)?;
@@ -1335,9 +1441,7 @@ pub fn threshold<'gc>(
         let mask = args.get_u32(6);
         let copy_source = args.get_bool(7);
 
-        let operation = if let Some(operation) = ThresholdOperation::from_wstr(&operation) {
-            operation
-        } else {
+        let Some(operation) = ThresholdOperation::from_wstr(&operation) else {
             // It's wrong but this is what Flash says.
             return Err(make_error_2005(activation, 0, "Operation"));
         };
@@ -1382,9 +1486,7 @@ pub fn compare<'gc>(
     const DIFFERENT_WIDTHS: i32 = -3;
     const DIFFERENT_HEIGHTS: i32 = -4;
 
-    let this_bitmap_data = if let Some(this_bitmap_data) = this.as_bitmap_data() {
-        this_bitmap_data
-    } else {
+    let Some(this_bitmap_data) = this.as_bitmap_data() else {
         return Ok(NOT_BITMAP.into());
     };
     this_bitmap_data.check_valid(activation)?;
@@ -1394,12 +1496,10 @@ pub fn compare<'gc>(
         return Ok(NOT_BITMAP.into());
     }
 
-    let other_bitmap_data = if let Some(other_bitmap_data) = args
+    let Some(other_bitmap_data) = args
         .get_object(activation, 0, "otherBitmapData")?
         .as_bitmap_data()
-    {
-        other_bitmap_data
-    } else {
+    else {
         // The documentation for AVM1 says that -1 should be returned here,
         // but -2 is actually returned.
         // TODO: For AVM2, this branch should never get reached, since

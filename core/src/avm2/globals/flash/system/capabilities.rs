@@ -1,7 +1,7 @@
 //! `flash.display.Capabilities` native methods
 
 use crate::avm2::function::FunctionArgs;
-use crate::avm2::{Activation, AvmString, Error, Value};
+use crate::avm2::{Activation, Avm2StrRepresentable, AvmString, Error, Value};
 use crate::player::PlayerRuntime;
 
 /// Implements `flash.system.Capabilities.os`
@@ -68,20 +68,12 @@ pub fn get_player_type<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    // TODO: When should "External" be returned?
-    #[cfg(target_family = "wasm")]
-    let player_type = "PlugIn";
-    #[cfg(not(target_family = "wasm"))]
-    let player_type = if activation.context.deterministic {
-        "PlugIn"
-    } else {
-        match activation.context.avm2.player_runtime {
-            PlayerRuntime::FlashPlayer => "StandAlone",
-            PlayerRuntime::AIR => "Desktop",
-        }
-    };
-
-    Ok(AvmString::new_utf8(activation.gc(), player_type).into())
+    Ok(activation
+        .context
+        .system
+        .player_type
+        .as_avm2_str(activation)
+        .into())
 }
 
 /// Implements `flash.system.Capabilities.screenResolutionX`

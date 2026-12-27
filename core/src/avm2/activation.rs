@@ -2,7 +2,6 @@
 
 use crate::avm2::Multiname;
 use crate::avm2::Namespace;
-use crate::avm2::array::ArrayStorage;
 use crate::avm2::class::Class;
 use crate::avm2::domain::Domain;
 use crate::avm2::e4x::{escape_attribute_value, escape_element_value};
@@ -295,23 +294,21 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     ) -> ArrayObject<'gc> {
         let all_arguments = self.collect_all_arguments(signature, user_arguments);
 
-        let args_array = if method.method().flags.contains(AbcMethodFlags::NEED_REST) {
+        let args_object = if method.method().flags.contains(AbcMethodFlags::NEED_REST) {
             if let Some(rest_args) = all_arguments.get(signature.len()..) {
-                ArrayStorage::from_args(rest_args)
+                ArrayObject::from_slice(self.context, rest_args)
             } else {
-                ArrayStorage::new(0)
+                ArrayObject::empty(self.context)
             }
         } else if method
             .method()
             .flags
             .contains(AbcMethodFlags::NEED_ARGUMENTS)
         {
-            ArrayStorage::from_args(&all_arguments[..user_arguments.len()])
+            ArrayObject::from_slice(self.context, &all_arguments[..user_arguments.len()])
         } else {
             unreachable!();
         };
-
-        let args_object = ArrayObject::from_storage(self.context, args_array);
 
         if method
             .method()
@@ -352,10 +349,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let num_locals = body.num_locals as usize;
 
-        if let Some(bound_class) = method.bound_class() {
-            assert!(this.is_of_type(bound_class));
-        }
-
         self.outer = outer;
         self.caller_domain = Some(outer.domain());
         self.caller_movie = Some(method.owner_movie());
@@ -363,6 +356,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         self.stack = stack_frame;
         self.scope_depth = self.context.avm2.scope_stack.len();
         self.is_interpreter = method.is_interpreted();
+
+        // Checked after storing the stack frame, so that it's disposed of if
+        // this panics.
+        if let Some(bound_class) = method.bound_class() {
+            assert!(this.is_of_type(bound_class));
+        }
 
         // Resolve parameters and return type
         method.resolve_info(self)?;
@@ -541,18 +540,24 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         self.stack.pop()
     }
 
-    /// Pops multiple values off the operand stack, collecting them into a collection.
+    /// Pops multiple values off the operand stack, returning a `Vec`.
     #[inline]
     #[must_use]
-    pub fn pop_stack_args<C>(&self, arg_count: u32) -> C
-    where
-        C: FromIterator<Value<'gc>>,
-    {
+    pub fn pop_multiple(&self, arg_count: u32) -> Vec<Value<'gc>> {
         self.stack
             .pop_args(arg_count)
             .iter()
             .map(Cell::get)
             .collect()
+    }
+
+    /// Pops multiple values off the operand stack, returning an `ArrayObject`.
+    #[inline]
+    #[must_use]
+    pub fn pop_array(&mut self, arg_count: u32) -> ArrayObject<'gc> {
+        let popped_args = self.stack.pop_args(arg_count).iter().map(Cell::get);
+
+        ArrayObject::from_iter(self.context, popped_args)
     }
 
     /// Pops multiple values off the operand stack.
@@ -578,8 +583,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
     /// Cleans up after this Activation. This removes stack and local entries,
     /// and clears the scope stack. This method must be called after an Activation
-    /// created with `Activation::init_from_activation` or `Activation::from_script`
-    /// is finished executing.
+    /// initialized with `Activation::init_from_method` or
+    /// `Activation::init_from_builtin` is finished executing. Call it through a
+    /// `DropGuard`, so that it also runs when a panic unwinds.
     ///
     /// This function should take `mut self` instead of `&mut self`, but that
     /// results in worse codegen (the entire Activation is moved).
@@ -865,9 +871,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         ip: usize,
         original_error: Error<'gc>,
     ) -> Result<usize, Error<'gc>> {
-        let error = if let Some(error) = original_error.as_avm_error() {
-            error
-        } else {
+        let Some(error) = original_error.as_avm_error() else {
             return Err(original_error);
         };
 
@@ -1869,7 +1873,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn op_apply_type(&mut self, num_types: u32) -> Result<(), Error<'gc>> {
-        let args: Vec<_> = self.pop_stack_args(num_types);
+        let args = self.pop_multiple(num_types);
+
         let base = self
             .pop_stack()
             .as_object()
@@ -1883,8 +1888,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn op_new_array(&mut self, num_args: u32) -> Result<(), Error<'gc>> {
-        let array = self.pop_stack_args(num_args);
-        let array_obj = ArrayObject::from_storage(self.context, array);
+        let array_obj = self.pop_array(num_args);
 
         self.push_stack(array_obj);
 

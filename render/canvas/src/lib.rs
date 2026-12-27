@@ -975,7 +975,7 @@ fn swf_shape_to_canvas_commands(
                     bounds_viewbox_matrix.unchecked_ref(),
                 );
 
-                let fill_style = match style {
+                let fill_style = match style.as_ref() {
                     FillStyle::Color(color) => CanvasFillStyle::Color((*color).into()),
                     FillStyle::LinearGradient(gradient) => CanvasFillStyle::Gradient(
                         create_linear_gradient(&backend.context, gradient, true)
@@ -1313,15 +1313,12 @@ fn create_bitmap_pattern(
             "repeat"
         };
 
-        let pattern = match backend
+        let Ok(Some(pattern)) = backend
             .context
             .create_pattern_with_html_canvas_element(&bitmap.canvas, repeat)
-        {
-            Ok(Some(pattern)) => pattern,
-            _ => {
-                log::warn!("Unable to create bitmap pattern for bitmap ID {id}");
-                return None;
-            }
+        else {
+            log::warn!("Unable to create bitmap pattern for bitmap ID {id}");
+            return None;
         };
         pattern.set_transform(matrix.to_dom_matrix().unchecked_ref());
         Some(CanvasBitmap {

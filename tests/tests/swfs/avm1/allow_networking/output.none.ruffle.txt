@@ -14,10 +14,6 @@ Navigator::navigate_to_url:
 return: undefined
 END
 TEST: LoadVars.send
-Navigator::navigate_to_url:
-  URL: https://example.com/
-  Target: _blank
-  Method: POST
 return: true
 END
 TEST: LoadVars.load
@@ -83,7 +79,7 @@ TEST: SharedObject.getRemote
 return: undefined
 END
 TEST: XML.send
-return: undefined
+return: true
 END
 TEST: XML.sendAndLoad
 return: undefined
@@ -92,21 +88,10 @@ TEST: TextField.htmlText img
 return: undefined
 END
 Navigator::fetch:
-  URL: http://example1.com
-  Method: GET
-Navigator::fetch:
-  URL: http://example2.com
-  Method: POST
-  Mime-Type: application/x-www-form-urlencoded
-  Body: probe=test
-Navigator::fetch:
   URL: http://example3.com
   Method: GET
 Navigator::fetch:
   URL: http://example4.com
-  Method: GET
-Navigator::fetch:
-  URL: http://example5.com
   Method: GET
 Navigator::fetch:
   URL: http://example.com/global-movie.swf
@@ -125,9 +110,6 @@ Navigator::fetch:
   Method: GET
 Navigator::fetch:
   URL: http://example.com/method-vars.txt
-  Method: GET
-Navigator::fetch:
-  URL: http://example.com/video.flv
   Method: GET
 Navigator::fetch:
   URL: http://example.com/xml-load

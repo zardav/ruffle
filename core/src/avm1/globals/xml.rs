@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 
-use crate::avm_warn;
 use crate::avm1::function::ExecutionReason;
 use crate::avm1::property_decl::{
     self, DeclContext, PropertyOrder, StaticDeclarations, SystemClass,
@@ -11,6 +10,7 @@ use crate::avm1::xml::{ELEMENT_NODE, TEXT_NODE, XmlNode};
 use crate::avm1::{Activation, Attribute, Error, NativeObject, Object, Value};
 use crate::backend::navigator::Request;
 use crate::string::{AvmString, StringContext, WStr, WString};
+use crate::{avm_warn, avm1_stub};
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc};
@@ -83,6 +83,9 @@ pub struct XmlData<'gc> {
 
     /// The last parse error encountered, if any.
     status: Cell<XmlStatus>,
+
+    /// The value of `loaded`, if it was set to anything but `undefined`.
+    loaded: Cell<Option<bool>>,
 }
 
 impl<'gc> Xml<'gc> {
@@ -101,6 +104,7 @@ impl<'gc> Xml<'gc> {
                 doctype: Lock::new(None),
                 id_map: Object::new_without_proto(context.gc()),
                 status: Cell::new(XmlStatus::NoError),
+                loaded: Cell::new(None),
             },
         ));
         object.set_native(gc_context, NativeObject::Xml(xml));
@@ -286,6 +290,7 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "createTextNode" => method(create_text_node);
     "parseXML" => method(parse_xml);
     "load" => method(load);
+    "send" => method(send);
     "sendAndLoad" => method(send_and_load);
     "onData" => method(@As2 on_data);
     "getBytesLoaded" => method(@As2 get_bytes_loaded);
@@ -298,11 +303,12 @@ const PROTO_DECLS: StaticDeclarations = declare_static_properties! {
 /// [`property_decl::define_lazy_proto_properties`].
 ///
 /// TODO: In Flash Player, `contentType` and `ignoreWhite` are properties
-/// too, and `loaded` is also defined this way.
+/// too.
 const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     "contentType" => value("application/x-www-form-urlencoded"; READ_ONLY);
     "docTypeDecl" => property(doc_type_decl; READ_ONLY);
     "ignoreWhite" => value(false);
+    "loaded" => property(loaded, set_loaded);
     "status" => property(status);
     "xmlDecl" => property(xml_decl);
 };
@@ -321,6 +327,20 @@ pub fn create_class<'gc>(
     class
 }
 
+/// Instantiate an AMF0 XML value without invoking the script-visible constructor.
+pub(crate) fn from_amf0<'gc>(activation: &mut Activation<'_, 'gc>, content: &str) -> Value<'gc> {
+    // Flash uses the current XML prototype, but bypasses a monkey-patched
+    // constructor (and any accessor installed on the constructor's prototype).
+    let resolved_prototype = activation.resolve_prototype([istr!("XML")]);
+    let object = Object::new(activation.strings(), resolved_prototype);
+    let content = Value::String(AvmString::new_utf8(activation.gc(), content));
+
+    // The constructor reads ignoreWhite from stored properties, so it does
+    // not invoke virtual accessors installed on XML.prototype. AMF0 treats
+    // constructor errors as an undefined value.
+    self::constructor(activation, object, &[content]).unwrap_or(Value::Undefined)
+}
+
 /// XML (document) constructor
 fn constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -332,8 +352,10 @@ fn constructor<'gc>(
     if let [text, ..] = args {
         let text = text.coerce_to_string(activation)?;
 
+        // Flash reads the stored value, without invoking virtual accessors
+        // installed on the XML prototype.
         let ignore_whitespace = this
-            .get(istr!("ignoreWhite"), activation)?
+            .get_stored(istr!("ignoreWhite"), activation)?
             .as_bool(activation.swf_version());
 
         if let Err(e) = xml.parse(activation, &text, ignore_whitespace) {
@@ -341,9 +363,10 @@ fn constructor<'gc>(
         }
     }
 
-    // After parsing, as `ignoreWhite` is read from the prototype before it's
-    // overwritten.
-    property_decl::define_lazy_proto_properties_of(activation, this, LAZY_PROTO_DECLS);
+    // Install lazy prototype properties only after reading ignoreWhite.
+    if let Some(Value::Object(proto)) = this.get_data(istr!("__proto__"), activation) {
+        property_decl::define_lazy_proto_properties(activation, proto, LAZY_PROTO_DECLS);
+    }
 
     Ok(this.into())
 }
@@ -419,6 +442,15 @@ fn parse_xml<'gc>(
     }
 
     Ok(Value::Undefined)
+}
+
+fn send<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    _this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    avm1_stub!(activation, "XML", "send");
+    Ok(true.into())
 }
 
 fn send_and_load<'gc>(
@@ -547,6 +579,37 @@ fn status<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let NativeObject::Xml(xml) = this.native() {
         return Ok((xml.status() as i8).into());
+    }
+
+    Ok(Value::Undefined)
+}
+
+fn loaded<'gc>(
+    _activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    _args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    if let NativeObject::Xml(xml) = this.native()
+        && let Some(value) = xml.0.loaded.get()
+    {
+        return Ok(value.into());
+    }
+
+    Ok(Value::Undefined)
+}
+
+fn set_loaded<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Object<'gc>,
+    args: &[Value<'gc>],
+) -> Result<Value<'gc>, Error<'gc>> {
+    if let NativeObject::Xml(xml) = this.native()
+        && let Some(value) = args.get(0)
+        && !matches!(value, Value::Undefined)
+    {
+        xml.0
+            .loaded
+            .set(Some(value.as_bool(activation.swf_version())));
     }
 
     Ok(Value::Undefined)

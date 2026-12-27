@@ -18,6 +18,7 @@ use crate::avm1::{ArrayBuilder, Attribute, ExecutionReason, NativeObject, Object
 use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
 use crate::backend::navigator::Request;
 use crate::character::Character;
+use crate::config::NetworkingAccessMode;
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, SoundTransform, TDisplayObject};
 use crate::string::AvmString;
@@ -584,6 +585,7 @@ fn load_sound<'gc>(
     if let NativeObject::Sound(sound) = this.native()
         && sound.has_valid_owner(activation)
         && let Some(url) = args.get(0)
+        && activation.context.allow_networking != NetworkingAccessMode::None
     {
         let url = url.coerce_to_string(activation)?;
         let is_streaming = args
@@ -632,8 +634,7 @@ fn load_sound<'gc>(
                 .context
                 .navigator
                 .resolve_url(&request_url)
-                .ok()
-                .is_some_and(|resolved| resolved.scheme() == "file");
+                .is_ok_and(|resolved| resolved.scheme() == "file");
 
             if is_blocking {
                 let _ = crate::loader::load_sound_avm1_blocking(

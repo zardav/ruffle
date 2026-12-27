@@ -20,6 +20,7 @@ pub use text_render_settings::TextRenderSettings;
 use crate::font::glyph::GlyphRef;
 use crate::string::WStr;
 use gc_arena::{Collect, Gc, Mutation};
+use ruffle_macros::Avm2Enum;
 use ruffle_render::backend::RenderBackend;
 use std::hash::{Hash, Hasher};
 use swf::Twips;
@@ -228,11 +229,14 @@ impl GlyphSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Collect, Hash)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Collect, Hash, Avm2Enum)]
 #[collect(require_static)]
 pub enum FontType {
+    #[avm2_variant("embedded")]
     Embedded,
+    #[avm2_variant("embeddedCFF")]
     EmbeddedCFF,
+    #[avm2_variant("device")]
     Device,
 }
 
@@ -318,6 +322,10 @@ struct FontData {
     /// Fonts without a layout are used only to describe a font,
     /// not to provide glyphs.
     has_layout: bool,
+
+    /// Whether this font was defined by `DefineFont`, which has no style
+    /// flags. Its bold and italic flags come from `DefineFontInfo` instead.
+    is_define_font_1: bool,
 }
 
 impl<'gc> Font<'gc> {
@@ -338,20 +346,68 @@ impl<'gc> Font<'gc> {
                 descriptor,
                 font_type,
                 has_layout: true,
+                is_define_font_1: false,
             },
         )))
     }
 
-    pub fn from_swf_tag(
+    pub fn from_font1_tag(
         gc_context: &Mutation<'gc>,
         renderer: &mut dyn RenderBackend,
-        tag: swf::Font,
+        tag: swf::Font1,
+    ) -> Font<'gc> {
+        let glyphs: Vec<_> = tag
+            .glyphs
+            .into_iter()
+            .map(|shape_records| {
+                let glyph = Glyph::from_swf(
+                    '\0',
+                    swf::Glyph {
+                        shape_records,
+                        code: 0,
+                        advance: 0,
+                        bounds: None,
+                    },
+                );
+                glyph.glyph_render_data(renderer);
+                glyph
+            })
+            .collect();
+
+        Font(Gc::new(
+            gc_context,
+            FontData {
+                glyphs: if glyphs.is_empty() {
+                    GlyphSource::Empty
+                } else {
+                    GlyphSource::Memory {
+                        glyphs,
+                        code_point_to_glyph: fnv::FnvHashMap::default(),
+                        kerning_pairs: fnv::FnvHashMap::default(),
+                        metrics: FontMetrics {
+                            scale: 1024.0, // Use same scale as DefineFont2
+                            ..FontMetrics::ZERO
+                        },
+                    }
+                },
+                descriptor: FontDescriptor::from_parts("", false, false),
+                font_type: FontType::Embedded,
+                has_layout: false,
+                is_define_font_1: true,
+            },
+        ))
+    }
+
+    pub fn from_font2_tag(
+        gc_context: &Mutation<'gc>,
+        renderer: &mut dyn RenderBackend,
+        tag: swf::Font2,
         encoding: &'static swf::Encoding,
         font_type: FontType,
     ) -> Font<'gc> {
         let mut code_point_to_glyph = fnv::FnvHashMap::default();
 
-        let descriptor = FontDescriptor::from_swf_tag(&tag, encoding);
+        let descriptor = FontDescriptor::from_font2_tag(&tag, encoding);
         let (ascent, descent, leading) = if let Some(layout) = &tag.layout {
             (layout.ascent as i32, layout.descent as i32, layout.leading)
         } else {
@@ -390,7 +446,7 @@ impl<'gc> Font<'gc> {
             fnv::FnvHashMap::default()
         };
 
-        // DefineFont3 stores coordinates at 20x the scale of DefineFont1/2.
+        // DefineFont3 stores coordinates at 20x the scale of DefineFont2.
         // (SWF19 p.164)
         let scale = if tag.version >= 3 { 20480.0 } else { 1024.0 };
         Font(Gc::new(
@@ -414,6 +470,7 @@ impl<'gc> Font<'gc> {
                 descriptor,
                 font_type,
                 has_layout: tag.layout.is_some(),
+                is_define_font_1: false,
             },
         ))
     }
@@ -439,9 +496,7 @@ impl<'gc> Font<'gc> {
         } else {
             Ok(Self::empty_font(
                 gc_context,
-                &name,
-                tag.is_bold,
-                tag.is_italic,
+                descriptor,
                 FontType::EmbeddedCFF,
             ))
         }
@@ -459,19 +514,16 @@ impl<'gc> Font<'gc> {
                 descriptor,
                 font_type: FontType::Device,
                 has_layout: true,
+                is_define_font_1: false,
             },
         ))
     }
 
     pub fn empty_font(
         gc_context: &Mutation<'gc>,
-        name: &str,
-        is_bold: bool,
-        is_italic: bool,
+        descriptor: FontDescriptor,
         font_type: FontType,
     ) -> Font<'gc> {
-        let descriptor = FontDescriptor::from_parts(name, is_bold, is_italic);
-
         Font(Gc::new(
             gc_context,
             FontData {
@@ -479,6 +531,7 @@ impl<'gc> Font<'gc> {
                 descriptor,
                 font_type,
                 has_layout: true,
+                is_define_font_1: false,
             },
         ))
     }
@@ -528,6 +581,10 @@ impl<'gc> Font<'gc> {
 
     pub fn has_layout(self) -> bool {
         self.0.has_layout
+    }
+
+    pub fn is_define_font_1(self) -> bool {
+        self.0.is_define_font_1
     }
 
     pub fn sweep_caches(&self) {

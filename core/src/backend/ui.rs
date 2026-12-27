@@ -15,7 +15,7 @@ pub static US_ENGLISH: LanguageIdentifier = langid!("en-US");
 
 pub enum FontDefinition<'a> {
     /// A singular DefineFont tag extracted from a swf.
-    SwfTag(swf::Font<'a>, &'static swf::Encoding),
+    SwfTag(swf::Font2<'a>, &'static swf::Encoding),
 
     /// A font contained in an external file, such as a ttf.
     FontFile {
@@ -229,7 +229,7 @@ impl UiBackend for NullUiBackend {
     fn set_mouse_cursor(&mut self, _cursor: MouseCursor) {}
 
     fn clipboard_content(&mut self) -> String {
-        "".into()
+        String::new()
     }
 
     fn set_clipboard_content(&mut self, _content: String) {}

@@ -1,4 +1,4 @@
-# SWF Regression Tests
+# SWF Conformance Tests
 
 Inside [tests/swfs](tests/swfs) is a large collection of automated tests that
 are based around running a SWF and seeing what happens.
@@ -112,6 +112,12 @@ runtime = "AIR"
 
 # The version of the player to emulate. If not set, it uses the newest one ruffle knows about.
 version = 32
+
+# The platform of the Flash Player the expected output comes from, where its
+# behavior differs between platforms: "windows", "linux" or "macos".
+# If not set, the platform is unknown, and the player's default (Windows) is
+# used, regardless of the host OS.
+platform = "linux"
 
 # The value of the `allowNetworking` parameter: "all", "internal", or "none".
 # Defaults to "all".

@@ -6,7 +6,7 @@ use crate::avm2::function::FunctionArgs;
 use crate::avm2::object::FontObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::avm2::{ArrayObject, Error};
+use crate::avm2::{ArrayObject, Avm2StrRepresentable, Error};
 use crate::avm2_stub_method;
 use crate::string::AvmString;
 
@@ -62,13 +62,7 @@ pub fn get_font_type<'gc>(
     let this = this.as_object().unwrap();
 
     if let Some(font) = this.as_font() {
-        let font_type = match font.font_type() {
-            FontType::Embedded => istr!("embedded"),
-            FontType::EmbeddedCFF => istr!("embeddedCFF"),
-            FontType::Device => istr!("device"),
-        };
-
-        return Ok(font_type.into());
+        return Ok(font.font_type().as_avm2_str(activation).into());
     }
 
     Ok(Value::Null)
@@ -139,12 +133,12 @@ pub fn enumerate_fonts<'gc>(
     });
 
     let font_class = activation.avm2().classes().font;
-    let storage = fonts
+    let mc = activation.gc();
+    let iter = fonts
         .into_iter()
-        .map(|font| FontObject::for_font(activation.gc(), font_class, font))
-        .collect();
+        .map(|font| FontObject::for_font(mc, font_class, font));
 
-    Ok(ArrayObject::from_storage(activation.context, storage).into())
+    Ok(ArrayObject::from_iter(activation.context, iter).into())
 }
 
 /// `Font.registerFont`

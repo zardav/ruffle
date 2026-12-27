@@ -7,7 +7,7 @@ use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::object::FunctionObject;
-use crate::avm2::{ArrayObject, ArrayStorage, Value};
+use crate::avm2::{ArrayObject, Value};
 use crate::context::UpdateContext;
 use crate::string::WString;
 use crate::string::{AvmString, Units, WStrToUtf8};
@@ -95,8 +95,8 @@ impl<'gc> RegExp<'gc> {
     where
         F: FnOnce(&mut CachedText<'gc>, regress::Match) -> T,
     {
-        if self.cached_regex.is_none() {
-            let re = regress::Regex::with_flags(
+        let regex = self.cached_regex.get_or_insert_with(|| {
+            regress::Regex::with_flags(
                 &self.source.to_utf8_lossy(),
                 regress::Flags {
                     icase: self.flags.contains(RegExpFlags::IGNORE_CASE),
@@ -107,25 +107,16 @@ impl<'gc> RegExp<'gc> {
                     unicode: false,
                     unicode_sets: false,
                 },
-            );
-            self.cached_regex = Some(re.map_err(drop));
-        }
+            )
+            .map_err(drop)
+        });
 
-        let regex = match self.cached_regex.as_mut() {
-            Some(Ok(re)) => re,
-            Some(Err(_)) => return None,
-            None => unreachable!(),
+        let regex = regex.as_ref().ok()?;
+
+        let text = match &mut self.cached_text {
+            Some(cached) if AvmString::ptr_eq(&cached.text, &text) => cached,
+            cached => cached.insert(CachedText::new(text)),
         };
-
-        let cached = self
-            .cached_text
-            .as_ref()
-            .filter(|cached| AvmString::ptr_eq(&cached.text, &text))
-            .is_some();
-        if !cached {
-            self.cached_text = Some(CachedText::new(text));
-        }
-        let text = self.cached_text.as_mut().unwrap();
 
         let start = text.utf8_index(start)?;
         let re_match = regex.find_from(text.utf8(), start).next()?;
@@ -336,30 +327,30 @@ impl<'gc> RegExp<'gc> {
 
         // The empty regex is a special case which splits into characters.
         if self.source.is_empty() {
-            let storage = text
+            let mc = context.gc();
+            let iter = text
                 .chars()
                 .take(limit)
                 .map_while(|c| c.ok())
-                .map(|c| AvmString::new(context.gc(), WString::from_char(c)))
-                .collect();
+                .map(|c| AvmString::new(mc, WString::from_char(c)));
 
-            return ArrayObject::from_storage(context, storage);
+            return ArrayObject::from_iter(context, iter);
         }
 
-        let mut storage = ArrayStorage::new(0);
+        let mut substrings = Vec::new();
 
         let mut start = 0;
         while let Some(m) = self.find_utf16_match(text, start) {
-            if m.range.end == start {
+            if m.range.is_empty() {
                 break;
             }
-            storage.push(context.strings.substring(text, start..m.range.start).into());
-            if storage.length() >= limit {
+            substrings.push(context.strings.substring(text, start..m.range.start).into());
+            if substrings.len() >= limit {
                 break;
             }
             for c in m.captures.iter().filter_map(Option::as_ref) {
-                storage.push(context.strings.substring(text, c.clone()).into());
-                if storage.length() >= limit {
+                substrings.push(context.strings.substring(text, c.clone()).into());
+                if substrings.len() >= limit {
                     // Intentional bug to match Flash.
                     // Causes adding parts past limit.
                     break;
@@ -369,11 +360,11 @@ impl<'gc> RegExp<'gc> {
             start = m.range.end;
         }
 
-        if storage.length() < limit {
-            storage.push(AvmString::new(context.gc(), &text[start..]).into());
+        if substrings.len() < limit {
+            substrings.push(AvmString::new(context.gc(), &text[start..]).into());
         }
 
-        ArrayObject::from_storage(context, storage)
+        ArrayObject::from_slice(context, &substrings)
     }
 
     pub fn find_utf16_match(

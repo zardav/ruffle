@@ -742,43 +742,47 @@ impl<'a> NagaBuilder<'a> {
             self.vertex_input_expressions.resize(index + 1, None);
         }
 
-        if self.vertex_input_expressions[index].is_none() {
-            let ty = self.shader_config.vertex_attributes[index]
-                .as_ref()
-                .ok_or(Error::MissingVertexAttributeData)?
-                .to_naga_type(&mut self.module);
-
-            // Function arguments might not be in the same order as the
-            // corresponding binding indices (e.g. the first argument might have binding '2').
-            // However, we only access the `FunctionArgument` expression through the `vertex_input_expressions`
-            // vec, which is indexed by the binding index.
-            self.func.arguments.push(FunctionArgument {
-                name: None,
-                ty,
-                binding: Some(Binding::Location {
-                    location: index as u32,
-                    interpolation: None,
-                    sampling: None,
-                    blend_src: None,
-                    per_primitive: false,
-                }),
-            });
-
-            let arg_index = self.func.arguments.len() - 1;
-
-            // Arguments map one-tom-one to vertex attributes.
-            let expr = self.func.expressions.append(
-                Expression::FunctionArgument(arg_index as u32),
-                Span::UNDEFINED,
-            );
-            self.vertex_input_expressions[index] = Some(expr);
+        if let Some(expr) = self.vertex_input_expressions[index] {
+            return Ok(expr);
         }
-        Ok(self.vertex_input_expressions[index].unwrap())
+
+        let ty = self.shader_config.vertex_attributes[index]
+            .as_ref()
+            .ok_or(Error::MissingVertexAttributeData)?
+            .to_naga_type(&mut self.module);
+
+        // Function arguments might not be in the same order as the
+        // corresponding binding indices (e.g. the first argument might have binding '2').
+        // However, we only access the `FunctionArgument` expression through the `vertex_input_expressions`
+        // vec, which is indexed by the binding index.
+        self.func.arguments.push(FunctionArgument {
+            name: None,
+            ty,
+            binding: Some(Binding::Location {
+                location: index as u32,
+                interpolation: None,
+                sampling: None,
+                blend_src: None,
+                per_primitive: false,
+            }),
+        });
+
+        let arg_index = self.func.arguments.len() - 1;
+
+        // Arguments map one-tom-one to vertex attributes.
+        let expr = self.func.expressions.append(
+            Expression::FunctionArgument(arg_index as u32),
+            Span::UNDEFINED,
+        );
+        self.vertex_input_expressions[index] = Some(expr);
+
+        Ok(expr)
     }
 
     fn get_temporary_register(&mut self, index: u16) -> Handle<Expression> {
         let index = index as usize;
-        if self.temporary_registers[index].is_none() {
+
+        *self.temporary_registers[index].get_or_insert_with(|| {
             let local = self.func.local_variables.append(
                 LocalVariable {
                     name: Some(format!("temporary{index}")),
@@ -788,13 +792,10 @@ impl<'a> NagaBuilder<'a> {
                 Span::UNDEFINED,
             );
 
-            let expr = self
-                .func
+            self.func
                 .expressions
-                .append(Expression::LocalVariable(local), Span::UNDEFINED);
-            self.temporary_registers[index] = Some(expr);
-        }
-        self.temporary_registers[index].unwrap()
+                .append(Expression::LocalVariable(local), Span::UNDEFINED)
+        })
     }
 
     fn emit_const_register_load(&mut self, index: u16) -> Handle<Expression> {
@@ -841,7 +842,8 @@ impl<'a> NagaBuilder<'a> {
 
     fn emit_texture_load(&mut self, index: u16, dimension: Dimension) -> TextureBindingData {
         let index = index as usize;
-        if self.texture_bindings[index].is_none() {
+
+        *self.texture_bindings[index].get_or_insert_with(|| {
             let global_var = self.module.global_variables.append(
                 GlobalVariable {
                     name: Some(format!("texture{index}")),
@@ -883,7 +885,7 @@ impl<'a> NagaBuilder<'a> {
                 Span::UNDEFINED,
             );
 
-            self.texture_bindings[index] = Some(TextureBindingData {
+            TextureBindingData {
                 texture_global_var: self
                     .func
                     .expressions
@@ -892,10 +894,8 @@ impl<'a> NagaBuilder<'a> {
                     .func
                     .expressions
                     .append(Expression::GlobalVariable(sampler_var), Span::UNDEFINED),
-            });
-        }
-        let data = self.texture_bindings[index].as_ref().unwrap();
-        *data
+            }
+        })
     }
 
     fn emit_source_field_load(
@@ -1174,9 +1174,8 @@ impl<'a> NagaBuilder<'a> {
                 self.emit_dest_store(dest, source)?;
             }
             Opcode::Mul => {
-                let source2 = match source2 {
-                    Source2::SourceField(source2) => source2,
-                    _ => unreachable!(),
+                let Source2::SourceField(source2) = source2 else {
+                    unreachable!()
                 };
                 let source1 = self.emit_source_field_load(source1, true)?;
                 let source2 = self.emit_source_field_load(source2, true)?;
@@ -1189,9 +1188,8 @@ impl<'a> NagaBuilder<'a> {
             }
             // Perform 'M * v', where M is a matrix, and 'v' is a column vector.
             Opcode::M33 | Opcode::M34 | Opcode::M44 => {
-                let source2 = match source2 {
-                    Source2::SourceField(source2) => source2,
-                    _ => unreachable!(),
+                let Source2::SourceField(source2) = source2 else {
+                    unreachable!()
                 };
 
                 let (num_rows, ty, vec_size, out_size) = match opcode {

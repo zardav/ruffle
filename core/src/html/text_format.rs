@@ -7,6 +7,7 @@ use crate::tag_utils::SwfMovie;
 use gc_arena::Collect;
 use quick_xml::{Reader, escape::escape, events::Event};
 use ruffle_common::xml::{CoalescedEvent, TextCoalescer};
+use ruffle_macros::Avm2Enum;
 use ruffle_wstr::utils::{swf_is_ascii_hexdigit, swf_is_newline, swf_is_whitespace};
 use std::borrow::Cow;
 use std::cmp::{Ordering, min};
@@ -114,11 +115,14 @@ fn process_html_entity(src: &WStr) -> Option<WString> {
     Some(result_str)
 }
 
-#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Avm2Enum)]
 pub enum TextDisplay {
     #[default]
+    #[avm2_variant("block")]
     Block,
+    #[avm2_variant("inline")]
     Inline,
+    #[avm2_variant("none")]
     None,
 }
 
@@ -244,12 +248,12 @@ impl TextFormat {
             bold: if et.is_html() {
                 Some(false)
             } else {
-                Some(font.map(|font| font.descriptor().bold()).unwrap_or(false))
+                Some(font.is_some_and(|font| font.descriptor().bold()))
             },
             italic: if et.is_html() {
                 Some(false)
             } else {
-                Some(font.map(|font| font.descriptor().italic()).unwrap_or(false))
+                Some(font.is_some_and(|font| font.descriptor().italic()))
             },
             underline: Some(false),
             display: Some(TextDisplay::Block),
@@ -1439,19 +1443,16 @@ impl FormatSpans {
             )),
             Ordering::Greater => {
                 let mut deficiency = span_length - self.text.len();
-                while deficiency > 0 && !self.spans.is_empty() {
-                    let removed_length = {
-                        let last = self.spans.last_mut().unwrap();
-                        if last.span_length > deficiency {
-                            last.span_length -= deficiency;
-                            break;
-                        } else {
-                            last.span_length
-                        }
-                    };
+                while deficiency > 0
+                    && let Some(last) = self.spans.last_mut()
+                {
+                    if last.span_length > deficiency {
+                        last.span_length -= deficiency;
+                        break;
+                    }
 
+                    deficiency -= last.span_length;
                     self.spans.pop();
-                    deficiency -= removed_length;
                 }
             }
             Ordering::Equal => {}
@@ -1461,29 +1462,14 @@ impl FormatSpans {
         // the loop below cannot cope with the situation where the first span
         // is null-length, so we ensure it always gets a span with valid
         // length.
-        while self
-            .spans
-            .get(0)
-            .map(|span| span.span_length == 0)
-            .unwrap_or(false)
-        {
+        while self.spans.get(0).is_some_and(|span| span.span_length == 0) {
             self.spans.remove(0);
         }
 
         let mut i = 0;
-        while i < self.spans.len().saturating_sub(1) {
-            let remove_next = {
-                let spans = self.spans.get_mut(i..i + 2).unwrap();
-
-                if spans[0].can_merge(&spans[1]) || spans[1].span_length == 0 {
-                    spans[0].span_length += spans[1].span_length;
-                    true
-                } else {
-                    false
-                }
-            };
-
-            if remove_next {
+        while let Some([span, next]) = self.spans.get_mut(i..i + 2) {
+            if span.can_merge(next) || next.span_length == 0 {
+                span.span_length += next.span_length;
                 self.spans.remove(i + 1);
             } else {
                 i += 1;
@@ -1744,12 +1730,7 @@ impl<'a> FormatState<'a> {
                 // Tag already opened.
                 return;
             }
-            if self
-                .open_tags
-                .last()
-                .map(|last| *last > tag)
-                .unwrap_or(false)
-            {
+            if self.open_tags.last().is_some_and(|last| *last > tag) {
                 // A child tag is already opened.
                 // Order of tags must be ensured.
                 return;
@@ -1923,9 +1904,8 @@ impl<'a> FormatState<'a> {
 
     /// Close the given tag and all its children if open.
     fn close_tags_till(&mut self, tag: HtmlTag) {
-        while self.open_tags.last() >= Some(&tag) {
-            let tag = self.open_tags.pop().unwrap();
-            self.close_tag(tag);
+        while let Some(open_tag) = self.open_tags.pop_if(|open_tag| *open_tag >= tag) {
+            self.close_tag(open_tag);
         }
     }
 

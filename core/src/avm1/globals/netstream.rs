@@ -4,7 +4,9 @@ use crate::avm1::property_decl::{
 };
 use crate::avm1::{Activation, Error, NativeObject, Object, Value};
 use crate::avm1_stub;
+use crate::config::NetworkingAccessMode;
 use crate::streams::NetStream;
+use ruffle_macros::istr;
 
 pub fn constructor<'gc>(
     activation: &mut Activation<'_, 'gc>,
@@ -21,8 +23,8 @@ pub fn constructor<'gc>(
         .and_then(|nc| NetConnection::cast(*nc))
         .and_then(|nc| nc.handle())
         .is_some_and(|handle| activation.context.net_connections.is_connected(handle));
-    if connected {
-        property_decl::define_lazy_proto_properties_of(activation, this, LAZY_PROTO_DECLS);
+    if connected && let Some(Value::Object(proto)) = this.get_data(istr!("__proto__"), activation) {
+        property_decl::define_lazy_proto_properties(activation, proto, LAZY_PROTO_DECLS);
     }
 
     Ok(Value::Undefined)
@@ -130,6 +132,10 @@ fn play<'gc>(
             Some(Value::Undefined | Value::Null) | None => None,
             Some(v) => Some(v.coerce_to_string(activation)?),
         };
+
+        if activation.context.allow_networking == NetworkingAccessMode::None && name.is_some() {
+            return Ok(Value::Undefined);
+        }
 
         ns.play(activation.context, name);
     }

@@ -14,12 +14,13 @@ use crate::avm2::object::{Object, TObject as _, VectorObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::vector::VectorStorage;
-use crate::avm2::{ArrayStorage, Error};
+use crate::avm2::{ArrayStorage, Avm2StrRepresentable, Error};
 use crate::avm2_stub_method;
 use crate::display_object::TDisplayObject;
 use crate::drawing::Drawing;
 use crate::string::{AvmString, WStr};
 use either::Either;
+use ruffle_macros::Avm2Enum;
 use ruffle_render::shape_utils::{DrawCommand, FillRule, GradientType};
 use std::f64::consts::FRAC_1_SQRT_2;
 use swf::{
@@ -33,6 +34,18 @@ fn color_from_args(rgb: u32, alpha: f64) -> Color {
     Color::from_rgb(rgb, (alpha * 255.0) as u8)
 }
 
+#[derive(Copy, Clone)]
+struct FillColor {
+    color: u32,
+    alpha: f64,
+}
+
+impl FillColor {
+    fn to_style(self) -> FillStyle {
+        FillStyle::Color(color_from_args(self.color, self.alpha))
+    }
+}
+
 /// Implements `Graphics.beginFill`.
 pub fn begin_fill<'gc>(
     _activation: &mut Activation<'_, 'gc>,
@@ -42,11 +55,18 @@ pub fn begin_fill<'gc>(
     let this = this.as_object().unwrap();
 
     if let Some(this) = this.as_display_object() {
-        let color = args.get_u32(0);
-        let alpha = args.get_f64(1);
+        let fill_color = FillColor {
+            color: args.get_u32(0),
+            alpha: args.get_f64(1),
+        };
 
         if let Some(mut draw) = this.as_drawing() {
-            draw.set_fill_style(Some(FillStyle::Color(color_from_args(color, alpha))));
+            // For some reason, FP treats u32::MAX (and only u32::MAX) as no fill here.
+            if fill_color.color == u32::MAX {
+                draw.set_fill_style(None);
+            } else {
+                draw.set_fill_style(Some(fill_color.to_style()));
+            }
         }
     }
 
@@ -1054,7 +1074,7 @@ pub fn draw_triangles<'gc>(
 
         let culling = {
             let culling = args.get_string(activation, 3);
-            TriangleCulling::from_string(culling)
+            TriangleCulling::from_avm2_str(&culling)
                 .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?
         };
 
@@ -1217,26 +1237,17 @@ fn make_point([x, y]: &[Value; 2]) -> Point<Twips> {
     Point::new(x, y)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Avm2Enum)]
 enum TriangleCulling {
+    #[avm2_variant("none")]
     None,
+    #[avm2_variant("positive")]
     Positive,
+    #[avm2_variant("negative")]
     Negative,
 }
 
 impl TriangleCulling {
-    fn from_string(value: AvmString) -> Option<Self> {
-        if &value == b"none" {
-            Some(Self::None)
-        } else if &value == b"positive" {
-            Some(Self::Positive)
-        } else if &value == b"negative" {
-            Some(Self::Negative)
-        } else {
-            None
-        }
-    }
-
     #[inline]
     fn cull(self, points: [Point<Twips>; 3]) -> bool {
         fn triangle_orientation([a, b, c]: [Point<Twips>; 3]) -> i64 {
@@ -1515,8 +1526,13 @@ fn handle_igraphics_data<'gc>(
             )?;
         }
     } else if class == activation.avm2().class_defs().graphicssolidfill {
-        let style = handle_solid_fill(activation, obj)?;
-        drawing.set_fill_style(Some(style));
+        let fill_color = handle_solid_fill(activation, obj)?;
+        // FP treats a color of u32::MAX as no fill here.
+        if fill_color.color == u32::MAX {
+            drawing.set_fill_style(None);
+        } else {
+            drawing.set_fill_style(Some(fill_color.to_style()));
+        }
     } else if class == activation.avm2().class_defs().graphicsshaderfill {
         tracing::warn!("Graphics shader fill unimplemented {:?}", class);
         drawing.set_fill_style(None);
@@ -1538,7 +1554,7 @@ fn handle_igraphics_data<'gc>(
                 let fill = obj.get_slot(graphics_stroke_slots::FILL).as_object();
 
                 if let Some(fill) = fill {
-                    handle_igraphics_fill(activation, drawing, &fill)?
+                    handle_stroke_igraphics_fill(activation, drawing, &fill)?
                 } else {
                     None
                 }
@@ -1580,9 +1596,9 @@ fn handle_igraphics_data<'gc>(
         }
     } else if class == activation.avm2().class_defs().graphicstrianglepath {
         handle_graphics_triangle_path(activation, drawing, obj)?;
-    } else {
-        panic!("Unknown graphics data class {class:?}");
     }
+    // Flash Player ignores objects of other classes, e.g. user classes
+    // implementing IGraphicsData.
 
     Ok(())
 }
@@ -1597,7 +1613,7 @@ fn handle_graphics_triangle_path<'gc>(
             .get_slot(graphics_triangle_path_slots::_CULLING)
             .coerce_to_string(activation)?;
 
-        TriangleCulling::from_string(culling)
+        TriangleCulling::from_avm2_str(&culling)
             .ok_or_else(|| make_error_2008(activation, "culling"))?
     };
 
@@ -1642,7 +1658,7 @@ fn handle_graphics_triangle_path<'gc>(
     Ok(())
 }
 
-fn handle_igraphics_fill<'gc>(
+fn handle_stroke_igraphics_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     drawing: &mut Drawing,
     obj: &Object<'gc>,
@@ -1658,8 +1674,10 @@ fn handle_igraphics_fill<'gc>(
         let style = handle_gradient_fill(activation, obj)?;
         Ok(Some(style))
     } else if class == activation.avm2().class_defs().graphicssolidfill {
-        let style = handle_solid_fill(activation, obj)?;
-        Ok(Some(style))
+        let fill_color = handle_solid_fill(activation, obj)?;
+        // Unlike as a top-level graphics data object, a GraphicsSolidFill in a
+        // GraphicsStroke's fill does not have special handling for a color of u32::MAX.
+        Ok(Some(fill_color.to_style()))
     } else if class == activation.avm2().class_defs().graphicsshaderfill {
         tracing::warn!("Graphics shader fill unimplemented {:?}", class);
         Ok(None)
@@ -1672,7 +1690,7 @@ fn handle_igraphics_fill<'gc>(
 fn handle_solid_fill<'gc>(
     activation: &mut Activation<'_, 'gc>,
     obj: &Object<'gc>,
-) -> Result<FillStyle, Error<'gc>> {
+) -> Result<FillColor, Error<'gc>> {
     let alpha = obj
         .get_slot(graphics_solid_fill_slots::ALPHA)
         .coerce_to_number(activation)
@@ -1683,7 +1701,7 @@ fn handle_solid_fill<'gc>(
         .coerce_to_u32(activation)
         .unwrap_or(0);
 
-    Ok(FillStyle::Color(color_from_args(color, alpha)))
+    Ok(FillColor { color, alpha })
 }
 
 fn handle_gradient_fill<'gc>(

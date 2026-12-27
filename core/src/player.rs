@@ -56,7 +56,7 @@ use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::{AvmString, AvmStringInterner, StringContext};
 use crate::stub::StubCollection;
-use crate::system_properties::SystemProperties;
+use crate::system_properties::{PlayerType, SystemProperties};
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use crate::timer::Timers;
 use crate::vminterface::Instantiator;
@@ -335,6 +335,9 @@ pub struct Player {
 
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
+
+    /// The platform of the Flash Player whose behavior we're matching.
+    platform: EmulatedPlatform,
 
     tick_mode: TickMode,
 
@@ -1899,8 +1902,7 @@ impl Player {
                             || display_object.as_avm2_button().is_some()
                             || display_object
                                 .as_movie_clip()
-                                .map(|mc| mc.is_button_mode(context))
-                                .unwrap_or_default();
+                                .is_some_and(|mc| mc.is_button_mode(context));
                         if is_button_mode {
                             refresh = true;
                         }
@@ -2446,6 +2448,7 @@ impl Player {
             let mut update_context = UpdateContext {
                 player_version: this.player_version,
                 player_mode: this.player_mode,
+                platform: this.platform,
                 allow_networking: this.allow_networking,
                 root_swf,
                 library,
@@ -2835,6 +2838,7 @@ pub struct PlayerBuilder {
     player_version: Option<u8>,
     player_runtime: PlayerRuntime,
     player_mode: PlayerMode,
+    platform: EmulatedPlatform,
     tick_mode: TickMode,
     quality: StageQuality,
     page_url: Option<String>,
@@ -2897,6 +2901,7 @@ impl PlayerBuilder {
             player_version: None,
             player_runtime: PlayerRuntime::default(),
             player_mode: PlayerMode::default(),
+            platform: EmulatedPlatform::default(),
             tick_mode: TickMode::Scheduling,
             quality: StageQuality::High,
             page_url: None,
@@ -3117,6 +3122,13 @@ impl PlayerBuilder {
     /// Sets an explicit 64-bit seed for AVM1/AVM2 RNG (`Math.random()` / `random()`).
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.explicit_seed = Some(seed);
+        self
+    }
+
+    /// Configures the platform of the Flash Player whose behavior to match
+    /// where it differs between platforms (default is [`EmulatedPlatform::default`]).
+    pub fn with_platform(mut self, platform: EmulatedPlatform) -> Self {
+        self.platform = platform;
         self
     }
 
@@ -3354,13 +3366,22 @@ impl PlayerBuilder {
                 // TODO: AVM1 and AVM2 use separate RNGs (though algorithm is same), so this is technically incorrect.
                 // See: https://github.com/ruffle-rs/ruffle/issues/20244
                 rng,
-                system: SystemProperties::new(language),
+                system: {
+                    let mut system = SystemProperties::new(language, self.player_runtime);
+                    if self.deterministic_config.is_some() {
+                        // Match WASM (`PlugIn`) on native deterministic builds so
+                        // AVM1/AVM2 Capabilities.playerType never diverges across targets.
+                        system.player_type = PlayerType::PlugIn;
+                    }
+                    system
+                },
                 page_url: self.page_url.clone(),
                 transform_stack: TransformStack::new(),
                 instance_counter: 0,
                 player_version,
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
+                platform: self.platform,
                 tick_mode: self.tick_mode,
                 run_state: if self.autoplay {
                     RunState::Playing
@@ -3581,6 +3602,23 @@ pub enum PlayerMode {
 
     /// Represents the debug version of Flash Player, i.e. flashplayerdebugger.
     Debug,
+}
+
+/// The platform of the Flash Player whose behavior to match where it
+/// differs between platforms.
+///
+/// It lets Ruffle emulate the Flash Player of other platforms. It's not meant
+/// to make Ruffle depend on the platform it runs on, so it should virtually
+/// never be set from the host OS or the build target.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum EmulatedPlatform {
+    /// The default, as most content was made for Flash Player for Windows.
+    #[default]
+    Windows,
+    Linux,
+    Macos,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

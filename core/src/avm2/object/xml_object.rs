@@ -240,9 +240,7 @@ impl<'gc> XmlObject<'gc> {
         _activation: &mut Activation<'_, 'gc>,
     ) -> Result<bool, Error<'gc>> {
         // 1. If Type(V) is not XML, return false.
-        let other = if let Some(xml_obj) = other.as_object().and_then(|obj| obj.as_xml_object()) {
-            xml_obj
-        } else {
+        let Some(other) = other.as_object().and_then(|obj| obj.as_xml_object()) else {
             return Ok(false);
         };
 
@@ -588,10 +586,7 @@ impl<'gc> TObject<'gc> for XmlObject<'gc> {
         }
 
         // 7. Let isValidName be the result of calling the function isXMLName (section 13.1.2.1) with argument n
-        let is_valid_name = name
-            .local_name()
-            .map(crate::avm2::e4x::is_xml_name)
-            .unwrap_or(false);
+        let is_valid_name = name.local_name().is_some_and(crate::avm2::e4x::is_xml_name);
         // 8. If isValidName is false and n.localName is not equal to the string "*", return
         if !is_valid_name && !name.is_any_name() {
             return Ok(());

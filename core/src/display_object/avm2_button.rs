@@ -244,9 +244,7 @@ impl<'gc> Avm2Button<'gc> {
         // this would be done in the `DisplayObject` constructor, but SimpleButton does
         // not have children in the normal DisplayObjectContainer sense.
 
-        if children.len() == 1 {
-            let child = children.first().cloned().unwrap().0;
-
+        if let &[(child, _)] = children.as_slice() {
             child.set_parent(context, Some(self.into()));
             child.post_instantiation(context, None, Instantiator::Movie, false);
             catchup_display_object_to_frame(context, child);
@@ -337,7 +335,7 @@ impl<'gc> Avm2Button<'gc> {
         state: swf::ButtonState,
         child: Option<DisplayObject<'gc>>,
     ) {
-        let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
+        let child_was_on_stage = child.is_some_and(|c| c.is_on_stage(context));
         let old_state_child = self.get_state_child(state);
         let is_cur_state = swf::ButtonState::from(self.0.state.get()) == state;
 

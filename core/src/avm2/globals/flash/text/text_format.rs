@@ -1,10 +1,10 @@
-use crate::avm2::Error;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{make_error_2007, make_error_2008};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::object::ArrayObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
+use crate::avm2::{Avm2StrRepresentable, Error};
 use crate::ecma_conversions::round_to_even;
 use crate::html::TextDisplay;
 use crate::string::{AvmString, WStr};
@@ -44,12 +44,9 @@ pub fn set_align<'gc>(
 
     if let Some(mut text_format) = this.as_text_format_mut() {
         let value = args.try_get_string(0);
-        let value = match value {
-            Some(value) => value,
-            None => {
-                text_format.align = None;
-                return Ok(Value::Undefined);
-            }
+        let Some(value) = value else {
+            text_format.align = None;
+            return Ok(Value::Undefined);
         };
 
         text_format.align = if value == WStr::from_units(b"left") {
@@ -220,14 +217,9 @@ pub fn get_display<'gc>(
     let this = this.as_object().unwrap();
 
     if let Some(text_format) = this.as_text_format() {
-        return Ok(text_format
-            .display
-            .as_ref()
-            .map_or(Value::Null, |display| match display {
-                TextDisplay::Block => istr!("block").into(),
-                TextDisplay::Inline => istr!("inline").into(),
-                TextDisplay::None => istr!("none").into(),
-            }));
+        return Ok(text_format.display.map_or(Value::Null, |display| {
+            display.as_avm2_str(activation).into()
+        }));
     }
 
     Ok(Value::Undefined)
@@ -248,16 +240,8 @@ pub fn set_display<'gc>(
             value => value.coerce_to_string(activation)?,
         };
 
-        text_format.display = if &value == b"block" {
-            Some(TextDisplay::Block)
-        } else if &value == b"inline" {
-            Some(TextDisplay::Inline)
-        } else if &value == b"none" {
-            Some(TextDisplay::None)
-        } else {
-            // No error message for this, silently set it to None/null
-            None
-        };
+        // No error for invalid values, silently set it to None/null
+        text_format.display = TextDisplay::from_avm2_str(&value);
     }
 
     Ok(Value::Undefined)
@@ -601,8 +585,8 @@ pub fn get_tab_stops<'gc>(
             .tab_stops
             .as_ref()
             .map_or(Ok(Value::Null), |tab_stops| {
-                let tab_stop_storage = tab_stops.iter().copied().collect();
-                Ok(ArrayObject::from_storage(activation.context, tab_stop_storage).into())
+                let tab_stops = tab_stops.iter().copied();
+                Ok(ArrayObject::from_iter(activation.context, tab_stops).into())
             });
     }
 

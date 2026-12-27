@@ -240,10 +240,7 @@ impl<'gc> LoadManager<'gc> {
     /// Movie loaders are removed automatically after the loader status is set
     /// accordingly.
     pub fn add_loader(&mut self, loader: MovieLoader<'gc>) -> LoaderHandle {
-        let handle = self.0.insert(loader);
-        let loader = self.get_loader_mut(handle).unwrap();
-        loader.self_handle = Some(handle);
-        handle
+        self.0.insert(loader)
     }
 
     /// Remove a completed loader.
@@ -326,15 +323,15 @@ impl<'gc> LoadManager<'gc> {
         }
 
         let loader = MovieLoader {
-            self_handle: None,
             target_clip,
             vm_data,
             loader_status: LoaderStatus::Pending,
             movie: None,
         };
+
         let handle = self.add_loader(loader);
-        let loader = self.get_loader_mut(handle).unwrap();
-        loader.movie_loader(player, request, loader_url)
+
+        MovieLoader::movie_loader(handle, player, request, loader_url)
     }
 
     pub fn load_asset_movie(
@@ -418,7 +415,6 @@ impl<'gc> LoadManager<'gc> {
         vm_data: MovieLoaderVMData<'gc>,
     ) -> Result<(), Error> {
         let loader = MovieLoader {
-            self_handle: None,
             target_clip,
             vm_data,
             loader_status: LoaderStatus::Pending,
@@ -581,10 +577,6 @@ impl MovieLoaderVMData<'_> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct MovieLoader<'gc> {
-    /// The handle to refer to this loader instance.
-    #[collect(require_static)]
-    self_handle: Option<LoaderHandle>,
-
     /// The target movie clip to load the movie into.
     target_clip: DisplayObject<'gc>,
 
@@ -620,8 +612,7 @@ impl<'gc> MovieLoader<'gc> {
 
     /// Process tags on a loaded movie.
     ///
-    /// Is only callable on Movie loaders, panics otherwise. Will
-    /// do nothing unless the movie is ready to be preloaded. Movies which
+    /// Does nothing unless the movie is ready to be preloaded. Movies which
     /// complete their preload will fire all events and be removed from the
     /// load manager queue.
     ///
@@ -693,17 +684,12 @@ impl<'gc> MovieLoader<'gc> {
     ///
     /// The given future should be passed immediately to an executor; it will
     /// take responsibility for running the loader to completion.
-    ///
-    /// If the loader is not a movie then the returned future will yield an
-    /// error immediately once spawned.
     fn movie_loader(
-        &mut self,
+        handle: LoaderHandle,
         player: Arc<Mutex<Player>>,
         request: Request,
         loader_url: Option<String>,
     ) -> OwnedFuture<(), Error> {
-        let handle = self.self_handle.expect("Loader not self-introduced");
-
         Box::pin(async move {
             let request_url = request.url().to_string();
             let resolved_url = player.lock().unwrap().navigator().resolve_url(&request_url);
@@ -725,8 +711,7 @@ impl<'gc> MovieLoader<'gc> {
                 replacing_root_movie = uc
                     .stage
                     .root_clip()
-                    .map(|root| DisplayObject::ptr_eq(clip, root))
-                    .unwrap_or(false);
+                    .is_some_and(|root| DisplayObject::ptr_eq(clip, root));
 
                 if let Some(mc) = clip.as_movie_clip() {
                     if !mc.movie().is_action_script_3() {
@@ -916,7 +901,7 @@ impl<'gc> MovieLoader<'gc> {
         // `Loader.loadBytes`. This counter is not reset across new root SWF
         // loads. We don't support this- we just use 1 as the number at the end.
         let id = 1;
-        let generated_url = format!("{}/[[DYNAMIC]]/{}", loader_url, id);
+        let generated_url = format!("{loader_url}/[[DYNAMIC]]/{id}");
 
         MovieLoader::movie_loader_data(
             handle,
@@ -2468,9 +2453,8 @@ pub fn select_file_dialog_avm1<'gc>(
     run_file_dialog(uc, dialog, move |uc, dialog_result| {
         let target_object = handle.fetch(uc);
 
-        let file_ref = match target_object.native() {
-            NativeObject::FileReference(fr) => fr,
-            _ => panic!("NativeObject must be FileReference"),
+        let NativeObject::FileReference(file_ref) = target_object.native() else {
+            panic!("NativeObject must be FileReference")
         };
 
         let mut activation = Activation::from_stub(uc, ActivationIdentifier::root("[File Dialog]"));

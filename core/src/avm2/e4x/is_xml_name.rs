@@ -412,14 +412,10 @@ fn is_extender(c: char) -> bool {
 
 // Based on https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/AvmCore.cpp#L3478
 pub fn is_xml_name(name: AvmString<'_>) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-
     let mut name = name.chars();
-    let first_char = match name.next().expect("At least one character should exist") {
-        Ok(c) => c,
-        Err(_) => return false,
+
+    let Some(Ok(first_char)) = name.next() else {
+        return false;
     };
 
     if !is_letter(first_char) && first_char != '_' {

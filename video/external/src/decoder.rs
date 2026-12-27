@@ -1,6 +1,9 @@
 // cargo install bindgen-cli
 // bindgen ../openh264/codec/api/wels/codec_api.h --no-prepend-enum-name \
-//         --no-layout-tests --dynamic-loading OpenH264 -o openh264_sys.rs
+//         --no-layout-tests --blocklist-var kiKeyNumMultiple \
+//         --with-derive-default \
+//         --no-default '.*(Enc|Frame|Slice|Layer|Picture|Bitrate|Profile|Level|Parser).*' \
+//         --dynamic-loading OpenH264 -o openh264_sys.rs
 #[cfg(feature = "openh264")]
 #[allow(nonstandard_style)]
 #[allow(dead_code)]

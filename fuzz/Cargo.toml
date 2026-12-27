@@ -11,10 +11,11 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = { version = "0.4", optional = true }
 afl = { version = "0.15", optional = true }
+libfuzzer-sys = { version = "0.4", optional = true }
 swf = { path = "../swf" }
 ruffle_det_vm = { path = "../det-vm" }
+
 [features]
 default = ["libfuzzer"]
 libfuzzer = ["dep:libfuzzer-sys"]
