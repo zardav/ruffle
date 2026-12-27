@@ -6938,9 +6938,8 @@ mod tests {
             b"CWS_DUMMY".to_vec(),
         );
         assert!(!handle.has_pending_asset_requests());
-        let resp = match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(Ok(r)) => r,
-            _ => panic!("expected PendingAssetFuture to resolve Ok after provide_asset"),
+        let Poll::Ready(Ok(resp)) = fut.as_mut().poll(&mut cx) else {
+            panic!("expected PendingAssetFuture to resolve Ok after provide_asset");
         };
         assert_eq!(
             resp.url(),
@@ -6986,9 +6985,8 @@ mod tests {
         let mut f1 = nav.fetch(Request::get("level1/data.xml".to_string()));
         assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
         handle.provide_asset("https://cdn.example/assets/level1/data.xml", b"L1".to_vec());
-        let r1 = match f1.as_mut().poll(&mut cx) {
-            Poll::Ready(Ok(r)) => r,
-            _ => panic!("level1/data.xml must resolve"),
+        let Poll::Ready(Ok(r1)) = f1.as_mut().poll(&mut cx) else {
+            panic!("level1/data.xml must resolve");
         };
         assert_eq!(r1.url(), "https://cdn.example/assets/level1/data.xml");
 
@@ -7047,9 +7045,8 @@ mod tests {
             Some(&req.request_key),
             b"REDIR_BYTES".to_vec(),
         );
-        let resp = match redir_fut.as_mut().poll(&mut cx) {
-            Poll::Ready(Ok(r)) => r,
-            _ => panic!("redirected request must resolve Ok"),
+        let Poll::Ready(Ok(resp)) = redir_fut.as_mut().poll(&mut cx) else {
+            panic!("redirected request must resolve Ok");
         };
         assert_eq!(resp.url(), "https://mirror.example/final/redir.swf");
 
